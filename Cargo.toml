@@ -17,8 +17,8 @@ rust-version = "1.80"
 
 [workspace.dependencies]
 qmdv-core = { path = "crates/qmdv-core" }
+qmdv-render = { path = "crates/qmdv-render" }
 # Phase 1 で依存関係が発生した時点で追加:
-# qmdv-render = { path = "crates/qmdv-render" }
 # qmdv-highlight = { path = "crates/qmdv-highlight" }
 # qmdv-math = { path = "crates/qmdv-math" }
 # qmdv-mermaid = { path = "crates/qmdv-mermaid" }

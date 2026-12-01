@@ -7,3 +7,4 @@ rust-version.workspace = true
 description = "qmdv core: OS-independent document model, GFM parsing, directory tree, search, tab/window state"
 
 [dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }

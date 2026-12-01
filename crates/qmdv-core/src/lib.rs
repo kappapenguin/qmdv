@@ -5,6 +5,7 @@
 //! directory tree, file watching abstraction, search and tab/window state.
 
 pub mod doc;
+pub mod lines;
 pub mod version;
 
 /// Re-exported crate version string (from Cargo.toml).

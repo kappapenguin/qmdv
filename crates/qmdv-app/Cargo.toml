@@ -12,5 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 qmdv-core.workspace = true
-# Phase 1 で使用開始:
-# qmdv-render.workspace = true
+qmdv-render.workspace = true
+winit = "0.30"
+softbuffer = "0.4"
+tiny-skia = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+] }

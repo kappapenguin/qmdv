@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 description = "qmdv headless-testable layout & drawing engine (tiny-skia + cosmic-text)"
 
-# Phase 1 で使用開始:
-# [dependencies]
-# qmdv-core.workspace = true
+[dependencies]
+qmdv-core.workspace = true
+tiny-skia = "0.12"
+cosmic-text = { version = "0.17", default-features = false, features = ["std", "swash"] }
+fontdb = { version = "0.23", default-features = false, features = ["std", "memmap"] }
