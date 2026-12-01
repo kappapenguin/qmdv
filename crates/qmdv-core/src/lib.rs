@@ -6,6 +6,7 @@
 
 pub mod doc;
 pub mod lines;
+pub mod tabs;
 pub mod version;
 
 /// Re-exported crate version string (from Cargo.toml).

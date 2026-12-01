@@ -1,0 +1,372 @@
+//! Tab bar geometry, hit testing and drawing.
+//!
+//! Geometry is computed without fonts so it can be unit-tested headlessly; the
+//! actual text rasterization happens in [`draw_tab_bar`] through the shared
+//! glyph cache. The app owns the mapping from tab indices to its tab ids.
+
+use tiny_skia::Pixmap;
+
+use crate::draw::{fill_rect, Clip};
+use crate::fonts::Fonts;
+use crate::theme::Theme;
+use crate::ui::{draw_text, UiText};
+use crate::Rect;
+
+/// Title and status of one tab, as needed by the tab bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabBarItem {
+    pub title: String,
+    pub active: bool,
+    pub updated: bool,
+    pub error: bool,
+}
+
+impl TabBarItem {
+    pub fn new(title: impl Into<String>, active: bool) -> Self {
+        Self {
+            title: title.into(),
+            active,
+            updated: false,
+            error: false,
+        }
+    }
+}
+
+/// Metrics of the tab bar. Colors come from [`Theme`] at draw time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabBarStyle {
+    pub height: f32,
+    pub font_size: f32,
+    pub padding_x: f32,
+    pub tab_gap: f32,
+    pub min_width: f32,
+    pub max_width: f32,
+    pub close_size: f32,
+}
+
+impl Default for TabBarStyle {
+    fn default() -> Self {
+        Self {
+            height: 34.0,
+            font_size: 13.0,
+            padding_x: 10.0,
+            tab_gap: 2.0,
+            min_width: 72.0,
+            max_width: 240.0,
+            close_size: 18.0,
+        }
+    }
+}
+
+impl TabBarStyle {
+    /// Default metrics; the theme is accepted for future font-size scaling.
+    pub fn from_theme(_theme: &Theme) -> Self {
+        Self::default()
+    }
+}
+
+/// Device-space geometry of one visible tab.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TabRect {
+    /// Index into the item slice passed to [`TabBarLayout::compute`].
+    pub index: usize,
+    /// Full tab rectangle (may extend past the right edge when clipped).
+    pub rect: Rect,
+    /// Visible width (<= `rect.width`).
+    pub visible_width: f32,
+    /// Close-button rectangle.
+    pub close: Rect,
+}
+
+/// Result of a click at a point in the tab bar area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabHit {
+    /// Activate the tab at this index.
+    Tab(usize),
+    /// Close the tab at this index.
+    Close(usize),
+    /// Empty bar area or below the bar (body).
+    Background,
+}
+
+/// Computed tab bar layout for one frame.
+#[derive(Debug, Clone)]
+pub struct TabBarLayout {
+    pub tabs: Vec<TabRect>,
+    pub width: f32,
+    pub style: TabBarStyle,
+}
+
+impl TabBarLayout {
+    /// Lay out tabs left-to-right, clipping at `available_width`.
+    pub fn compute(items: &[TabBarItem], available_width: f32, style: TabBarStyle) -> Self {
+        let available_width = available_width.max(0.0);
+        let mut tabs = Vec::new();
+        let mut x = 0.0;
+        for (index, item) in items.iter().enumerate() {
+            if x >= available_width {
+                break;
+            }
+            let text_width = estimate_text_width(&item.title, style.font_size);
+            let width = (style.padding_x * 2.0 + text_width + style.close_size + style.tab_gap)
+                .clamp(style.min_width, style.max_width);
+            let visible_width = width.min(available_width - x);
+            if visible_width <= 0.0 {
+                break;
+            }
+            let rect = Rect::new(x, 0.0, width, style.height);
+            let close = Rect::new(
+                x + width - style.padding_x - style.close_size,
+                (style.height - style.close_size) * 0.5,
+                style.close_size,
+                style.close_size,
+            );
+            tabs.push(TabRect {
+                index,
+                rect,
+                visible_width,
+                close,
+            });
+            x += width + style.tab_gap;
+        }
+        Self {
+            tabs,
+            width: available_width,
+            style,
+        }
+    }
+
+    /// Classify a click at device-space `(x, y)`.
+    pub fn hit_test(&self, x: f32, y: f32) -> TabHit {
+        if y < 0.0 || y >= self.style.height {
+            return TabHit::Background;
+        }
+        for tab in &self.tabs {
+            let left = tab.rect.x;
+            let right = left + tab.visible_width;
+            if x < left || x >= right {
+                continue;
+            }
+            let close_right = tab.close.x + tab.close.width;
+            let close_visible = close_right <= right + 0.01;
+            if close_visible && x >= tab.close.x && x < close_right {
+                return TabHit::Close(tab.index);
+            }
+            return TabHit::Tab(tab.index);
+        }
+        TabHit::Background
+    }
+}
+
+/// Draw the tab bar into `pixmap`.
+pub fn draw_tab_bar(
+    fonts: &mut Fonts,
+    pixmap: &mut Pixmap,
+    items: &[TabBarItem],
+    layout: &TabBarLayout,
+    theme: &Theme,
+) {
+    let style = layout.style;
+    let bar_width = layout.width;
+    let bar_clip = Clip::from_rect(Rect::new(0.0, 0.0, bar_width, style.height), pixmap);
+    fill_rect(
+        pixmap,
+        0.0,
+        0.0,
+        bar_width,
+        style.height,
+        theme.tab_bar_bg,
+        &bar_clip,
+    );
+
+    for tab in &layout.tabs {
+        let Some(item) = items.get(tab.index) else {
+            continue;
+        };
+        let bg = if item.active {
+            theme.tab_active_bg
+        } else {
+            theme.tab_inactive_bg
+        };
+        let clip = Clip::from_rect(
+            Rect::new(tab.rect.x, 0.0, tab.visible_width, style.height),
+            pixmap,
+        );
+        fill_rect(
+            pixmap,
+            tab.rect.x,
+            0.0,
+            tab.visible_width,
+            style.height,
+            bg,
+            &clip,
+        );
+
+        let title_color = if item.error {
+            theme.tab_error
+        } else if item.active {
+            theme.tab_active_text
+        } else {
+            theme.tab_text
+        };
+
+        let text_x = tab.rect.x + style.padding_x;
+        let marker_width = if item.updated {
+            style.font_size * 0.9
+        } else {
+            0.0
+        };
+        let text_right =
+            (tab.close.x - style.tab_gap - marker_width).min(tab.rect.x + tab.visible_width - 2.0);
+        let text_width = (text_right - text_x).max(0.0);
+        let text_y = (style.height - style.font_size * 1.3) * 0.5;
+        draw_text(
+            fonts,
+            pixmap,
+            UiText {
+                text: &item.title,
+                x: text_x,
+                y: text_y,
+                font_size: style.font_size,
+                color: title_color,
+                clip: Rect::new(text_x, text_y, text_width, style.font_size * 1.3),
+            },
+        );
+
+        if item.updated {
+            let marker_clip = Rect::new(
+                tab.close.x - marker_width,
+                text_y,
+                marker_width.max(1.0),
+                style.height,
+            );
+            draw_text(
+                fonts,
+                pixmap,
+                UiText {
+                    text: "\u{25cf}",
+                    x: tab.close.x - marker_width,
+                    y: text_y,
+                    font_size: style.font_size * 0.7,
+                    color: theme.tab_updated,
+                    clip: marker_clip,
+                },
+            );
+        }
+
+        if tab.close.x + tab.close.width <= tab.rect.x + tab.visible_width + 0.01 {
+            let close_clip = Rect::new(tab.close.x, tab.close.y, tab.close.width, tab.close.height);
+            draw_text(
+                fonts,
+                pixmap,
+                UiText {
+                    text: "\u{00d7}",
+                    x: tab.close.x + 2.0,
+                    y: tab.close.y,
+                    font_size: style.font_size * 1.1,
+                    color: theme.tab_close,
+                    clip: close_clip,
+                },
+            );
+        }
+    }
+
+    // Bottom border of the bar.
+    let border = Rect::new(0.0, style.height - 1.0, bar_width, 1.0);
+    let border_clip = Clip::from_rect(border, pixmap);
+    fill_rect(
+        pixmap,
+        border.x,
+        border.y,
+        border.width,
+        border.height,
+        theme.tab_border,
+        &border_clip,
+    );
+}
+
+/// Rough text width without shaping (ASCII ~0.56em, other glyphs ~1em).
+fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    let em = text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.56 } else { 1.0 })
+        .sum::<f32>();
+    em * font_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(titles: &[&str]) -> Vec<TabBarItem> {
+        titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| TabBarItem::new(*t, i == 0))
+            .collect()
+    }
+
+    #[test]
+    fn tabs_are_laid_out_left_to_right() {
+        let items = items(&["a.md", "b.md"]);
+        let layout = TabBarLayout::compute(&items, 800.0, TabBarStyle::default());
+        assert_eq!(layout.tabs.len(), 2);
+        assert!(layout.tabs[0].rect.x < layout.tabs[1].rect.x);
+        assert!(layout.tabs[0].rect.x >= 0.0);
+        assert!(layout.tabs[1].rect.x >= layout.tabs[0].rect.x + layout.tabs[0].rect.width);
+    }
+
+    #[test]
+    fn tab_title_hit_activates() {
+        let items = items(&["a.md", "b.md"]);
+        let layout = TabBarLayout::compute(&items, 800.0, TabBarStyle::default());
+        let tab = layout.tabs[1];
+        let x = tab.rect.x + tab.rect.width * 0.25;
+        assert_eq!(layout.hit_test(x, 10.0), TabHit::Tab(1));
+    }
+
+    #[test]
+    fn close_button_hit_closes() {
+        let items = items(&["a.md"]);
+        let layout = TabBarLayout::compute(&items, 800.0, TabBarStyle::default());
+        let close = layout.tabs[0].close;
+        assert_eq!(
+            layout.hit_test(close.x + close.width * 0.5, close.y + close.height * 0.5),
+            TabHit::Close(0)
+        );
+    }
+
+    #[test]
+    fn body_and_empty_space_are_background() {
+        let items = items(&["a.md", "b.md"]);
+        let layout = TabBarLayout::compute(&items, 800.0, TabBarStyle::default());
+        assert_eq!(layout.hit_test(799.0, 10.0), TabHit::Background);
+        assert_eq!(layout.hit_test(10.0, 100.0), TabHit::Background);
+    }
+
+    #[test]
+    fn narrow_window_clips_and_hides_off_screen_tabs() {
+        let items = items(&["a.md", "b.md", "c.md", "d.md"]);
+        let layout = TabBarLayout::compute(&items, 150.0, TabBarStyle::default());
+        assert!(!layout.tabs.is_empty());
+        for tab in &layout.tabs {
+            assert!(tab.rect.x < 150.0);
+            assert!(tab.visible_width <= tab.rect.width);
+        }
+        // The visible strip still resolves to a tab, not the background.
+        assert!(!matches!(layout.hit_test(149.0, 10.0), TabHit::Background));
+    }
+
+    #[test]
+    fn truncated_tab_close_is_not_hit_testable() {
+        // One wide tab clipped so its close button falls outside the visible area.
+        let items = items(&["a very long tab title that should be quite wide"]);
+        let style = TabBarStyle::default();
+        let layout = TabBarLayout::compute(&items, 80.0, style);
+        let tab = layout.tabs[0];
+        assert!(tab.visible_width < tab.rect.width);
+        assert!(tab.close.x + tab.close.width > tab.rect.x + tab.visible_width);
+        // Clicking the visible part must activate, never close.
+        assert_eq!(layout.hit_test(40.0, 10.0), TabHit::Tab(0));
+    }
+}

@@ -159,19 +159,36 @@ fn draw_line(
 
 /// Rasterize a single glyph from the swash cache and blend it into the pixmap.
 fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &Glyph, view: &Viewport, clip: &Clip) {
+    let x0 = glyph.x + view.origin_x.floor() as i32;
+    let y0 = (glyph.y as f32 + view.origin_y - view.scroll_y).floor() as i32;
+    draw_cached_glyph(fonts, pixmap, glyph.cache_key, x0, y0, glyph.color, clip);
+}
+
+/// Rasterize an already-positioned cache key and blend it into the pixmap.
+///
+/// `x` / `y` are the pre-placement glyph origin in device pixels; the swash
+/// image's left/top placement is applied here. Shared by document drawing and
+/// the tab-bar UI.
+pub(crate) fn draw_cached_glyph(
+    fonts: &mut Fonts,
+    pixmap: &mut Pixmap,
+    cache_key: cosmic_text::CacheKey,
+    x: i32,
+    y: i32,
+    color: Color,
+    clip: &Clip,
+) {
     let Fonts {
         font_system,
         swash_cache,
         ..
     } = fonts;
-    let Some(image) = swash_cache.get_image(font_system, glyph.cache_key).as_ref() else {
+    let Some(image) = swash_cache.get_image(font_system, cache_key).as_ref() else {
         return;
     };
 
-    let x0 = glyph.x + view.origin_x.floor() as i32;
-    let y0 = (glyph.y as f32 + view.origin_y - view.scroll_y).floor() as i32;
-    let x0 = x0 + image.placement.left;
-    let y0 = y0 - image.placement.top;
+    let x0 = x + image.placement.left;
+    let y0 = y - image.placement.top;
 
     match image.content {
         cosmic_text::SwashContent::Mask => {
@@ -183,7 +200,7 @@ fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &Glyph, view: &View
                     if alpha == 0 {
                         continue;
                     }
-                    blend_pixel(pixmap, x0 + ox, y0 + oy, clip, glyph.color, alpha);
+                    blend_pixel(pixmap, x0 + ox, y0 + oy, clip, color, alpha);
                 }
             }
         }
@@ -209,27 +226,35 @@ fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &Glyph, view: &View
 
 /// Integer, half-open clip rectangle (already clamped to the pixmap).
 #[derive(Debug, Clone, Copy)]
-struct Clip {
+pub(crate) struct Clip {
     x0: i32,
     y0: i32,
     x1: i32,
     y1: i32,
 }
 
+impl Clip {
+    /// Build a clip rectangle clamped to the pixmap bounds.
+    pub(crate) fn from_rect(rect: Rect, pixmap: &Pixmap) -> Self {
+        let pw = pixmap.width() as f32;
+        let ph = pixmap.height() as f32;
+        let x0 = rect.x.floor().max(0.0) as i32;
+        let y0 = rect.y.floor().max(0.0) as i32;
+        let x1 = (rect.x + rect.width).ceil().min(pw) as i32;
+        let y1 = (rect.y + rect.height).ceil().min(ph) as i32;
+        Clip {
+            x0,
+            y0,
+            x1: x1.max(x0),
+            y1: y1.max(y0),
+        }
+    }
+}
+
 fn clip_for(view: &Viewport, pixmap: &Pixmap) -> Clip {
     let pw = pixmap.width() as f32;
     let ph = pixmap.height() as f32;
-    let rect = view.clip.unwrap_or(Rect::new(0.0, 0.0, pw, ph));
-    let x0 = rect.x.floor().max(0.0) as i32;
-    let y0 = rect.y.floor().max(0.0) as i32;
-    let x1 = (rect.x + rect.width).ceil().min(pw) as i32;
-    let y1 = (rect.y + rect.height).ceil().min(ph) as i32;
-    Clip {
-        x0,
-        y0,
-        x1: x1.max(x0),
-        y1: y1.max(y0),
-    }
+    Clip::from_rect(view.clip.unwrap_or(Rect::new(0.0, 0.0, pw, ph)), pixmap)
 }
 
 /// Blend a straight-alpha source color into the (premultiplied) pixmap.
@@ -259,7 +284,15 @@ fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, clip: &Clip, color: Color, c
 
 /// Fill a rectangle with a straight-alpha color, alpha-blending it over the
 /// existing (premultiplied) pixmap content.
-fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color, clip: &Clip) {
+pub(crate) fn fill_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: Color,
+    clip: &Clip,
+) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }

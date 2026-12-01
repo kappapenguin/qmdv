@@ -6,14 +6,15 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 1 完了 → Phase 1.5（Phase 1 レビュー指摘修正）完了**
+- 現在フェーズ: **Phase 2a（マルチウィンドウ・タブ・自動リロード）完了 → Phase 2b 待ち**
 
 ## 全体進捗チェックリスト
 
 - [x] Phase 0: 基盤セットアップ（AGENTS.md / TEMP.md / git init / Cargo Workspace 6クレート / ビルドテストパイプライン）
 - [x] Phase 1: MVP ビューア（単一ウィンドウ、GFM 基本描画、仮想スクロール、--bench-startup 計測）
 - [x] Phase 1.5: Phase 1 設計レビュー指摘の修正（Critical 4 / Major 7 / Minor 8）
-- [ ] Phase 2: マルチウィンドウ・タブ・ディレクトリツリー・検索・自動リロード・テーマ・ズーム
+- [x] Phase 2a: マルチウィンドウ・タブ・自動リロード（`Ctrl+Shift+N`/`Ctrl+T`/`Ctrl+O`/`Ctrl+W`/`Ctrl+Tab`/`Ctrl+1..9`、`notify` 監視、タブバー）
+- [ ] Phase 2b: ディレクトリツリー・検索・テキスト選択コピー・テーマ・ズーム
 - [ ] Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応
 - [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
@@ -33,11 +34,20 @@
   - `Renderer` から `Fonts` を分離（アプリが 1 インスタンス保持）。コードブロックの可視行のみシェイプ。描画はアルファブレンド対応。
   - `--bench-startup` が背景初回フレームとテキスト初回描画を両方計測。ホイール方向・DPI 補正、Pixmap/surface 再確保の最適化。
   - テスト 23 件 → **47 件**。`build / test / clippy -D warnings / fmt` すべてクリーン。
+- 2026-12-01: **Phase 2a 完了（マルチウィンドウ・タブ・自動リロード）**。
+  - `qmdv-core/tabs.rs` を追加: `TabSet`（`TabId` / 追加・削除・切替・次/前・番号指定・スクロール保持・「更新済み」マーカー・エラータブ・プレースホルダ・FNV ハッシュによる無変更リロード抑止）。ユニットテスト 14 件。
+  - `qmdv-render/tabs.rs` + `ui.rs`: タブバーのレイアウト・ヒットテスト（タブ本体/×ボタン/背景）・描画、UI テキスト描画。`Renderer::render_in(fonts, frame, origin, clip)` を追加し、タブバー下の本文領域へ origin/clip 付き描画。テーマにタブバー色を追加。テスト 6 件（ヒットテスト・クリップ・render_in）。
+  - `qmdv-app`: `ApplicationHandler` で複数 `WindowId` を管理（`HashMap<WindowId, WindowState>`）。ウィンドウごとに `TabSet` とタブ別 `Renderer` を保持し、`Fonts` はプロセスで 1 インスタンス共有。`notify` 8 で親ディレクトリを監視（単一 watcher + `EventLoopProxy`）、アクティブタブは即再読込・非アクティブは `●` マーカー。失敗時は 250ms×2 回リトライ。`rfd` 0.18 のネイティブファイルダイアログ。
+  - ショートカット: `Ctrl+Shift+N`（新ウィンドウ＝アクティブファイルを開き直す）/ `Ctrl+T` / `Ctrl+O` / `Ctrl+W`（最後のタブでウィンドウ終了）/ `Ctrl+Tab`・`Ctrl+Shift+Tab` / `Ctrl+1..9`。D&D（`DroppedFile`）でタブ追加。全ウィンドウ終了でプロセス終了。
+  - `fixtures/sample2.md`（テーブル・タスクリスト・引用/アラート・コード・ネストリスト・日本語段落）を追加。
+  - テスト **47 件 → 68 件**（core 45 / render 20 / 他 3）。`build / test / clippy -D warnings / fmt` クリーン。起動計測はテキスト初回 72.0〜94.1ms / RAM 25.8〜25.9MB で目標内。`qmdv fixtures/sample.md` の 3 秒生存、および起動中のファイル書換え後も生存することを確認。
 
 ## 次に着手すべきタスク（優先順）
 
-1. **Phase 2: マルチウィンドウ・タブ・ディレクトリツリー・検索・自動リロード・テーマ・ズーム**（担当: `general` + Flash）
-   - Phase 1 の成果物（`Document` / `Renderer` / `Fonts`）を流用。複数ドキュメントのタブ管理は `qmdv-core` に状態モデルを追加。
+1. **Phase 2b: ディレクトリツリー・検索・テキスト選択コピー・テーマ・ズーム**（担当: `general` + Flash）
+   - 2a の `TabSet` / `WindowState` / タブバー UI 基盤を流用。ディレクトリツリーはサイドパネルとして `WindowState` に追加し、選択でタブを開く。
+   - テキスト選択は `Fragment.byte_range` と `Glyph.x/y/w` を使った行内ヒットテスト + 選択ハイライト描画（`Renderer::render_in` の clip と併用）。
+   - テーマ切替は `Theme` を差し替えて全ウィンドウの `tab_style`・Renderer 高さキャッシュを再構築。
 2. Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応
 3. Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 4. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
@@ -54,8 +64,11 @@
 | 2026-12-01 | 39.28 | 75.92 | 23.03 | fixtures/sample.md | Phase 1.5 修正後 2/3 |
 | 2026-12-01 | 42.23 | 78.77 | 22.97 | fixtures/sample.md | Phase 1.5 修正後 3/3 |
 | 2026-12-01 | 25.10〜39.81 | 46.06〜66.44 | 23.06〜23.14 | fixtures/sample.md | 参考: 追加 5 回のレンジ |
+| 2026-12-01 | 49.46 | 90.68 | 25.80 | fixtures/sample.md | Phase 2a 1/3（1000x800・タブバー含む・notify 9） |
+| 2026-12-01 | 55.72 | 94.09 | 25.82 | fixtures/sample.md | Phase 2a 2/3 |
+| 2026-12-01 | 38.93 | 71.96 | 25.89 | fixtures/sample.md | Phase 2a 3/3 |
 
-- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（テキスト 75.9〜94.7ms、RAM 約 23MB）。
+- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 2a: テキスト 72.0〜94.1ms、RAM 25.8〜25.9MB）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
 
 ## 設計上の決定事項
@@ -63,6 +76,9 @@
 - GUI 構成: カスタム軽量描画（`winit` + `softbuffer` + `tiny-skia` + `cosmic-text`）。保守性・マルチプラットフォーム性を損なわないよう OS 依存コードを禁止し、描画ロジックはヘッドレステスト可能なクレートに分離。
 - メモリ予算: 合計 ≦ 45MB 目標（上限 50MB）。画像/数式/Mermaid キャッシュは共通 LRU 上限 10MB。
 - モデル運用: 実装は **`opencode-go/deepseek-v4.1-flash` 主軸**（リミット節約）。Pro は複雑なアルゴリズム・アーキテクチャ判断に限定。レビューのみ `google/gemini-4-neon`。※ Phase 1 の実装サブエージェントのみ本ルール確定前に Pro で起動済み。
+- タブ/ウィンドウ状態: 論理状態は `qmdv-core::tabs::TabSet`（ウィンドウ非依存・ヘッドレステスト可能）。`qmdv-app` は `WindowId -> WindowState` のマップを持ち、`WindowState` が `TabSet` とタブ別 `Renderer` を所有する。`Fonts` は `App` が 1 つだけ持ち全ウィンドウへ借用渡しする。
+- 自動リロード: `notify::RecommendedWatcher` を 1 本だけ生成し、開いているファイルの親ディレクトリ（非再帰）を監視。イベントは `EventLoopProxy<UserEvent>` で UI スレッドへ送り、ハッシュ比較で無変更を無視。編集ソフトの一時ファイルリネーム対策として 250ms 間隔で最大 2 回再読込をリトライ。`ControlFlow::WaitUntil` はリトライ待ちにのみ使用。
+- タブバー UI: 幾何計算・ヒットテストは `qmdv-render::tabs`（フォント不要）、描画は `draw_tab_bar` が文書と同じグリフキャッシュを使用。本文は `Renderer::render_in(origin, clip)` でタブバー下に描画し、背景は描画側で全ピクセルを塗ってからタブバーを上書きする。
 
 ## 既知の課題・ブロッカー
 
@@ -71,6 +87,13 @@
 - 引用内テキスト色は本文と同色（引用バーのみ描画）。muted 色は Phase 2 のテーマ対応で。
 - DPI スケーリングは論理解像度で描画→ニアレスト拡大。サブピクセル精度のネイティブスケール描画は Phase 5。
 - インラインコードの背景ボックス・画像・数式・Mermaid・フットノートは未対応（Phase 3/4）。インライン HTML はテキストとして保持・表示。
+- **Phase 2a の既知 TODO**:
+  - タブのドラッグ＆ドロップによる切り離し（別ウィンドウ化）・ウィンドウ間のタブ移動は未実装。`Ctrl+Shift+N` がアクティブファイルを新ウィンドウで開き直す代替（Phase 5）。
+  - `notify` が利用できない環境では自動リロードが無効（mtime ポーリングへのフォールバックは未実装）。watcher 生成失敗は stderr にログ出力。
+  - タブが多い場合は右端でクリップ（横スクロール・タブ幅の動的縮小は未実装）。タブバーのホバー/押下アニメーションなし。
+  - タブバーの高さ・フォントサイズは固定（34px / 13px）。テーマ・ズーム対応時に `TabBarStyle` を再計算する必要あり。
+  - `Ctrl+O` のファイルダイアログは同期呼び出し（表示中はイベントループが止まる）。
+  - 新規ウィンドウの位置・サイズは常に既定値（1000x800）。ウィンドウ位置の記憶は Phase 5。
 
 ## レビュー指摘事項
 

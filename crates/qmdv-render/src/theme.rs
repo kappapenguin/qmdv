@@ -50,6 +50,17 @@ pub struct Theme {
     pub rule: Color,
     pub marker: Color,
 
+    // Tab bar / window chrome colors.
+    pub tab_bar_bg: Color,
+    pub tab_active_bg: Color,
+    pub tab_inactive_bg: Color,
+    pub tab_text: Color,
+    pub tab_active_text: Color,
+    pub tab_border: Color,
+    pub tab_close: Color,
+    pub tab_updated: Color,
+    pub tab_error: Color,
+
     /// Base body font size in logical pixels.
     pub base_font_size: f32,
     /// Line height as a multiple of the font size.
@@ -82,6 +93,15 @@ impl Theme {
             quote_bar: Color::rgb(0xd0, 0xd7, 0xde),
             rule: Color::rgb(0xd0, 0xd7, 0xde),
             marker: Color::rgb(0x1f, 0x23, 0x28),
+            tab_bar_bg: Color::rgb(0xea, 0xee, 0xf2),
+            tab_active_bg: Color::rgb(0xff, 0xff, 0xff),
+            tab_inactive_bg: Color::rgb(0xdf, 0xe3, 0xe8),
+            tab_text: Color::rgb(0x57, 0x60, 0x6a),
+            tab_active_text: Color::rgb(0x1f, 0x23, 0x28),
+            tab_border: Color::rgb(0xd0, 0xd7, 0xde),
+            tab_close: Color::rgb(0x57, 0x60, 0x6a),
+            tab_updated: Color::rgb(0x09, 0x69, 0xda),
+            tab_error: Color::rgb(0xcf, 0x22, 0x2e),
             base_font_size: 16.0,
             line_height_factor: 1.5,
             heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],

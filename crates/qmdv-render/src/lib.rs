@@ -11,7 +11,9 @@
 mod draw;
 mod fonts;
 mod layout;
+pub mod tabs;
 mod theme;
+mod ui;
 
 pub use crate::draw::{draw, Rect, Viewport};
 pub use crate::fonts::Fonts;
@@ -68,8 +70,26 @@ impl Renderer {
 
     /// Lay out and draw the visible slice of `frame.doc` into `frame.pixmap`.
     ///
+    /// Fills the whole pixmap with the background first, so callers that need
+    /// window chrome (the tab bar) should draw it *after* this call.
+    ///
     /// Returns the best-known total document height.
     pub fn render(&mut self, fonts: &mut Fonts, frame: Frame<'_>) -> f32 {
+        self.render_in(fonts, frame, (0.0, 0.0), None)
+    }
+
+    /// Like [`Renderer::render`], but places the content at `origin` (device
+    /// logical pixels) and optionally clips it to `clip`.
+    ///
+    /// Used to draw the document body below a tab bar while keeping the
+    /// virtual-scroll coordinates relative to the document.
+    pub fn render_in(
+        &mut self,
+        fonts: &mut Fonts,
+        frame: Frame<'_>,
+        origin: (f32, f32),
+        clip: Option<Rect>,
+    ) -> f32 {
         let Frame {
             doc,
             scroll_y,
@@ -87,7 +107,10 @@ impl Renderer {
         let y_range = scroll_y..(scroll_y + height);
         let output =
             layout::layout_with_heights(fonts, doc, &mut self.heights, y_range, width, theme);
-        let view = Viewport::new(width, height, scroll_y);
+        let mut view = Viewport::new(width, height, scroll_y).with_origin(origin.0, origin.1);
+        if let Some(rect) = clip {
+            view = view.with_clip(rect);
+        }
         draw(fonts, &output.lines, pixmap, theme, &view);
         self.heights
             .total_height(doc, width, theme)
@@ -285,6 +308,45 @@ mod tests {
             "expected fewer lines at a wider viewport: {wide_total} vs {narrow_total}"
         );
         assert!(non_background_pixels(&wide, &theme) > 0);
+    }
+
+    #[test]
+    fn render_in_offsets_and_clips_content() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("# Title\n\nbody text\n");
+        let mut renderer = Renderer::new();
+        let (w, h) = (240u32, 200u32);
+        let bar = 40.0;
+        let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+        renderer.render_in(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: w as f32,
+                height: h as f32 - bar,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+            (0.0, bar),
+            Some(Rect::new(0.0, bar, w as f32, h as f32 - bar)),
+        );
+
+        // The tab-bar strip must stay untouched (background).
+        let bg = theme.background.premultiplied();
+        for y in 0..(bar as u32) {
+            let start = (y * w) as usize * 4;
+            let strip = &pixmap.data()[start..start + w as usize * 4];
+            assert!(
+                strip.chunks_exact(4).all(|px| px == bg),
+                "row {y} inside the clip-excluded strip was painted"
+            );
+        }
+        // Text must be drawn below the offset.
+        assert!(non_background_pixels(&pixmap, &theme) > 0);
     }
 
     #[test]
