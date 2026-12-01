@@ -1,5 +1,7 @@
 /target
 **/*.rs.bk
+AGENTS.md
+TEMP.md
 
 # Android build outputs and generated native libraries (never committed).
 android/.gradle/
