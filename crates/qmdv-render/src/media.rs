@@ -46,6 +46,11 @@ pub fn resolve_source(url: &str, base_dir: &Path) -> ImageSource {
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return ImageSource::Remote(url.to_owned());
     }
+    // Protocol-relative and UNC paths must never be probed: `fs::metadata`
+    // would start an SMB request. Other schemes are not local images either.
+    if url.starts_with("//") || url.starts_with("\\\\") {
+        return ImageSource::Invalid;
+    }
     match classify_link(url, base_dir) {
         LinkTarget::File(path) => ImageSource::Local(path),
         LinkTarget::External(url) => ImageSource::Remote(url),
@@ -429,6 +434,23 @@ mod tests {
         ));
         assert_eq!(resolve_source("", base), ImageSource::Invalid);
         assert_eq!(resolve_source("#anchor", base), ImageSource::Invalid);
+        // Protocol-relative / UNC paths and unsafe schemes never touch the FS.
+        assert_eq!(
+            resolve_source("//evil/share/x.png", base),
+            ImageSource::Invalid
+        );
+        assert_eq!(
+            resolve_source(r"\\server\share\x.png", base),
+            ImageSource::Invalid
+        );
+        assert_eq!(
+            resolve_source("file:///C:/Windows/System32/calc.exe", base),
+            ImageSource::Invalid
+        );
+        assert_eq!(
+            resolve_source("javascript:alert(1)", base),
+            ImageSource::Invalid
+        );
     }
 
     #[test]

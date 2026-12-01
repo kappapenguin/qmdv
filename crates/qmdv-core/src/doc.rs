@@ -718,14 +718,19 @@ impl<'a> ParserState<'a> {
             TagEnd::TableCell => self.close_leaf(offset),
             TagEnd::BlockQuote(_) => {
                 self.close_leaf(offset);
-                let frame = self.stack.pop().expect("balanced BlockQuote");
+                self.close_unclosed_details(offset);
+                let Some(frame) =
+                    self.pop_frame("BlockQuote", |f| matches!(f, Frame::Quote { .. }))
+                else {
+                    return;
+                };
                 let (kind, blocks, start_line) = match frame {
                     Frame::Quote {
                         kind,
                         blocks,
                         start_line,
                     } => (kind, blocks, start_line),
-                    _ => unreachable!(),
+                    _ => return,
                 };
                 let block = Block::new(
                     self.take_id(),
@@ -737,7 +742,11 @@ impl<'a> ParserState<'a> {
             }
             TagEnd::List(_) => {
                 self.close_leaf(offset);
-                let frame = self.stack.pop().expect("balanced List");
+                self.close_unclosed_details(offset);
+                let Some(frame) = self.pop_frame("List", |f| matches!(f, Frame::List { .. }))
+                else {
+                    return;
+                };
                 let (ordered, start, items, start_line) = match frame {
                     Frame::List {
                         ordered,
@@ -745,7 +754,7 @@ impl<'a> ParserState<'a> {
                         items,
                         start_line,
                     } => (ordered, start, items, start_line),
-                    _ => unreachable!(),
+                    _ => return,
                 };
                 let block = Block::new(
                     self.take_id(),
@@ -761,22 +770,38 @@ impl<'a> ParserState<'a> {
             }
             TagEnd::Item => {
                 self.close_leaf(offset);
-                let frame = self.stack.pop().expect("balanced Item");
+                self.close_unclosed_details(offset);
+                let Some(frame) = self.pop_frame("Item", |f| matches!(f, Frame::Item { .. }))
+                else {
+                    return;
+                };
                 let (blocks, checked) = match frame {
                     Frame::Item {
                         blocks, checked, ..
                     } => (blocks, checked),
-                    _ => unreachable!(),
+                    _ => return,
                 };
                 let item = ListItem { blocks, checked };
-                match self.stack.last_mut() {
-                    Some(Frame::List { items, .. }) => items.push(item),
-                    _ => unreachable!("Item outside List"),
+                if matches!(self.stack.last(), Some(Frame::List { .. })) {
+                    if let Some(Frame::List { items, .. }) = self.stack.last_mut() {
+                        items.push(item);
+                    }
+                } else {
+                    // Not inside a list (malformed nesting): keep the item's
+                    // content instead of dropping it.
+                    debug_assert!(false, "Item outside List");
+                    for block in item.blocks {
+                        self.push_block(block);
+                    }
                 }
             }
             TagEnd::Table => {
                 self.close_leaf(offset);
-                let frame = self.stack.pop().expect("balanced Table");
+                self.close_unclosed_details(offset);
+                let Some(frame) = self.pop_frame("Table", |f| matches!(f, Frame::Table { .. }))
+                else {
+                    return;
+                };
                 let (alignments, header, rows, start_line) = match frame {
                     Frame::Table {
                         alignments,
@@ -785,7 +810,7 @@ impl<'a> ParserState<'a> {
                         start_line,
                         ..
                     } => (alignments, header, rows, start_line),
-                    _ => unreachable!(),
+                    _ => return,
                 };
                 let block = Block::new(
                     self.take_id(),
@@ -812,10 +837,15 @@ impl<'a> ParserState<'a> {
             | TagEnd::Image => self.close_inline(offset),
             TagEnd::FootnoteDefinition => {
                 self.close_leaf(offset);
-                let frame = self.stack.pop().expect("balanced FootnoteDefinition");
+                self.close_unclosed_details(offset);
+                let Some(frame) = self.pop_frame("FootnoteDefinition", |f| {
+                    matches!(f, Frame::Footnote { .. })
+                }) else {
+                    return;
+                };
                 let (name, blocks) = match frame {
                     Frame::Footnote { name, blocks, .. } => (name, blocks),
-                    _ => unreachable!(),
+                    _ => return,
                 };
                 self.footnotes.push(Footnote {
                     name,
@@ -853,6 +883,56 @@ impl<'a> ParserState<'a> {
     fn ensure_leaf(&mut self, offset: usize) {
         if self.leaf.is_none() {
             self.open_leaf(LeafKind::Paragraph, offset);
+        }
+    }
+
+    /// Close `<details>` frames left open above the current container.
+    ///
+    /// Markdown content inside a quote / list item / footnote definition can
+    /// contain an unterminated `<details>` (the raw HTML block has no matching
+    /// close tag anywhere). The parser keeps a `Frame::Details` on the stack
+    /// until `</details>` arrives, which would otherwise sit above the enclosing
+    /// container when its `TagEnd` fires. Closing it here keeps the stack
+    /// balanced and keeps the collected content in the outer block.
+    fn close_unclosed_details(&mut self, offset: usize) {
+        let end_line = line_of(self.line_starts, offset);
+        while matches!(self.stack.last(), Some(Frame::Details { .. })) {
+            let Some(Frame::Details {
+                summary,
+                blocks,
+                open,
+                start_line,
+            }) = self.stack.pop()
+            else {
+                break;
+            };
+            let block = Block::new(
+                self.take_id(),
+                BlockKind::Details {
+                    summary,
+                    blocks,
+                    open,
+                },
+                start_line,
+                end_line,
+            );
+            self.push_block(block);
+        }
+    }
+
+    /// Pop the top frame when it matches `pred`.
+    ///
+    /// `pulldown-cmark` emits balanced start/end tags, so a mismatch means a
+    /// bug (or a future parser change); rather than panicking in release builds
+    /// we leave the stack untouched, assert in debug builds and let the caller
+    /// bail out safely.
+    fn pop_frame(&mut self, label: &str, pred: impl Fn(&Frame) -> bool) -> Option<Frame> {
+        match self.stack.last() {
+            Some(frame) if pred(frame) => self.stack.pop(),
+            _ => {
+                debug_assert!(false, "unbalanced {label} frame");
+                None
+            }
         }
     }
 
@@ -988,16 +1068,25 @@ impl<'a> ParserState<'a> {
     /// Feed raw inline HTML (`<b>`, `<kbd>`, `<img>`, `<br>`, …) into the
     /// inline builder stack.
     fn feed_inline_html(&mut self, source: &str, offset: usize) {
-        if let Some(hidden) = self.hidden_inline.clone() {
-            let tokens = html::tokenize(source);
-            if tokens.iter().any(|token| {
-                matches!(token.kind, html::TokenKind::Close(name) if name.eq_ignore_ascii_case(&hidden))
-            }) {
-                self.hidden_inline = None;
+        let tokens = html::tokenize(source);
+        let mut index = 0usize;
+        while index < tokens.len() {
+            // Still inside `<script>`/`<style>`/…: skip until its close tag.
+            if let Some(hidden) = self.hidden_inline.clone() {
+                let close = tokens[index..].iter().position(|token| {
+                    matches!(token.kind, html::TokenKind::Close(name) if name.eq_ignore_ascii_case(&hidden))
+                });
+                match close {
+                    Some(position) => {
+                        self.hidden_inline = None;
+                        index += position + 1;
+                        continue;
+                    }
+                    None => return,
+                }
             }
-            return;
-        }
-        for token in html::tokenize(source) {
+            let token = &tokens[index];
+            index += 1;
             match token.kind {
                 html::TokenKind::Text => {
                     if !token.raw.is_empty() {
@@ -1006,15 +1095,33 @@ impl<'a> ParserState<'a> {
                 }
                 html::TokenKind::Open(name) => {
                     if html::is_hidden_tag(name) {
-                        self.hidden_inline = Some(name.to_ascii_lowercase());
-                        return;
+                        // Void tags (`<meta>`, `<link>`, `<base>`, `<embed>`)
+                        // and self-closing tags have no content to hide; they
+                        // must not suppress the rest of the document.
+                        if token.self_closing || html::is_void_tag(name) {
+                            continue;
+                        }
+                        // Hide only the content up to the matching close tag,
+                        // then resume with whatever follows in this token run
+                        // (`<script>x</script>y` keeps `y`).
+                        let close = tokens[index..].iter().position(|token| {
+                            matches!(token.kind, html::TokenKind::Close(close) if close.eq_ignore_ascii_case(name))
+                        });
+                        match close {
+                            Some(position) => index += position + 1,
+                            None => {
+                                self.hidden_inline = Some(name.to_ascii_lowercase());
+                                return;
+                            }
+                        }
+                        continue;
                     }
                     if name.eq_ignore_ascii_case("br") {
                         self.push_inline(Inline::HardBreak, offset);
                         continue;
                     }
                     if name.eq_ignore_ascii_case("img") {
-                        self.push_html_image(&token, offset);
+                        self.push_html_image(token, offset);
                         continue;
                     }
                     match html::inline_kind(name) {
@@ -1052,7 +1159,26 @@ impl<'a> ParserState<'a> {
     /// Handle one raw HTML block (`HtmlBlock` leaf).
     fn finish_html_block(&mut self, text: String, start_line: usize, end_line: usize) {
         match html::classify_block(&text) {
-            HtmlBlock::Hidden => {}
+            HtmlBlock::Hidden => {
+                // The hidden element's own content is dropped, but text after
+                // its closing tag in the same raw block stays visible
+                // (`<script>x</script>y` shows `y`).
+                if let Some(rest) = html::hidden_block_remainder(&text) {
+                    let inlines = self.parse_inline_fragment(&rest);
+                    if !inlines.is_empty() {
+                        let block = Block::new(
+                            self.take_id(),
+                            BlockKind::Paragraph {
+                                inlines,
+                                align: self.current_align(),
+                            },
+                            start_line,
+                            end_line,
+                        );
+                        self.push_block(block);
+                    }
+                }
+            }
             HtmlBlock::Details(DetailsStart {
                 open,
                 summary,
@@ -1087,24 +1213,29 @@ impl<'a> ParserState<'a> {
                 }
             }
             HtmlBlock::DetailsClose => {
-                if let Some(Frame::Details {
-                    summary,
-                    blocks,
-                    open,
-                    start_line,
-                }) = self.stack.pop()
-                {
-                    let block = Block::new(
-                        self.take_id(),
-                        BlockKind::Details {
-                            summary,
-                            blocks,
-                            open,
-                        },
+                // Only close an actually open `<details>`. A stray `</details>`
+                // (e.g. inside a quote or list item) must not pop the enclosing
+                // container frame.
+                if matches!(self.stack.last(), Some(Frame::Details { .. })) {
+                    if let Some(Frame::Details {
+                        summary,
+                        blocks,
+                        open,
                         start_line,
-                        end_line,
-                    );
-                    self.push_block(block);
+                    }) = self.stack.pop()
+                    {
+                        let block = Block::new(
+                            self.take_id(),
+                            BlockKind::Details {
+                                summary,
+                                blocks,
+                                open,
+                            },
+                            start_line,
+                            end_line,
+                        );
+                        self.push_block(block);
+                    }
                 }
             }
             HtmlBlock::Heading { level, inner } => {
@@ -1134,7 +1265,10 @@ impl<'a> ParserState<'a> {
                 if !complete {
                     self.align_stack.push(align);
                 }
-                let blocks = self.import_markdown(&inner, self.depth, align);
+                // Every re-parse of HTML content must consume one level of the
+                // depth budget; otherwise deep `<div>`/`<center>` nesting would
+                // recurse without bound.
+                let blocks = self.import_markdown(&inner, self.depth.saturating_add(1), align);
                 for block in blocks {
                     self.push_block(block);
                 }
@@ -1267,31 +1401,13 @@ impl<'a> ParserState<'a> {
             self.finish_builder(builder, end);
         }
         self.close_leaf(end);
-        // An unterminated `<details>` still yields a well-formed block.
-        let end_line = line_of(self.line_starts, end);
-        while matches!(self.stack.last(), Some(Frame::Details { .. })) {
-            if let Some(Frame::Details {
-                summary,
-                blocks,
-                open,
-                start_line,
-            }) = self.stack.pop()
-            {
-                let block = Block::new(
-                    self.take_id(),
-                    BlockKind::Details {
-                        summary,
-                        blocks,
-                        open,
-                    },
-                    start_line,
-                    end_line,
-                );
-                self.push_block(block);
-            }
-        }
+        // Unwind any container frames that are still open (an unterminated
+        // `<details>`, or a document that ends inside a quote/list/footnote) so
+        // the collected content always ends up in the document.
+        self.flush_unclosed_frames(end);
         debug_assert!(self.inline_stack.is_empty());
         debug_assert!(self.leaf.is_none());
+        debug_assert!(self.stack.is_empty());
         finish_document(
             std::mem::take(&mut self.root),
             std::mem::take(&mut self.footnotes),
@@ -1299,6 +1415,101 @@ impl<'a> ParserState<'a> {
             &mut self.next_footnote,
             &mut self.next_id,
         )
+    }
+
+    /// Pop every remaining container frame, innermost first, turning it into a
+    /// block pushed into its parent.
+    fn flush_unclosed_frames(&mut self, offset: usize) {
+        let end_line = line_of(self.line_starts, offset);
+        while let Some(frame) = self.stack.pop() {
+            match frame {
+                Frame::Details {
+                    summary,
+                    blocks,
+                    open,
+                    start_line,
+                } => {
+                    let block = Block::new(
+                        self.take_id(),
+                        BlockKind::Details {
+                            summary,
+                            blocks,
+                            open,
+                        },
+                        start_line,
+                        end_line,
+                    );
+                    self.push_block(block);
+                }
+                Frame::Quote {
+                    kind,
+                    blocks,
+                    start_line,
+                } => {
+                    let block = Block::new(
+                        self.take_id(),
+                        BlockKind::Quote { kind, blocks },
+                        start_line,
+                        end_line,
+                    );
+                    self.push_block(block);
+                }
+                Frame::List {
+                    ordered,
+                    start,
+                    items,
+                    start_line,
+                } => {
+                    let block = Block::new(
+                        self.take_id(),
+                        BlockKind::List {
+                            ordered,
+                            start,
+                            items,
+                        },
+                        start_line,
+                        end_line,
+                    );
+                    self.push_block(block);
+                }
+                Frame::Item { blocks, checked } => {
+                    let item = ListItem { blocks, checked };
+                    if let Some(Frame::List { items, .. }) = self.stack.last_mut() {
+                        items.push(item);
+                    } else {
+                        for block in item.blocks {
+                            self.push_block(block);
+                        }
+                    }
+                }
+                Frame::Table {
+                    alignments,
+                    header,
+                    rows,
+                    start_line,
+                    ..
+                } => {
+                    let block = Block::new(
+                        self.take_id(),
+                        BlockKind::Table {
+                            alignments,
+                            header,
+                            rows,
+                        },
+                        start_line,
+                        end_line,
+                    );
+                    self.push_block(block);
+                }
+                Frame::Footnote { name, blocks } => {
+                    self.footnotes.push(Footnote {
+                        name,
+                        number: 0, // assigned in `finish_document`
+                        blocks,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -2088,6 +2299,52 @@ mod tests {
         assert!(kbd >= 3, "kbd not parsed: {kbd}");
     }
 
+    fn all_text(blocks: &[Block]) -> String {
+        fn walk(blocks: &[Block], out: &mut String) {
+            for block in blocks {
+                match &block.kind {
+                    BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+                        out.push_str(&flatten_text(inlines));
+                        out.push('\n');
+                    }
+                    BlockKind::List { items, .. } => {
+                        for item in items {
+                            walk(&item.blocks, out);
+                        }
+                    }
+                    BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+                        walk(blocks, out);
+                    }
+                    BlockKind::CodeBlock { text, .. } | BlockKind::RawHtml { text } => {
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                    BlockKind::Table { header, rows, .. } => {
+                        for row in header.iter().chain(rows) {
+                            for cell in row {
+                                out.push_str(&flatten_text(cell));
+                                out.push('\n');
+                            }
+                        }
+                    }
+                    BlockKind::Rule => {}
+                }
+            }
+        }
+        let mut out = String::new();
+        walk(blocks, &mut out);
+        out
+    }
+
+    fn has_details(blocks: &[Block]) -> bool {
+        blocks.iter().any(|block| match &block.kind {
+            BlockKind::Details { .. } => true,
+            BlockKind::List { items, .. } => items.iter().any(|item| has_details(&item.blocks)),
+            BlockKind::Quote { blocks, .. } => has_details(blocks),
+            _ => false,
+        })
+    }
+
     #[test]
     fn html_imports_keep_block_ids_unique_and_dense() {
         let doc =
@@ -2116,5 +2373,111 @@ mod tests {
         }
         ids.sort_unstable();
         assert_eq!(ids, (0..ids.len()).collect::<Vec<_>>());
+    }
+
+    // --- Phase 3.5a: malformed HTML regressions ---------------------------
+
+    #[test]
+    fn stray_details_close_tags_do_not_break_containers() {
+        for md in [
+            "> </details>\n",
+            "- </details>\n",
+            "> before\n>\n> </details>\n>\n> after\n",
+            "- a\n- </details>\n- b\n",
+            "1. </details>\n2. second\n",
+        ] {
+            let doc = parse(md);
+            assert!(!doc.blocks.is_empty(), "{md:?} lost every block");
+            let text = all_text(&doc.blocks);
+            if md.contains("after") {
+                assert!(text.contains("after"), "{md:?} lost content: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unclosed_details_inside_containers_is_closed_safely() {
+        for (md, needle) in [
+            (
+                "> <details>\n> <summary>S</summary>\n>\n> quoted body\n",
+                "quoted body",
+            ),
+            (
+                "- <details>\n  <summary>S</summary>\n\n  list body\n",
+                "list body",
+            ),
+            (
+                "Body[^1]\n\n[^1]: <details>\n    <summary>S</summary>\n\n    note body\n",
+                "note body",
+            ),
+        ] {
+            let doc = parse(md);
+            let text = all_text(&doc.blocks);
+            assert!(text.contains(needle), "{md:?} lost content: {text:?}");
+            assert!(has_details(&doc.blocks), "{md:?} lost the details block");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_div_wrappers_stop_at_the_depth_limit() {
+        let depth = 100;
+        let mut md = String::new();
+        for _ in 0..depth {
+            md.push_str("<div>\n");
+        }
+        md.push_str("deep body\n");
+        for _ in 0..depth {
+            md.push_str("</div>\n");
+        }
+        md.push_str("\nafter paragraph\n");
+
+        // Must return without exhausting the stack; content beyond the depth
+        // limit may be dropped (documented safe-side behaviour), but the text
+        // after the raw HTML block must survive.
+        let doc = parse(&md);
+        let text = all_text(&doc.blocks);
+        assert!(
+            text.contains("after paragraph"),
+            "lost trailing text: {text:?}"
+        );
+    }
+
+    #[test]
+    fn void_hidden_tags_do_not_hide_the_rest_of_the_paragraph() {
+        for md in [
+            "prefix <meta charset=\"utf-8\">visible text\n",
+            "prefix <link rel=\"stylesheet\" href=\"a.css\">after link\n",
+            "prefix <base href=\"/\">after base\n",
+            "prefix <embed src=\"x.swf\">after embed\n",
+            "prefix <script src=\"x.js\" />after script\n",
+        ] {
+            let doc = parse(md);
+            let text = all_text(&doc.blocks);
+            assert!(
+                text.contains("after") || text.contains("visible"),
+                "{md:?} lost the following text: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_tags_resume_text_after_their_close_tag() {
+        let doc = parse("<script>x</script>y\n");
+        let text = all_text(&doc.blocks);
+        assert!(text.contains('y'), "text after </script> lost: {text:?}");
+        assert!(!text.contains('x'), "script body leaked: {text:?}");
+
+        let doc = parse("prefix <style>p{}</style>tail\n");
+        let text = all_text(&doc.blocks);
+        assert!(text.contains("tail"), "text after </style> lost: {text:?}");
+        assert!(!text.contains("p{}"), "style body leaked: {text:?}");
+    }
+
+    #[test]
+    fn unclosed_hidden_tag_safely_hides_the_rest() {
+        let doc = parse("before\n\n<script>\nalert(1)\n");
+        let text = all_text(&doc.blocks);
+        assert!(text.contains("before"), "content lost: {text:?}");
+        assert!(!text.contains("alert"), "script body leaked: {text:?}");
     }
 }

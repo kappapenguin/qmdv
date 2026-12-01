@@ -349,10 +349,20 @@ pub struct CodeBlockStyles {
 struct CachedBlock {
     lang: String,
     text_len: usize,
+    /// Full content hash; two blocks in the same container can share `lang`
+    /// and even the same length, so length alone is not a safe cache key.
+    content_hash: u64,
     dark: bool,
     source: Arc<LineSource>,
     job: Option<Arc<HighlightJob>>,
     attempted: bool,
+}
+
+fn content_hash(text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl CodeBlockStyles {
@@ -363,21 +373,22 @@ impl CodeBlockStyles {
 
     fn highlight_for(
         &mut self,
-        block: usize,
+        block_id: usize,
         text: &str,
         lang: &str,
         dark: bool,
     ) -> (Arc<LineSource>, Option<Arc<HighlightJob>>) {
-        let stale_source = self
-            .entries
-            .get(&block)
-            .map_or(true, |entry| entry.text_len != text.len());
+        let content_hash = content_hash(text);
+        let stale_source = self.entries.get(&block_id).map_or(true, |entry| {
+            entry.text_len != text.len() || entry.content_hash != content_hash
+        });
         if stale_source {
             self.entries.insert(
-                block,
+                block_id,
                 CachedBlock {
                     lang: lang.to_owned(),
                     text_len: text.len(),
+                    content_hash,
                     dark,
                     source: Arc::new(LineSource::from_text(text)),
                     job: None,
@@ -385,7 +396,7 @@ impl CodeBlockStyles {
                 },
             );
         }
-        let entry = self.entries.get_mut(&block).expect("inserted above");
+        let entry = self.entries.get_mut(&block_id).expect("inserted above");
         if entry.lang != lang || entry.dark != dark {
             entry.lang = lang.to_owned();
             entry.dark = dark;
@@ -623,7 +634,9 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             blocks,
             open,
         } => layout_details(ctx, block.id, summary, blocks, *open, area, out),
-        BlockKind::CodeBlock { text, lang } => layout_code_block(ctx, text, lang, area, out),
+        BlockKind::CodeBlock { text, lang } => {
+            layout_code_block(ctx, block.id, text, lang, area, out)
+        }
         BlockKind::Rule => {
             let height = ctx.theme.line_height_for(ctx.theme.base_font_size);
             push_line(
@@ -1577,6 +1590,7 @@ fn measure_runs_width(ctx: &mut Ctx, runs: &[Run], font_size: f32) -> f32 {
 /// [`CodeBlockStyles`]; until then rows are drawn in the plain code color.
 fn layout_code_block(
     ctx: &mut Ctx,
+    block_id: usize,
     text: &str,
     lang: &str,
     area: Area,
@@ -1600,7 +1614,7 @@ fn layout_code_block(
 
     let (source, job) = ctx
         .code_styles
-        .highlight_for(ctx.block, text, lang, ctx.theme.dark);
+        .highlight_for(block_id, text, lang, ctx.theme.dark);
     let span_rows = job
         .as_ref()
         .map(|job| job.spans_for_range(&source, first, last));
@@ -2557,6 +2571,56 @@ mod tests {
             colors.len() > 1,
             "expected highlighted code-block tokens, got {colors:?}"
         );
+    }
+
+    #[test]
+    fn code_blocks_in_the_same_container_keep_distinct_highlight_sources() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        // Force the lazy syntect resources to load.
+        let _ = Highlighter::global();
+        let theme = Theme::light();
+        let doc = Document::parse(
+            "> ```rust\n> fn aaa() {}\n> ```\n>\n> ```rust\n> fn bbb() {}\n> ```\n",
+        );
+        let mut renderer = crate::Renderer::new();
+        let mut pixmap = tiny_skia::Pixmap::new(600, 400).expect("pixmap");
+        // Two frames so the second one is served entirely from the cache.
+        for frame in 0..2 {
+            renderer.render(
+                &mut fonts,
+                crate::Frame {
+                    doc: &doc,
+                    scroll_y: 0.0,
+                    width: 600.0,
+                    height: 400.0,
+                    pixmap: &mut pixmap,
+                    theme: &theme,
+                },
+            );
+            let text: String = renderer
+                .snapshot()
+                .expect("snapshot")
+                .lines
+                .iter()
+                .map(|line| {
+                    line.fragments
+                        .iter()
+                        .map(|fragment| fragment.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("fn aaa() {}"),
+                "frame {frame}: first code block missing: {text:?}"
+            );
+            assert!(
+                text.contains("fn bbb() {}"),
+                "frame {frame}: second code block reused the first one's cached text: {text:?}"
+            );
+        }
     }
 
     #[test]

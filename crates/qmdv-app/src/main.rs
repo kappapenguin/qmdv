@@ -2119,7 +2119,9 @@ impl App {
             }
             LinkTarget::File(path) => self.open_path_in_window(window_id, path),
             LinkTarget::External(url) => {
-                if let Err(e) = open::that(&url) {
+                // Only http(s)/mailto reach this arm (see `classify_link`).
+                // Detach so a slow URL handler never blocks the UI thread.
+                if let Err(e) = open::that_detached(&url) {
                     eprintln!("qmdv: failed to open {url}: {e}");
                 }
             }

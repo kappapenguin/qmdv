@@ -107,7 +107,11 @@ static RESOURCES: OnceLock<Resources> = OnceLock::new();
 
 fn resources() -> &'static Resources {
     RESOURCES.get_or_init(|| Resources {
-        syntaxes: SyntaxSet::load_defaults_newlines(),
+        // Lines are highlighted one at a time *without* their trailing newline
+        // (the layout owns line splitting). The `newlines` syntax set assumes
+        // every input line ends in `\n`, which leaves `//`/`#` comments and
+        // other line-ending constructs open into the following lines.
+        syntaxes: SyntaxSet::load_defaults_nonewlines(),
         themes: ThemeSet::load_defaults(),
     })
 }
@@ -326,23 +330,38 @@ impl<'a> LineHighlighter<'a> {
     }
 
     /// Highlight one line, returning spans whose ranges cover the whole input.
+    ///
+    /// The line has no trailing newline. Empty lines are still parsed so the
+    /// parse state advances exactly like a full-file pass would.
     pub fn highlight_line(&mut self, line: &str) -> Vec<StyledSpan> {
+        let Ok(ops) = self.parse_state.parse_line(line, self.syntax_set) else {
+            return if line.is_empty() {
+                Vec::new()
+            } else {
+                vec![StyledSpan {
+                    range: 0..line.len(),
+                    style: HighlightStyle::from_style(Style::default()),
+                }]
+            };
+        };
         if line.is_empty() {
             return Vec::new();
         }
-        let Ok(ops) = self.parse_state.parse_line(line, self.syntax_set) else {
-            return vec![StyledSpan {
-                range: 0..line.len(),
-                style: HighlightStyle::from_style(Style::default()),
-            }];
-        };
         let mut spans = Vec::new();
         for (style, text, range) in
             RangedHighlightIterator::new(&mut self.highlight_state, &ops, line, &self.highlighter)
         {
             if !text.is_empty() {
+                // `nonewlines` ranges are already relative to this line; clamp
+                // defensively so a stray newline can never produce an
+                // out-of-range span.
+                let start = range.start.min(line.len());
+                let end = range.end.min(line.len());
+                if start >= end {
+                    continue;
+                }
                 spans.push(StyledSpan {
-                    range,
+                    range: start..end,
                     style: HighlightStyle::from_style(style),
                 });
             }
@@ -538,6 +557,104 @@ mod tests {
             assert_eq!(position, line.len(), "spans must cover the whole line");
             // `&line[range]` is the expected token text.
             assert_eq!(&line[0..spans[0].range.end], spans[0].text(&line));
+        }
+    }
+
+    #[test]
+    fn line_comments_do_not_leak_into_following_lines() {
+        let highlighter = highlighter();
+        for (token, first, second) in [
+            ("rust", "// comment", "fn main() {}"),
+            ("yaml", "# comment", "key: value"),
+            ("python", "# comment", "def main(): pass"),
+        ] {
+            let combined = format!("{first}\n{second}");
+            let source = LineSource::from_text(&combined);
+            let syntax = highlighter.syntax_for_token(token);
+            let job = highlighter.prepare(&source, syntax, false, true);
+            assert!(job.is_full());
+            let after = job.spans_for_line(&source, 1);
+
+            let solo_source = LineSource::from_text(second);
+            let solo = highlighter
+                .prepare(&solo_source, syntax, false, true)
+                .spans_for_line(&solo_source, 0);
+            assert_eq!(after, solo, "{token}: line comment leaked");
+        }
+    }
+
+    #[test]
+    fn empty_lines_advance_the_parse_state() {
+        let highlighter = highlighter();
+        for (token, commented, code) in [
+            ("rust", "// comment", "fn main() {}"),
+            ("yaml", "# comment", "key: value"),
+        ] {
+            let text = format!("{commented}\n\n{code}");
+            let source = LineSource::from_text(&text);
+            let syntax = highlighter.syntax_for_token(token);
+            let job = highlighter.prepare(&source, syntax, false, true);
+            let after = job.spans_for_line(&source, 2);
+
+            let solo_source = LineSource::from_text(code);
+            let solo = highlighter
+                .prepare(&solo_source, syntax, false, true)
+                .spans_for_line(&solo_source, 0);
+            assert_eq!(
+                after, solo,
+                "{token}: state was not advanced over the blank line"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_line_constructs_close_and_resume_highlighting() {
+        let highlighter = highlighter();
+        let text = "/* block\n   still a comment */\nfn main() {}";
+        let source = LineSource::from_text(text);
+        let syntax = highlighter.syntax_for_token("rust");
+        let job = highlighter.prepare(&source, syntax, false, true);
+
+        // The comment body spans the whole middle line.
+        let middle = source.display_line(1, TAB_WIDTH).unwrap().into_owned();
+        let middle_spans = job.spans_for_line(&source, 1);
+        let middle_style = style_of(&middle_spans, &middle, "still");
+        let default = {
+            let theme = highlighter.theme(false);
+            let foreground = theme
+                .settings
+                .foreground
+                .unwrap_or(syntect::highlighting::Color {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 255,
+                });
+            Rgb {
+                r: foreground.r,
+                g: foreground.g,
+                b: foreground.b,
+            }
+        };
+        assert_ne!(middle_style.fg, default, "block comment not highlighted");
+
+        // The code after the comment uses the normal keyword color.
+        let after = job.spans_for_line(&source, 2);
+        let line = source.display_line(2, TAB_WIDTH).unwrap().into_owned();
+        let keyword = style_of(&after, &line, "fn");
+        assert_ne!(
+            keyword.fg, default,
+            "code after block comment lost its style"
+        );
+        assert_ne!(keyword.fg, middle_style.fg);
+
+        // Ranges stay inside the un-newlined line.
+        for (index, spans) in [job.spans_for_line(&source, 0), middle_spans, after]
+            .iter()
+            .enumerate()
+        {
+            let display = source.display_line(index, TAB_WIDTH).unwrap().into_owned();
+            assert_eq!(spans.last().map(|span| span.range.end), Some(display.len()));
         }
     }
 

@@ -252,6 +252,27 @@ pub fn is_hidden_tag(name: &str) -> bool {
     )
 }
 
+/// HTML void elements (they never have a closing tag or content).
+pub fn is_void_tag(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
 /// Inline tags mapped to renderer styles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineKind {
@@ -506,6 +527,41 @@ pub fn is_hidden_block(raw: &str) -> bool {
     matches!(classify_block(raw), HtmlBlock::Hidden)
 }
 
+/// Visible text that follows the hidden content of a script/style-like raw
+/// block (`<script>x</script>y` → `"y"`).
+///
+/// Returns `None` when the block has no hidden element, or when a non-void
+/// hidden element is never closed (its content runs to the end of the block and
+/// stays hidden).
+pub fn hidden_block_remainder(raw: &str) -> Option<String> {
+    let tokens = tokenize(raw);
+    let mut index = 0usize;
+    let mut hidden_until = 0usize;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        match token.kind {
+            TokenKind::Text => index += 1,
+            TokenKind::Open(name) if is_hidden_tag(name) => {
+                if token.self_closing || is_void_tag(name) {
+                    // No content of its own; only the tag itself is hidden.
+                    hidden_until = token.end;
+                    index += 1;
+                    continue;
+                }
+                let close = tokens[index + 1..].iter().position(|token| {
+                    matches!(token.kind, TokenKind::Close(close) if close.eq_ignore_ascii_case(name))
+                });
+                let offset = close?;
+                hidden_until = tokens[index + 1 + offset].end;
+                index += offset + 2;
+            }
+            TokenKind::Open(_) | TokenKind::Close(_) => break,
+        }
+    }
+    let rest = raw.get(hidden_until..).unwrap_or("").trim();
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
 /// Parse a length attribute (`"120"`, `"120px"`, `"50%"`). Percentages are
 /// not resolved here (no containing block is known), so they return `None`.
 pub fn parse_length(value: &str) -> Option<f32> {
@@ -649,6 +705,24 @@ mod tests {
             other => panic!("expected wrapper, got {other:?}"),
         }
         assert!(matches!(classify_block("<unknown-box>x"), HtmlBlock::Raw));
+    }
+
+    #[test]
+    fn hidden_block_remainder_keeps_text_after_the_close_tag() {
+        assert_eq!(
+            hidden_block_remainder("<script>x</script>y").as_deref(),
+            Some("y")
+        );
+        assert_eq!(hidden_block_remainder("<script>x</script>"), None);
+        assert_eq!(
+            hidden_block_remainder("<meta charset=\"utf-8\">\nvisible").as_deref(),
+            Some("visible")
+        );
+        assert_eq!(hidden_block_remainder("<script>unclosed"), None);
+        assert_eq!(
+            hidden_block_remainder("<style>p{}</style><b>hi</b>").as_deref(),
+            Some("<b>hi</b>")
+        );
     }
 
     #[test]

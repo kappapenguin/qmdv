@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 3b-2（GitHub 互換 HTML タグ + 画像表示〔非同期デコード・共通 10MB LRU〕）完了 → Phase 4（LaTeX 数式 + Mermaid）待ち**
+- 現在フェーズ: **Phase 3.5a（Phase 3 レビュー Critical 5 件の修正）完了 → Phase 3.5b（Major: メモリ・テーブル・検索ハイライト）待ち**
 
 ## 全体進捗チェックリスト
 
@@ -20,6 +20,8 @@
 - [x] Phase 3a: コード閲覧（ガター・折り返し・横スクロール）+ 遅延ロード型シンタックスハイライト
 - [x] Phase 3b-1: GFM フル対応（テーブル整列・タスクリスト・脚注・GitHub Alerts・見出しアンカー/リンク遷移・TOC アウトライン・インラインコード背景）
 - [x] Phase 3b-2: HTML タグ表示の GitHub 互換化 + 画像の非同期デコード（共通 LRU 10MB）
+- [x] Phase 3.5a: Phase 3 レビュー Critical 5 件の修正（details 整合・危険スキーム拒否・syntect 改行・HTML 深さ/void・ハイライトキー衝突）
+- [ ] Phase 3.5b: Phase 3 レビュー Major（メモリ・テーブル・検索ハイライト）
 - [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
@@ -103,6 +105,14 @@
   - フィクスチャ: `fixtures/assets/sample.png`（16×16）/ `sample.svg`（120×80）、`fixtures/generate_assets.ps1`、`fixtures/sample4.md`（Markdown/HTML 画像・幅指定・欠損・リモート、details open/閉、kbd/sup/sub/br/align、h3、テーブル）。
   - テスト **168 件 → 194 件**（core 99 / render 77 / highlight 9 / app 7 / 他 2）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 50.2〜80.5ms / 26.5MB、sample4.md 47.4〜48.9ms / 25.2MB。`qmdv fixtures/sample4.md` の 4 秒生存と定常 27.1MB（画像デコード後）を確認。
 
+- 2026-12-01: **Phase 3.5a 完了（Phase 3 レビュー Critical 5 件の修正）**。詳細は「レビュー指摘事項」参照。
+  - C-1: `HtmlBlock::DetailsClose` はスタックトップが `Frame::Details` のときだけ閉じる。`TagEnd::{BlockQuote,List,Item,Table,FootnoteDefinition}` の前に `close_unclosed_details()` を呼び、未閉じ details を外側コンテナへ安全に畳み込む。`expect` / `unreachable!` は `pop_frame()` + `debug_assert!` の安全側動作へ置換。EOF 時は `flush_unclosed_frames()` で残った全フレーム（Quote/List/Item/Table/Footnote/Details）をブロック化して内容を失わない。
+  - C-2: `classify_link` の `External` を `http://` / `https://` / `mailto:` の明示ホワイトリストに限定し、他のスキーム（`file:` / `javascript:` / `vbscript:` / `ms-msdt:` / `search-ms:` / `powershell:` 等）は `None`。先頭の空白/制御文字を除去してから判定。`//`（プロトコル相対）と `\\`（UNC）は `None`。`media.rs` も同様に `Invalid`。`follow_link` は `open::that_detached` に変更（失敗はログのみ）。
+  - C-3: syntect を `SyntaxSet::load_defaults_nonewlines()` に変更。空行でも `parse_line` を実行して状態を進め、span 範囲は行長へクランプ。`//`・`#` コメントや複数行ブロックコメントが後続行へ漏れない回帰テストを追加。
+  - C-4: `HtmlBlock::Wrapper` の再パースで `depth.saturating_add(1)` を渡し、深い `<div>`/`<center>` でも `MAX_HTML_DEPTH=3` が効くようにした。`feed_inline_html` は void タグ（`meta`/`link`/`base`/`embed`）と自己閉じタグで非表示状態にせず、hidden タグの閉じタグを同一トークン列内で走査して閉じ後のテキストを表示に戻す。ブロック側も `hidden_block_remainder()` で `</script>` 後のテキストを表示。
+  - C-5: Markdown コードブロックのハイライトキャッシュキーをトップレベル番号から `block.id` に変更し、`text_len` に加えて内容ハッシュ（`DefaultHasher`）で照合。同一リスト/引用内の同言語・同長ブロックが混線しない回帰テストを追加。
+  - テスト **194 件 → 206 件**（core 107 / render 78 / highlight 12 / app 7 / 他 2）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 55.4〜67.9ms / 26.5MB、sample3.md 47.1〜54.6ms / 26.9MB、sample4.md 47.1〜68.3ms / 25.2MB。`qmdv fixtures/sample4.md` の 3 秒生存を確認。
+
 ## 次に着手すべきタスク（優先順）
 
 1. **Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）**（担当: `general` + Flash）
@@ -150,8 +160,11 @@
 | 2026-12-01 | 23.51 / 25.87 / 40.40 | 43.04 / 45.60 / 67.33 | 25.09〜25.18 | fixtures/sample4.md | Phase 3b-2 ビルド直後 3 回（画像/HTML 含む） |
 | 2026-12-01 | 27.59 / 27.95 / 28.55 | 47.38 / 48.41 / 48.88 | 25.10〜25.23 | fixtures/sample4.md | Phase 3b-2 最終ウォーム 3 回 |
 | 2026-12-01 | — | — | 27.13 (WS) / 10.83 (Private) | fixtures/sample4.md | 起動 4 秒後（画像デコード後・非同期デコード完了） |
+| 2026-12-01 | 48.55 / 28.90 / 35.55 | 93.24 / 55.36 / 67.92 | 26.49〜26.55 | fixtures/sample.md | Phase 3.5a ビルド直後 3 回（1 回目はコールド参考値） |
+| 2026-12-01 | 33.33 / 31.45 / 23.26 | 61.65 / 54.62 / 47.06 | 26.82〜26.93 | fixtures/sample3.md | Phase 3.5a 直後 3 回 |
+| 2026-12-01 | 38.64 / 41.83 / 25.46 | 75.63 / 68.26 / 47.07 | 25.15〜25.20 | fixtures/sample4.md | Phase 3.5a 直後 3 回（画像/HTML 含む） |
 
-- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3b-2 最終ウォーム: sample.md 50.2〜80.5ms / 26.5MB、sample4.md 47.4〜48.9ms / 25.2MB）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動してハイライトをロードした定常状態でも WS 38.6〜40.0MB（コード）/ 27.8MB（sample3.md）/ 27.1MB（sample4.md・画像デコード後）、上限 50MB 内。release ビルド直後のコールド実行ではフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因。3b-2 ビルド直後は sample.md で最大 123.8ms を観測、数回のウォーム後は 50〜80ms）。
+- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3.5a: sample.md 55.4〜93.2ms / 26.5MB、sample3.md 47.1〜61.7ms / 26.9MB、sample4.md 47.1〜75.6ms / 25.2MB。ビルド直後の 1 回目のみコールド参考値）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動してハイライトをロードした定常状態でも WS 38.6〜40.0MB（コード）/ 27.8MB（sample3.md）/ 27.1MB（sample4.md・画像デコード後）、上限 50MB 内。release ビルド直後のコールド実行ではフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因。3b-2 ビルド直後は sample.md で最大 123.8ms を観測、数回のウォーム後は 50〜80ms）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
 
 ## 設計上の決定事項
@@ -283,3 +296,16 @@
 - 現在一致ハイライトは「トップレベルブロック内の投影行」に対して行う近似。ネストリスト等で投影テキストと表示断片がずれる場合は複数行にまたがる一致の強調が不完全になり得る。
 - `SwashCache` はフレーム数ベースのクリアのみ。エントリ/バイト上限付き LRU は Phase 5。
 - ツリーのファイル追加/削除は「アクティブファイルの親ディレクトリ再走査」のみ。全ツリーの自動監視は Phase 5。
+
+### Phase 3 レビュー（2026-12-01）→ **Phase 3.5a で Critical 5 件対応済み**
+
+**Critical（すべて ✅ 対応）**
+1. ✅ 未閉じ `<details>` / 迷子 `</details>` によるパニック（C-1）。`DetailsClose` はスタックトップが `Frame::Details` のときのみ pop。Quote/List/Item/Table/FootnoteDefinition の `TagEnd` 前に `close_unclosed_details()` を実行し、EOF では `flush_unclosed_frames()` で残フレームをブロック化。`expect`/`unreachable!` は `pop_frame()` + `debug_assert!` + 安全側早期 return に置換。回帰: `stray_details_close_tags_do_not_break_containers`（`> </details>` / `- </details>` / 引用・リスト内の迷子）、`unclosed_details_inside_containers_is_closed_safely`（引用・リスト・脚注内の未閉じ details。本文と details ブロックが残る）。
+2. ✅ 危険 URI スキームの OS 実行と UNC/プロトコル相対パス（C-2）。`External` は `http://` / `https://` / `mailto:` のみ。先頭の空白・制御文字を除去してから判定し、`//` / `\\` 始まりは `None`。`media.rs` も `Invalid`。`follow_link` は `open::that_detached`。回帰: `dangerous_schemes_and_network_paths_are_rejected`（`javascript:` / `file:///…calc.exe` / `//evil/share` / `\\server\share` → `None`、`https:` / `mailto:` → `External`、相対パス → `File`）、`resolves_local_remote_data_and_invalid_sources` に UNC / `file:` / `javascript:` を追加。
+3. ✅ syntect の改行前提ミスマッチ（C-3）。`load_defaults_nonewlines()` に変更し、空行でも `parse_line` を実行。span は行長へクランプ。回帰: `line_comments_do_not_leak_into_following_lines`（Rust `//` / YAML・Python `#`）、`empty_lines_advance_the_parse_state`、`multi_line_constructs_close_and_resume_highlighting`（ブロックコメント後のキーワード色と範囲）。
+4. ✅ HTML 再パース深さ制限バイパスと hidden インラインタグによる文書消失（C-4）。`Wrapper` 再帰を `depth + 1` に。`feed_inline_html` は void / 自己閉じタグで非表示にせず、hidden タグの閉じタグを同一トークン列内で走査して閉じ後を表示。ブロック側は `hidden_block_remainder()` で `</script>` 後のテキストを表示。回帰: `deeply_nested_div_wrappers_stop_at_the_depth_limit`（100 段 + 後続段落が残る）、`void_hidden_tags_do_not_hide_the_rest_of_the_paragraph`（meta/link/base/embed/自己閉じ script）、`hidden_tags_resume_text_after_their_close_tag`（`<script>x</script>y` の `y`）、`unclosed_hidden_tag_safely_hides_the_rest`、`hidden_block_remainder_keeps_text_after_the_close_tag`。
+5. ✅ Markdown コードブロックのハイライトキャッシュキー衝突（C-5）。キャッシュキーを `block.id` にし、`text_len` + 内容ハッシュ（`DefaultHasher`）で照合。回帰: `code_blocks_in_the_same_container_keep_distinct_highlight_sources`（引用内の同言語・同長ブロック 2 つを 2 フレーム描画し、両方の `Fragment.text` が正しいこと）。
+
+**Phase 3.5b へ（未対応・スコープ外）**
+- Phase 3 レビューの Major（メモリ・テーブル・検索ハイライト）は Phase 3.5b で対応する。本フェーズでは Critical 5 件のみ。
+- 深さ上限（`MAX_HTML_DEPTH=3`）を超える HTML ネストは仕様どおり安全側で空になる（後続の通常 Markdown は失われない）。
