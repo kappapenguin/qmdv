@@ -177,7 +177,7 @@ macOS では `Ctrl` の代わりに `Cmd` も受け付けます。
 リポジトリ内の `dist/` にビルド済みバイナリを同梱しています（ビルド不要で実行できます）。
 
 - **Windows**: [`dist/qmdv.exe`](dist/qmdv.exe) — 単体で実行可能（インストーラ不要）
-- **Android**: [`dist/app-debug.apk`](dist/app-debug.apk) — 端末に転送してインストール（提供元不明アプリの許可が必要）
+- **Android**: [`dist/qmdv-android-0.1.0-debug.apk`](dist/qmdv-android-0.1.0-debug.apk) — 端末に転送してインストール（提供元不明アプリの許可が必要）
 
 > バイナリはコード署名されていません。Windows の SmartScreen 警告が出る場合は「詳細情報」→「実行」を選択してください。
 > 内容は各ビルド時点のスナップショットです。最新のソースから自分でビルドすることもできます（上記手順）。
