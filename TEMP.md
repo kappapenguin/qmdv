@@ -43,7 +43,7 @@
 
 - GUI 構成: カスタム軽量描画（`winit` + `softbuffer` + `tiny-skia` + `cosmic-text`）。保守性・マルチプラットフォーム性を損なわないよう OS 依存コードを禁止し、描画ロジックはヘッドレステスト可能なクレートに分離。
 - メモリ予算: 合計 ≦ 45MB 目標（上限 50MB）。画像/数式/Mermaid キャッシュは共通 LRU 上限 10MB。
-- モデル運用: 実装は `opencode-go/deepseek-v4-pro` 主軸、レビューのみ `google/gemini-4-neon`。
+- モデル運用: 実装は **`opencode-go/deepseek-v4.1-flash` 主軸**（リミット節約）。Pro は複雑なアルゴリズム・アーキテクチャ判断に限定。レビューのみ `google/gemini-4-neon`。※ Phase 1 の実装サブエージェントのみ本ルール確定前に Pro で起動済み。
 
 ## 既知の課題・ブロッカー
 
