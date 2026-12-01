@@ -77,22 +77,21 @@ qmdv/
 ## 4. サブエージェント・モデル運用ルール（Google API 使用量の最小化）
 
 ### 基本方針
-- 通常の実装・探索・テストは **OpenCode Go の Flash モデル（`opencode-go/deepseek-v4.1-flash`）を主力**とし、Google API（`google/*`）は**マイルストーンのレビュー時のみ**使用する。
-- **Pro（`opencode-go/deepseek-v4-pro`）はリミット消費が大きいため、複雑なアルゴリズム設計・アーキテクチャ判断・Flash で解決できない難題に限定して使用する。** 単純な実装・テスト・修正・ドキュメント更新に Pro を使わない。
+- 実装は **`opencode-go/deepseek-v4.1-flash` のみ**を使用する。
+- **`opencode-go/deepseek-v4-pro` は使用禁止**（リミット消費が大きいため）。
+- Google API（`google/*`）は**マイルストーンのレビュー時のみ** `google/gemini-4-neon` を使用する。
 - レビューはタスク単位ではなく**フェーズ / 機能まとまり単位でバッチ実行**し、呼び出し回数を最小化する。
 
 ### モデル分担表
 | 作業 | サブエージェント | モデル |
 | --- | --- | --- |
-| 通常実装・機能開発・バグ修正・テスト修正（主力） | `general` | `opencode-go/deepseek-v4.1-flash` |
-| コード探索・調査・軽量修正・ドキュメント更新 | `explore` / `general` | `opencode-go/deepseek-v4.1-flash` |
-| 複雑なアルゴリズム・アーキテクチャ設計・セカンドオピニオン（**限定**） | `general` | `opencode-go/deepseek-v4-pro` |
+| 実装・機能開発・バグ修正・テスト修正・探索・調査・ドキュメント更新（すべて） | `general` / `explore` | `opencode-go/deepseek-v4.1-flash` |
 | **設計レビュー・コードレビュー・品質ゲート（限定）** | `general` | `google/gemini-4-neon` |
 
 ### 運用ルール（リミット節約）
-- まず Flash で実装し、テストが通らない・設計に迷う等の壁に当たった時だけ Pro に引き継ぐ（その際は TEMP.md に理由を記録）。
-- Pro には**タスク全体を渡すのではなく、問題箇所に絞った指示**を渡す。
-- 探索系は必ず `explore` + Flash を使い、Pro でコードベースを読ませない。
+- 難易度にかかわらず Pro は使わない。Flash で完結させる（タスクを小さく分割して渡す）。
+- 探索系は `explore` + Flash を使う。
+- レビュー依頼時は対象ファイルの一覧と変更意図をまとめ、1 回で完結させる。
 
 ## 5. TEMP.md 引継ぎルール
 

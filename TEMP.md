@@ -75,7 +75,7 @@
 
 - GUI 構成: カスタム軽量描画（`winit` + `softbuffer` + `tiny-skia` + `cosmic-text`）。保守性・マルチプラットフォーム性を損なわないよう OS 依存コードを禁止し、描画ロジックはヘッドレステスト可能なクレートに分離。
 - メモリ予算: 合計 ≦ 45MB 目標（上限 50MB）。画像/数式/Mermaid キャッシュは共通 LRU 上限 10MB。
-- モデル運用: 実装は **`opencode-go/deepseek-v4.1-flash` 主軸**（リミット節約）。Pro は複雑なアルゴリズム・アーキテクチャ判断に限定。レビューのみ `google/gemini-4-neon`。※ Phase 1 の実装サブエージェントのみ本ルール確定前に Pro で起動済み。
+- モデル運用: 実装は **`opencode-go/deepseek-v4.1-flash` のみ**、レビューのみ `google/gemini-4-neon`。**`opencode-go/deepseek-v4-pro` は使用禁止**。※ Phase 1 の実装サブエージェントのみ本ルール確定前に Pro で起動済み。
 - タブ/ウィンドウ状態: 論理状態は `qmdv-core::tabs::TabSet`（ウィンドウ非依存・ヘッドレステスト可能）。`qmdv-app` は `WindowId -> WindowState` のマップを持ち、`WindowState` が `TabSet` とタブ別 `Renderer` を所有する。`Fonts` は `App` が 1 つだけ持ち全ウィンドウへ借用渡しする。
 - 自動リロード: `notify::RecommendedWatcher` を 1 本だけ生成し、開いているファイルの親ディレクトリ（非再帰）を監視。イベントは `EventLoopProxy<UserEvent>` で UI スレッドへ送り、ハッシュ比較で無変更を無視。編集ソフトの一時ファイルリネーム対策として 250ms 間隔で最大 2 回再読込をリトライ。`ControlFlow::WaitUntil` はリトライ待ちにのみ使用。
 - タブバー UI: 幾何計算・ヒットテストは `qmdv-render::tabs`（フォント不要）、描画は `draw_tab_bar` が文書と同じグリフキャッシュを使用。本文は `Renderer::render_in(origin, clip)` でタブバー下に描画し、背景は描画側で全ピクセルを塗ってからタブバーを上書きする。
