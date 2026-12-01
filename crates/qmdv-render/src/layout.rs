@@ -3398,6 +3398,37 @@ mod tests {
     }
 
     #[test]
+    fn markdown_code_block_with_unknown_language_gets_generic_colors() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let _ = Highlighter::global();
+        let theme = Theme::light();
+        let doc = Document::parse("```unknown-lang\nlet s = \"hello\"; // note\n```\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+        let colors: std::collections::HashSet<_> = lines
+            .iter()
+            .filter(|line| line.background.is_some())
+            .flat_map(|line| &line.fragments)
+            .flat_map(|fragment| &fragment.glyphs)
+            .map(|glyph| (glyph.color.r, glyph.color.g, glyph.color.b))
+            .collect();
+        // GitHub generic palette: keyword / string / comment.
+        assert!(
+            colors.contains(&(0xd7, 0x3a, 0x49)),
+            "keyword colour missing: {colors:?}"
+        );
+        assert!(
+            colors.contains(&(0x03, 0x2f, 0x62)),
+            "string colour missing: {colors:?}"
+        );
+        assert!(
+            colors.contains(&(0x6a, 0x73, 0x7d)),
+            "comment colour missing: {colors:?}"
+        );
+    }
+
+    #[test]
     fn code_blocks_in_the_same_container_keep_distinct_highlight_sources() {
         let Some(mut fonts) = fonts() else {
             return;

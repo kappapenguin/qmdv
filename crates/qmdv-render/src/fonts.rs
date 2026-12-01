@@ -5,6 +5,24 @@
 //! kept off the hot path where possible. [`cosmic_text::FontSystem`] is backed
 //! by `fontdb` and already performs platform + script fallback (including
 //! Japanese CJK) through its [`cosmic_text::PlatformFallback`] chain.
+//!
+//! # Japanese-first CJK shaping
+//!
+//! Han characters share code points across Chinese, Japanese and Korean, so
+//! the *font* that ends up being used decides the glyph shapes. A Windows
+//! install typically exposes several Chinese fonts (SimSun, Microsoft YaHei,
+//! …) that `fontdb`'s fallback chain may pick before a Japanese font, which
+//! renders Japanese text with Chinese glyphs. To keep the viewer
+//! Japanese-first we:
+//!
+//! 1. drop faces whose *every* family name is a known Chinese-only family
+//!    (JP/KR fonts are kept, as are fonts that also list a JP name), and
+//! 2. point the generic `sans-serif` / `serif` / `monospace` families at the
+//!    platform's Japanese UI fonts, and
+//! 3. construct the system with the `ja-JP` locale.
+//!
+//! Family lists are matched against a fixed known list (not substrings) so
+//! e.g. "Noto Sans" or "Yu Gothic" are never dropped by accident.
 
 use cosmic_text::{FontSystem, SwashCache};
 
@@ -14,10 +32,192 @@ use cosmic_text::{FontSystem, SwashCache};
 ///
 /// This is the adopted policy (not a placeholder): a periodic clear every 600
 /// frames plus an immediate clear on zoom/font changes keeps the measured
-/// working set at 26–40 MB across the benchmark fixtures. Replacing it with a
+/// working set at 26-40 MB across the benchmark fixtures. Replacing it with a
 /// custom byte-budgeted raster cache would duplicate `SwashCache`'s rasterizer
 /// for no measurable gain.
 const SWASH_CACHE_MAX_FRAMES: u32 = 600;
+
+/// Locale used for CJK shaping. Han-unification glyph selection follows this
+/// (fixed to Japanese; no user setting is planned).
+pub const LOCALE: &str = "ja-JP";
+
+/// Known Chinese-only font families (case-insensitive exact match).
+///
+/// Both English names and the localized Chinese family names that ship in the
+/// same font files are listed, so a face that exposes `Microsoft YaHei` *and*
+/// its Chinese localized name is still recognised as Chinese-only. Japanese/
+/// Korean families (Yu Gothic, Meiryo, MS Gothic, Malgun Gothic, …) are
+/// deliberately absent.
+const CHINESE_ONLY_FAMILIES: &[&str] = &[
+    // Simplified Chinese core fonts.
+    "SimSun",
+    "NSimSun",
+    "SimHei",
+    "Microsoft YaHei",
+    "Microsoft YaHei UI",
+    "DengXian",
+    "FangSong",
+    "KaiTi",
+    "STSong",
+    "STKaiti",
+    "STFangsong",
+    "Songti SC",
+    "Songti TC",
+    "PingFang SC",
+    "PingFang TC",
+    // Traditional Chinese (Taiwan/Hong Kong) fonts.
+    "Microsoft JhengHei",
+    "Microsoft JhengHei UI",
+    "MingLiU",
+    "PMingLiU",
+    "DFKai-SB",
+    // Open-source CJK fonts whose SC/TC/HK cuts are Chinese-only.
+    "Noto Sans CJK SC",
+    "Noto Sans CJK TC",
+    "Noto Sans CJK HK",
+    "Noto Serif CJK SC",
+    "Noto Serif CJK TC",
+    "Source Han Sans SC",
+    "Source Han Sans TC",
+    "Source Han Serif SC",
+    "Source Han Serif TC",
+    "Sarasa Gothic SC",
+    "Sarasa Mono SC",
+    "Sarasa Term SC",
+    // Localized (Chinese) family names for the fonts above.
+    "宋体",
+    "新宋体",
+    "黑体",
+    "微软雅黑",
+    "微软雅黑 UI",
+    "等线",
+    "仿宋",
+    "楷体",
+    "华文宋体",
+    "华文楷体",
+    "华文仿宋",
+    "宋体-简",
+    "宋体-繁",
+    "宋體-簡",
+    "宋體-繁",
+    "苹方-简",
+    "苹方-繁",
+    "蘋方-簡",
+    "蘋方-繁",
+    "微軟正黑體",
+    "微軟正黑體 Light",
+    "細明體",
+    "新細明體",
+    "標楷體",
+];
+
+/// Whether `name` is a known Chinese-only font family.
+///
+/// Matching is case-insensitive but otherwise exact: a JP/KR family such as
+/// `Yu Gothic` must never be filtered out.
+pub fn is_chinese_only_family(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && CHINESE_ONLY_FAMILIES
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Whether a face exposing `families` should be dropped.
+///
+/// Only faces whose *every* family name is Chinese-only are dropped; a font
+/// that also lists a Japanese/Korean/Latin family (or any unknown family) is
+/// kept. Faces without family names are never dropped.
+fn is_chinese_only_face<'a>(families: impl Iterator<Item = &'a str>) -> bool {
+    let mut any = false;
+    for family in families {
+        any = true;
+        if !is_chinese_only_family(family) {
+            return false;
+        }
+    }
+    any
+}
+
+/// Remove Chinese-only faces from `db`.
+///
+/// A face is dropped only when *every* family name it exposes is a known
+/// Chinese-only family. Fonts that also carry a Japanese/Korean (or Latin)
+/// family name are kept so JP text keeps working. Returns the number of
+/// removed faces (diagnostics / tests).
+pub fn drop_chinese_fonts(db: &mut fontdb::Database) -> usize {
+    let ids: Vec<fontdb::ID> = db
+        .faces()
+        .filter(|face| is_chinese_only_face(face.families.iter().map(|(name, _)| name.as_str())))
+        .map(|face| face.id)
+        .collect();
+    let removed = ids.len();
+    for id in ids {
+        db.remove_face(id);
+    }
+    removed
+}
+
+/// Generic `sans-serif` candidates per platform, most preferred first.
+#[cfg(target_os = "windows")]
+const SANS_SERIF_CANDIDATES: &[&str] = &["Yu Gothic UI", "Yu Gothic", "Meiryo", "Segoe UI"];
+#[cfg(target_os = "macos")]
+const SANS_SERIF_CANDIDATES: &[&str] = &["Hiragino Sans", "Hiragino Kaku Gothic ProN"];
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const SANS_SERIF_CANDIDATES: &[&str] = &["Noto Sans CJK JP", "Noto Sans"];
+
+/// Generic `serif` candidates per platform, most preferred first.
+#[cfg(target_os = "windows")]
+const SERIF_CANDIDATES: &[&str] = &["Yu Mincho", "MS Mincho"];
+#[cfg(target_os = "macos")]
+const SERIF_CANDIDATES: &[&str] = &["Hiragino Mincho ProN"];
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const SERIF_CANDIDATES: &[&str] = &["Noto Serif CJK JP", "Noto Serif"];
+
+/// Generic `monospace` candidates per platform, most preferred first.
+#[cfg(target_os = "windows")]
+const MONOSPACE_CANDIDATES: &[&str] = &["Cascadia Mono", "Consolas"];
+#[cfg(not(target_os = "windows"))]
+const MONOSPACE_CANDIDATES: &[&str] = &["DejaVu Sans Mono", "Noto Sans Mono"];
+
+/// Find the first candidate family that exists in `db`, returning the exact
+/// spelling stored in the database (fontdb queries compare names exactly).
+fn find_family(db: &fontdb::Database, candidates: &[&str]) -> Option<String> {
+    for candidate in candidates {
+        for face in db.faces() {
+            if let Some((name, _)) = face
+                .families
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(candidate))
+            {
+                return Some(name.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Point the generic families at the platform's Japanese fonts when available.
+fn set_generic_families(db: &mut fontdb::Database) {
+    if let Some(family) = find_family(db, SANS_SERIF_CANDIDATES) {
+        db.set_sans_serif_family(family);
+    }
+    if let Some(family) = find_family(db, SERIF_CANDIDATES) {
+        db.set_serif_family(family);
+    }
+    if let Some(family) = find_family(db, MONOSPACE_CANDIDATES) {
+        db.set_monospace_family(family);
+    }
+}
+
+/// Build a Japanese-first system font database (`fontdb` + generic families).
+pub fn system_font_database() -> fontdb::Database {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    drop_chinese_fonts(&mut db);
+    set_generic_families(&mut db);
+    db
+}
 
 /// Owns the shaping font system and the rasterization cache.
 #[derive(Debug)]
@@ -39,7 +239,7 @@ impl Fonts {
     /// [`Fonts::load_system_fonts`] to scan installed fonts.
     pub fn new() -> Self {
         let db = fontdb::Database::new();
-        let font_system = FontSystem::new_with_locale_and_db("en-US".to_owned(), db);
+        let font_system = FontSystem::new_with_locale_and_db(LOCALE.to_owned(), db);
         Self {
             font_system,
             swash_cache: SwashCache::new(),
@@ -64,13 +264,17 @@ impl Fonts {
         self.frames_since_cache_clear = 0;
     }
 
-    /// Scan and load system fonts, replacing the empty database. This enables
-    /// Latin, CJK and emoji fallback via `fontdb`.
+    /// Scan and load system fonts with Japanese-priority fallback.
+    ///
+    /// Chinese-only faces are removed, the generic families are pointed at
+    /// Japanese UI fonts and the locale is fixed to `ja-JP`, so Han
+    /// unification prefers Japanese glyph shapes.
     pub fn load_system_fonts(&mut self) {
         if self.system_loaded {
             return;
         }
-        self.font_system = FontSystem::new();
+        let db = system_font_database();
+        self.font_system = FontSystem::new_with_locale_and_db(LOCALE.to_owned(), db);
         // Font IDs change after the scan; drop any cached glyphs.
         self.clear_glyph_cache();
         self.system_loaded = true;
@@ -112,5 +316,181 @@ mod tests {
         );
         fonts.tick_frame();
         assert_eq!(fonts.frames_since_cache_clear, 1);
+    }
+
+    #[test]
+    fn chinese_families_are_recognised_case_insensitively() {
+        for name in [
+            "SimSun",
+            "NSimSun",
+            "SimHei",
+            "Microsoft YaHei",
+            "Microsoft YaHei UI",
+            "DengXian",
+            "FangSong",
+            "KaiTi",
+            "STSong",
+            "STKaiti",
+            "STFangsong",
+            "Songti SC",
+            "Songti TC",
+            "PingFang SC",
+            "PingFang TC",
+            "Microsoft JhengHei",
+            "MingLiU",
+            "PMingLiU",
+            "DFKai-SB",
+            "Noto Sans CJK SC",
+            "Noto Sans CJK TC",
+            "Noto Sans CJK HK",
+            "Noto Serif CJK SC",
+            "Source Han Sans SC",
+            "Source Han Sans TC",
+            "Source Han Serif SC",
+            "Sarasa Gothic SC",
+            "宋体",
+            "微软雅黑",
+            "微軟正黑體",
+        ] {
+            assert!(
+                is_chinese_only_family(name),
+                "{name} should be treated as Chinese-only"
+            );
+            assert!(
+                is_chinese_only_family(&name.to_ascii_uppercase()),
+                "{name} should match case-insensitively"
+            );
+        }
+    }
+
+    #[test]
+    fn japanese_and_latin_families_are_kept() {
+        for name in [
+            "Yu Gothic",
+            "Yu Gothic UI",
+            "Meiryo",
+            "Meiryo UI",
+            "MS Gothic",
+            "MS Mincho",
+            "Yu Mincho",
+            "Hiragino Sans",
+            "Hiragino Mincho ProN",
+            "Noto Sans CJK JP",
+            "Noto Serif CJK JP",
+            "Noto Sans",
+            "Malgun Gothic",
+            "Segoe UI",
+            "Consolas",
+            "Cascadia Mono",
+            "游ゴシック",
+            "SimSun-ExtB-like",
+        ] {
+            assert!(
+                !is_chinese_only_family(name),
+                "{name} must not be classified as Chinese-only"
+            );
+        }
+        // Empty / whitespace-only names are never treated as Chinese.
+        assert!(!is_chinese_only_family(""));
+        assert!(!is_chinese_only_family("   "));
+    }
+
+    #[test]
+    fn chinese_only_face_detection_keeps_mixed_fonts() {
+        assert!(is_chinese_only_face(["SimSun", "宋体"].into_iter()));
+        assert!(is_chinese_only_face(["Microsoft YaHei"].into_iter()));
+        // A face that also lists a Japanese / Korean / Latin family is kept.
+        assert!(!is_chinese_only_face(["SimSun", "Yu Gothic"].into_iter()));
+        assert!(!is_chinese_only_face(
+            ["Noto Sans CJK SC", "Noto Sans"].into_iter()
+        ));
+        assert!(!is_chinese_only_face(
+            ["SimSun", "Malgun Gothic"].into_iter()
+        ));
+        // No family names -> never dropped.
+        assert!(!is_chinese_only_face(std::iter::empty::<&str>()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_database_drops_chinese_fonts_and_keeps_japanese() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        if db.is_empty() {
+            return; // headless/CI environment without fonts: nothing to check.
+        }
+        let before: Vec<String> = db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        let removed = drop_chinese_fonts(&mut db);
+        let after: Vec<String> = db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+
+        let had_chinese = before.iter().any(|name| {
+            name.eq_ignore_ascii_case("Microsoft YaHei") || name.eq_ignore_ascii_case("SimSun")
+        });
+        if !had_chinese {
+            return; // This Windows install does not ship the Chinese fonts.
+        }
+        assert!(removed > 0, "Chinese-only faces should have been removed");
+        for blocked in ["Microsoft YaHei", "SimSun", "SimHei", "NSimSun"] {
+            assert!(
+                !after.iter().any(|name| name.eq_ignore_ascii_case(blocked)),
+                "{blocked} must not remain in the database"
+            );
+        }
+        // A Japanese font must survive the filter (when the machine has one).
+        let has_japanese = after.iter().any(|name| {
+            name.eq_ignore_ascii_case("Yu Gothic")
+                || name.eq_ignore_ascii_case("Yu Gothic UI")
+                || name.eq_ignore_ascii_case("Meiryo")
+                || name.eq_ignore_ascii_case("Noto Sans CJK JP")
+        });
+        assert!(
+            has_japanese,
+            "Japanese fonts must survive the Chinese-font filter"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loaded_fonts_use_japanese_generic_families() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        if db.is_empty() {
+            return;
+        }
+        drop_chinese_fonts(&mut db);
+        set_generic_families(&mut db);
+        // With `Yu Gothic UI` installed (Windows 10+), sans-serif resolves to it.
+        if db
+            .faces()
+            .any(|face| face.families.iter().any(|(n, _)| n == "Yu Gothic UI"))
+        {
+            let name = db.family_name(&fontdb::Family::SansSerif).to_owned();
+            assert_eq!(name, "Yu Gothic UI");
+        }
+    }
+
+    #[test]
+    fn monospace_generic_family_is_configured_when_available() {
+        let db = system_font_database();
+        if db.is_empty() {
+            return;
+        }
+        let mono = db.family_name(&fontdb::Family::Monospace);
+        assert!(!mono.is_empty(), "a monospace family should be configured");
+        // The configured family must actually resolve to a face.
+        let query = fontdb::Query {
+            families: &[fontdb::Family::Monospace],
+            ..fontdb::Query::default()
+        };
+        assert!(
+            db.query(&query).is_some(),
+            "configured monospace family should resolve to an installed face"
+        );
     }
 }

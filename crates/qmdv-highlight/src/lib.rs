@@ -31,6 +31,10 @@ use syntect::highlighting::{
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
+pub mod generic;
+
+use generic::generic_spans;
+
 /// Number of lines between parse-state checkpoints for on-demand highlighting.
 pub const CHECKPOINT_INTERVAL: usize = 100;
 
@@ -231,6 +235,8 @@ impl Highlighter {
             highlighter,
             parse_state,
             highlight_state,
+            dark,
+            generic: syntax.name == self.plain_text().name,
         }
     }
 
@@ -281,6 +287,7 @@ impl Highlighter {
         HighlightJob {
             highlighter: *self,
             dark,
+            generic: syntax.name == self.plain_text().name,
             tab_width,
             full_spans,
             checkpoints,
@@ -302,6 +309,10 @@ pub struct LineHighlighter<'a> {
     highlighter: SyntectHighlighter<'a>,
     parse_state: ParseState,
     highlight_state: HighlightState,
+    /// Theme polarity, needed for the built-in generic palette.
+    dark: bool,
+    /// Plain-text syntax: token colours come from [`generic_spans`].
+    generic: bool,
 }
 
 impl<'a> LineHighlighter<'a> {
@@ -309,6 +320,7 @@ impl<'a> LineHighlighter<'a> {
     pub fn from_state(
         highlighter: &'a Highlighter,
         dark: bool,
+        generic: bool,
         parse_state: ParseState,
         highlight_state: HighlightState,
     ) -> Self {
@@ -318,6 +330,8 @@ impl<'a> LineHighlighter<'a> {
             highlighter: syntect_highlighter,
             parse_state,
             highlight_state,
+            dark,
+            generic,
         }
     }
 
@@ -338,8 +352,23 @@ impl<'a> LineHighlighter<'a> {
     ///
     /// The line has no trailing newline. Empty lines are still parsed so the
     /// parse state advances exactly like a full-file pass would.
+    ///
+    /// When the syntax is Plain Text (unknown language / unknown file type),
+    /// the generic GitHub-palette tokenizer is used instead of syntect's
+    /// single-colour output, so comments / strings / numbers / keywords are
+    /// still visually distinct.
     pub fn highlight_line(&mut self, line: &str) -> Vec<StyledSpan> {
-        let Ok(ops) = self.parse_state.parse_line(line, self.syntax_set) else {
+        let parsed = self.parse_state.parse_line(line, self.syntax_set);
+        if self.generic {
+            return generic_spans(line)
+                .into_iter()
+                .map(|(range, kind)| StyledSpan {
+                    range,
+                    style: generic::generic_style(kind, self.dark),
+                })
+                .collect();
+        }
+        let Ok(ops) = parsed else {
             return if line.is_empty() {
                 Vec::new()
             } else {
@@ -380,6 +409,8 @@ impl<'a> LineHighlighter<'a> {
 pub struct HighlightJob {
     highlighter: Highlighter,
     dark: bool,
+    /// Plain-text job: [`generic_spans`] supplies the token colours.
+    generic: bool,
     tab_width: usize,
     /// Every line's spans for small files; `None` for checkpointed jobs.
     full_spans: Option<Vec<Vec<StyledSpan>>>,
@@ -435,6 +466,7 @@ impl HighlightJob {
         let mut lines = LineHighlighter::from_state(
             &self.highlighter,
             self.dark,
+            self.generic,
             checkpoint.parse_state,
             checkpoint.highlight_state,
         );
@@ -757,5 +789,106 @@ mod tests {
         assert!(spans
             .iter()
             .all(|span| span.text(&line).len() == span.range.len()));
+    }
+
+    // --- Phase 6e-1: generic colouring for unknown text -----------------
+
+    #[test]
+    fn unknown_language_gets_generic_token_colors() {
+        let text = "// note\nlet x = 0xFF; \"hi\" and true";
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("not-a-real-language");
+        let source = LineSource::from_text(text);
+        let job = highlighter.prepare(&source, syntax, false, true);
+
+        let comment_line = source.display_line(0, TAB_WIDTH).unwrap().into_owned();
+        let comment = job.spans_for_line(&source, 0);
+        let offset = comment_line.find("// note").unwrap();
+        let style = comment
+            .iter()
+            .find(|span| span.range.start <= offset && offset < span.range.end)
+            .expect("comment span");
+        assert_eq!(
+            (style.style.fg.r, style.style.fg.g, style.style.fg.b),
+            (0x6a, 0x73, 0x7d),
+            "generic comment color"
+        );
+
+        let code_line = source.display_line(1, TAB_WIDTH).unwrap().into_owned();
+        let spans = job.spans_for_line(&source, 1);
+        let color_at = |needle: &str| {
+            let start = code_line.find(needle).expect("needle");
+            let span = spans
+                .iter()
+                .find(|span| span.range.start <= start && start < span.range.end)
+                .expect("span");
+            (span.style.fg.r, span.style.fg.g, span.style.fg.b)
+        };
+        assert_eq!(color_at("let"), (0xd7, 0x3a, 0x49), "keyword");
+        assert_eq!(color_at("0xFF"), (0x00, 0x5c, 0xc5), "number");
+        assert_eq!(color_at("\"hi\""), (0x03, 0x2f, 0x62), "string");
+        assert_eq!(color_at("true"), (0xd7, 0x3a, 0x49), "boolean keyword");
+    }
+
+    #[test]
+    fn generic_coloring_follows_the_dark_palette() {
+        let text = "// note\nlet s = \"x\" + 42";
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("unknown-lang");
+        let source = LineSource::from_text(text);
+        let job = highlighter.prepare(&source, syntax, true, true);
+        let comment = job.spans_for_line(&source, 0);
+        assert_eq!(
+            (
+                comment[0].style.fg.r,
+                comment[0].style.fg.g,
+                comment[0].style.fg.b
+            ),
+            (0x8b, 0x94, 0x9e)
+        );
+        let line = source.display_line(1, TAB_WIDTH).unwrap().into_owned();
+        let spans = job.spans_for_line(&source, 1);
+        let keyword_offset = line.find("let").unwrap();
+        let keyword = spans
+            .iter()
+            .find(|span| span.range.start <= keyword_offset && keyword_offset < span.range.end)
+            .expect("keyword span");
+        assert_eq!(
+            (keyword.style.fg.r, keyword.style.fg.g, keyword.style.fg.b),
+            (0xff, 0x7b, 0x72)
+        );
+    }
+
+    #[test]
+    fn generic_checkpoints_reproduce_full_highlighting() {
+        let mut text = String::new();
+        for i in 0..450 {
+            text.push_str(&format!("key{i} = \"value\" # note {i}\n"));
+        }
+        let source = LineSource::from_text(&text);
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("unknown-ext");
+        let full = highlighter.prepare(&source, syntax, false, true);
+        let checkpointed = highlighter.prepare(&source, syntax, false, false);
+        assert!(checkpointed.checkpoint_count() >= 4);
+        for (first, last) in [(0, 3), (99, 102), (440, 450)] {
+            assert_eq!(
+                checkpointed.spans_for_range(&source, first, last),
+                full.spans_for_range(&source, first, last),
+                "generic range {first}..{last}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_languages_still_use_syntect_colors() {
+        let (line, spans) = spans_for("fn main() { let s = \"hello\"; }", "rust", false);
+        let keyword = style_of(&spans, &line, "fn");
+        // The Rust syntax colours `fn` through syntect, not the generic
+        // keyword palette (0xd73a49).
+        assert_ne!(
+            (keyword.fg.r, keyword.fg.g, keyword.fg.b),
+            (0xd7, 0x3a, 0x49)
+        );
     }
 }

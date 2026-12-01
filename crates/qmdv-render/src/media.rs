@@ -818,9 +818,10 @@ fn svg_options_inner(allow_data: bool) -> usvg::Options<'static> {
 fn svg_fontdb() -> std::sync::Arc<fontdb::Database> {
     static DB: std::sync::OnceLock<std::sync::Arc<fontdb::Database>> = std::sync::OnceLock::new();
     DB.get_or_init(|| {
-        let mut database = fontdb::Database::new();
-        database.load_system_fonts();
-        std::sync::Arc::new(database)
+        // Reuse the viewer's Japanese-first database (Chinese-only faces are
+        // dropped, generic families point at JP fonts) so SVG `<text>` that
+        // plays fallback picks Japanese glyph shapes too.
+        std::sync::Arc::new(crate::fonts::system_font_database())
     })
     .clone()
 }

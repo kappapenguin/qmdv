@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use crate::doc::Document;
 use crate::lines::LineSource;
-use crate::tree::is_code;
 
 /// Stable identifier of a tab within a [`TabSet`].
 pub type TabId = u64;
@@ -25,7 +24,7 @@ pub enum TabKind {
     Markdown,
     /// Read-only source-code / plain-text view with a line-number gutter.
     Code,
-    /// The file could not be read, is binary, or has an unsupported extension.
+    /// The file could not be read, or is binary (contains NUL bytes).
     Error,
 }
 
@@ -74,34 +73,13 @@ impl Tab {
     }
 }
 
-/// Plain-text extensions that are shown in the code viewer even though they
-/// are not source code (logs, config files, patches…).
-const PLAIN_TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "text", "log", "ini", "cfg", "conf", "env", "diff", "patch", "csv", "tsv",
-];
-
-/// Well-known files without a useful extension.
-const PLAIN_TEXT_FILES: &[&str] = &[
-    "makefile",
-    "dockerfile",
-    "license",
-    "licence",
-    "readme",
-    "changelog",
-    "authors",
-    "notice",
-    ".gitignore",
-    ".gitattributes",
-    ".editorconfig",
-    ".env",
-];
-
 /// Classify a loaded file into the viewer mode for it.
 ///
-/// Markdown extensions render as Markdown. Known source / plain-text
-/// extensions (and a few extension-less well-known files) use the code viewer.
-/// Files containing NUL bytes (a cheap binary detector) or unknown extensions
-/// produce an error tab rather than dumping mojibake or binary data.
+/// Markdown extensions render as Markdown. Every other file that decoded as
+/// text (no NUL bytes, valid UTF-8) opens in the read-only code viewer, even
+/// when the extension is unknown or missing — unknown text is shown with the
+/// generic token colouring instead of being rejected. Only binary content
+/// (NUL bytes) produces an error tab.
 pub fn classify(path: Option<&Path>, text: &str) -> TabKind {
     if text.as_bytes().contains(&0) {
         return TabKind::Error;
@@ -113,37 +91,20 @@ pub fn classify(path: Option<&Path>, text: &str) -> TabKind {
     if crate::tree::is_markdown(path) {
         return TabKind::Markdown;
     }
-    if is_code(path) {
-        return TabKind::Code;
-    }
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if let Some(extension) = extension {
-        if PLAIN_TEXT_EXTENSIONS.contains(&extension.as_str()) {
-            return TabKind::Code;
-        }
-        return TabKind::Error;
-    }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if PLAIN_TEXT_FILES.contains(&name.as_str()) {
-        return TabKind::Code;
-    }
-    TabKind::Error
+    // Known source / plain-text extensions, well-known extension-less files
+    // and any unknown-but-textual content all use the code viewer.
+    TabKind::Code
 }
 
 /// Whether a path would be displayed by qmdv (Markdown or the code viewer).
 ///
-/// This is a path-only check used by the sidebar to hide binary and
-/// unsupported files without reading them. Directories are not covered here;
-/// callers decide how to display them.
+/// This is a path-only check used by the sidebar to hide binary files without
+/// reading them. Known binary extensions are rejected up front; every other
+/// path is displayable because the code viewer accepts arbitrary text.
+/// Directories are not covered here; callers decide how to display them.
 pub fn is_viewable_path(path: &Path) -> bool {
-    matches!(classify(Some(path), ""), TabKind::Markdown | TabKind::Code)
+    !crate::tree::is_binary_extension(path)
+        && matches!(classify(Some(path), ""), TabKind::Markdown | TabKind::Code)
 }
 
 /// Result of [`TabSet::close`].
@@ -213,14 +174,14 @@ impl TabSet {
     }
 
     /// Open a tab from already-loaded text, choosing Markdown or the code
-    /// viewer from the path (see [`classify`]). Binary/unsupported files are
-    /// opened as an error tab, exactly like a read failure.
+    /// viewer from the path (see [`classify`]). Binary files are opened as an
+    /// error tab, exactly like a read failure.
     pub fn open_text(&mut self, path: Option<PathBuf>, text: &str) -> TabId {
         let kind = classify(path.as_deref(), text);
         if kind == TabKind::Error {
             return self.open_error(
                 path,
-                "未対応のファイル形式、またはバイナリファイルです（NUL バイトを検出）",
+                "バイナリファイルのため表示できません（NUL バイトを検出）",
             );
         }
         let id = self.alloc_id();
@@ -408,7 +369,7 @@ impl TabSet {
         let kind = classify(tab.path.as_deref(), text);
         let (mut document, code) = content_for(kind, text);
         if kind == TabKind::Error {
-            let message = "未対応のファイル形式、またはバイナリファイルです（NUL バイトを検出）";
+            let message = "バイナリファイルのため表示できません（NUL バイトを検出）";
             document = Document::parse(&error_document(tab.path.as_deref(), message));
             tab.error = Some(message.to_owned());
         } else {
@@ -661,9 +622,19 @@ mod tests {
             classify(Some(Path::new("data.bin")), "a\0b"),
             TabKind::Error
         );
+        // Unknown extensions that decoded as text open in the code viewer
+        // (Phase 6e-1; previously an error tab).
         assert_eq!(
             classify(Some(Path::new("weird.unknown-ext")), "plain text"),
-            TabKind::Error
+            TabKind::Code
+        );
+        assert_eq!(
+            classify(Some(Path::new("data.dat")), "key=value\n"),
+            TabKind::Code
+        );
+        assert_eq!(
+            classify(Some(Path::new("no-extension")), "#!/bin/sh\necho hi\n"),
+            TabKind::Code
         );
         assert_eq!(classify(None, "untitled"), TabKind::Markdown);
         assert_eq!(
@@ -729,9 +700,16 @@ mod tests {
         assert!(is_viewable_path(Path::new("Cargo.lock")));
         assert!(is_viewable_path(Path::new("notes.txt")));
         assert!(is_viewable_path(Path::new("project/Makefile")));
+        // Unknown / missing extensions are viewable (generic colouring).
+        assert!(is_viewable_path(Path::new("conf/app.weird")));
+        assert!(is_viewable_path(Path::new("data.dat")));
+        assert!(is_viewable_path(Path::new("LICENSE")));
+        assert!(is_viewable_path(Path::new("no-extension")));
+        // Known binary extensions stay hidden from the tree.
         assert!(!is_viewable_path(Path::new("photo.png")));
         assert!(!is_viewable_path(Path::new("archive.zip")));
-        assert!(!is_viewable_path(Path::new("no-extension")));
+        assert!(!is_viewable_path(Path::new("bin/tool.EXE")));
+        assert!(!is_viewable_path(Path::new("lib/libqmdv.so")));
     }
 
     // --- Phase 6b: context-menu bulk close -----------------------------

@@ -275,8 +275,9 @@ fn read_dir_sorted(dir: &Path) -> Vec<DirEntryData> {
             Ok(kind) => kind.is_dir(),
             Err(_) => path.is_dir(),
         };
-        // Files the viewer cannot display (binaries, unknown extensions) are
-        // hidden from the tree instead of opening an error tab.
+        // Files with a known binary extension are hidden from the tree;
+        // everything else (text, unknown extensions, extension-less files) is
+        // offered because the code viewer accepts any NUL-free text.
         if !is_dir && !is_viewable_path(&path) {
             continue;
         }
@@ -411,6 +412,36 @@ pub fn is_code(path: &Path) -> bool {
                 | "dart"
         )
     )
+}
+
+/// Extensions of files that the viewer never displays: images, archives,
+/// executables/libraries, office documents, media containers and databases.
+///
+/// Everything not listed here (including unknown and missing extensions) is
+/// treated as possible text and offered in the sidebar; the content check
+/// (`NUL` bytes) still rejects binaries when they are opened. `.dat` is
+/// deliberately *not* blocked: plain-text `.dat` files are common and NUL
+/// detection catches the binary ones.
+const BINARY_EXTENSIONS: &[&str] = &[
+    // Images
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "psd", "avif", "heic",
+    // Executables / libraries / objects
+    "exe", "dll", "sys", "msi", "msix", "class", "jar", "war", "pyc", "o", "obj", "lib", "so",
+    "dylib", "a", "bin", "iso", "dmg", "pkg", // Archives / compression
+    "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", // Documents
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", // Media
+    "mp3", "wav", "flac", "ogg", "m4a", "mp4", "mkv", "avi", "mov", "wmv", "webm",
+    // Fonts
+    "ttf", "otf", "woff", "woff2", "eot", // Databases
+    "db", "sqlite", "sqlite3",
+];
+
+/// Whether `path` has a known binary (non-displayable) extension.
+pub fn is_binary_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|extension| BINARY_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -635,6 +666,8 @@ mod tests {
         std::fs::write(temp.root.join("main.rs"), "fn main() {}\n").expect("write rs");
         std::fs::write(temp.root.join("photo.png"), b"\x89PNG\r\n").expect("write png");
         std::fs::write(temp.root.join("data.bin"), b"\0\0\0").expect("write bin");
+        std::fs::write(temp.root.join("runtime.exe"), b"MZ\0\0").expect("write exe");
+        std::fs::write(temp.root.join("logs.dat"), "key=value\n").expect("write dat");
         std::fs::write(temp.root.join(".hidden.md"), "# hidden\n").expect("write hidden");
 
         let state = TreeState::new(&temp.root);
@@ -644,18 +677,41 @@ mod tests {
         assert!(listed.contains(&"src".to_owned()));
         assert!(listed.contains(&"notes.md".to_owned()));
         assert!(listed.contains(&"main.rs".to_owned()));
+        // Unknown-extension text is now visible (Phase 6e-1).
+        assert!(listed.contains(&"logs.dat".to_owned()));
         for hidden in [
             ".git",
             "node_modules",
             "target",
             "photo.png",
             "data.bin",
+            "runtime.exe",
             ".hidden.md",
         ] {
             assert!(
                 !listed.contains(&hidden.to_owned()),
                 "{hidden} must be hidden from the tree"
             );
+        }
+    }
+
+    #[test]
+    fn binary_extension_blocklist_is_case_insensitive() {
+        for path in [
+            "a.png", "b.JPG", "c.exe", "d.SO", "e.zip", "f.pdf", "g.mp4", "h.db", "i.ttf",
+        ] {
+            assert!(
+                is_binary_extension(Path::new(path)),
+                "{path} should be blocked"
+            );
+            assert!(!is_viewable_path(Path::new(path)));
+        }
+        for path in ["notes.dat", "README", "Makefile", "x.weird", "Dockerfile"] {
+            assert!(
+                !is_binary_extension(Path::new(path)),
+                "{path} should not be blocked"
+            );
+            assert!(is_viewable_path(Path::new(path)));
         }
     }
 }

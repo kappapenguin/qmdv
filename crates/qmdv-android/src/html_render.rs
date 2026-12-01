@@ -723,10 +723,21 @@ fn push_spans(out: &mut String, line: &str, spans: &[StyledSpan]) {
         out.push_str(&escape_html(line));
         return;
     }
+    // Generic colouring (plain text / unknown languages) deliberately leaves
+    // unstyled gaps between tokens, so emit the text between spans as plain
+    // escaped HTML instead of dropping it.
+    let mut covered = 0usize;
     for span in spans {
-        let Some(text) = line.get(span.range.clone()) else {
+        let start = snap_boundary(line, span.range.start);
+        let end = snap_boundary(line, span.range.end);
+        if start > covered {
+            out.push_str(&escape_html(&line[covered..start]));
+            covered = start;
+        }
+        if end <= covered {
             continue;
-        };
+        }
+        let text = &line[covered.max(start)..end];
         let mut style = String::with_capacity(48);
         write!(
             style,
@@ -750,7 +761,20 @@ fn push_spans(out: &mut String, line: &str, spans: &[StyledSpan]) {
             escape_html(text)
         )
         .ok();
+        covered = end;
     }
+    if covered < line.len() {
+        out.push_str(&escape_html(&line[covered..]));
+    }
+}
+
+/// Clamp `byte` to `line` and snap it down to a character boundary.
+fn snap_boundary(line: &str, mut byte: usize) -> usize {
+    byte = byte.min(line.len());
+    while byte > 0 && !line.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    byte
 }
 
 /// HTML-escape text for both element content and quoted attribute values.
