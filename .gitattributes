@@ -1,0 +1,15 @@
+# Normalize text files to LF and mark binary artifacts so Git never mangles them.
+* text=auto eol=lf
+
+*.exe binary
+*.apk binary
+*.aab binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff2 binary
+*.gz binary
+*.zip binary
