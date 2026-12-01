@@ -195,6 +195,10 @@ fn append_block_text(block: &Block, out: &mut String) {
                 out.push('\n');
             }
         }
+        BlockKind::MathBlock { tex } => {
+            out.push_str(tex);
+            out.push('\n');
+        }
         BlockKind::Rule => out.push('\n'),
         BlockKind::RawHtml { text } => {
             out.push_str(text);
@@ -235,6 +239,7 @@ fn append_inline_text(inlines: &[Inline], out: &mut String) {
             | Inline::Subscript(children) => append_inline_text(children, out),
             Inline::Link { children, .. } => append_inline_text(children, out),
             Inline::Image { alt, .. } => out.push_str(alt),
+            Inline::Math { tex, .. } => out.push_str(tex),
             Inline::FootnoteReference { number, .. } => {
                 out.push_str(&number.to_string());
             }

@@ -13,6 +13,7 @@ mod draw;
 mod fonts;
 pub mod image_cache;
 mod layout;
+pub mod math;
 pub mod media;
 pub mod searchbar;
 pub mod selection;
@@ -29,7 +30,11 @@ pub use crate::image_cache::{
 };
 pub use crate::layout::{
     content_height, layout_lines, table_column_widths, CodeBlockStyles, Decoration, Fragment,
-    Glyph, HeightCache, ImagePlacement, ImageState, LayoutKey, LeftBar, Line, Marker, TextStyle,
+    Glyph, HeightCache, ImagePlacement, ImageState, LayoutKey, LeftBar, Line, Marker,
+    MathPlacement, TextStyle,
+};
+pub use crate::math::{
+    layout_math_box, render_math, CosmicMeasurer, MathRender, MATH_PAD, MAX_MATH_RASTER,
 };
 pub use crate::media::{
     decode_image, DecodeScheduler, ImageRequest, ImageSource, MediaContext, SharedImages,
@@ -1034,6 +1039,194 @@ mod tests {
         // The non-current row keeps the plain code background.
         let code_bg = theme.code_bg.premultiplied();
         assert_eq!(first, [code_bg[0], code_bg[1], code_bg[2]]);
+    }
+
+    fn math_render(
+        renderer: &mut Renderer,
+        fonts: &mut Fonts,
+        doc: &Document,
+        theme: &Theme,
+        shared: &SharedImages,
+        dir: std::path::PathBuf,
+        pixmap: &mut Pixmap,
+    ) -> f32 {
+        renderer.set_media(Some(MediaContext::new(dir, shared.clone())));
+        renderer.render(
+            fonts,
+            Frame {
+                doc,
+                scroll_y: 0.0,
+                width: pixmap.width() as f32,
+                height: pixmap.height() as f32,
+                pixmap,
+                theme,
+            },
+        )
+    }
+
+    #[test]
+    fn display_math_is_rendered_and_cached() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse(
+            "before\n\n$$\n\\frac{1}{2} + \\sqrt{x^2 + y^2} + \\sum_{i=0}^{n} i^2\n$$\n\nafter\n",
+        );
+        let shared = SharedImages::default();
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(720, 420).expect("pixmap");
+        let dir = std::env::temp_dir();
+        let height = math_render(
+            &mut renderer,
+            &mut fonts,
+            &doc,
+            &theme,
+            &shared,
+            dir,
+            &mut pixmap,
+        );
+        assert!(height > 0.0);
+        let snapshot = renderer.snapshot().expect("snapshot");
+        let placement = snapshot
+            .lines
+            .iter()
+            .find_map(|line| line.maths.first().cloned())
+            .expect("display math placement");
+        assert!(placement.display);
+        let image = placement.image.expect("raster");
+        assert!(image.width() > 0 && image.height() > 0);
+        assert!(image.pixels().chunks_exact(4).any(|px| px[3] > 0));
+        assert!(shared.cached_media_count() >= 1, "formula not cached");
+        assert!(non_background_pixels(&pixmap, &theme) > 0);
+
+        // A second frame reuses the same raster (same 10 MB LRU entry).
+        let before = shared.cached_media_count();
+        let mut again = Pixmap::new(720, 420).expect("pixmap");
+        let height_again = math_render(
+            &mut renderer,
+            &mut fonts,
+            &doc,
+            &theme,
+            &shared,
+            std::env::temp_dir(),
+            &mut again,
+        );
+        assert!((height - height_again).abs() < 0.01, "math height wobbled");
+        assert_eq!(shared.cached_media_count(), before, "cache entry was lost");
+    }
+
+    #[test]
+    fn inline_math_shares_the_text_line_and_baseline() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("energy $e^{i\\pi}+1=0$\n");
+        let shared = SharedImages::default();
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(640, 240).expect("pixmap");
+        math_render(
+            &mut renderer,
+            &mut fonts,
+            &doc,
+            &theme,
+            &shared,
+            std::env::temp_dir(),
+            &mut pixmap,
+        );
+        let snapshot = renderer.snapshot().expect("snapshot");
+        let line = snapshot
+            .lines
+            .iter()
+            .find(|line| !line.maths.is_empty())
+            .expect("inline math line");
+        assert!(
+            !line.fragments.is_empty(),
+            "inline math was not placed on the text line"
+        );
+        let placement = line.maths.first().expect("math");
+        assert!(!placement.display);
+        assert!(placement.y >= 0.0, "inline raster has a negative offset");
+        assert!(placement.h > 0.0);
+        assert!(non_background_pixels(&pixmap, &theme) > 0);
+    }
+
+    #[test]
+    fn invalid_math_falls_back_to_visible_tex() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("$$\n\\frac{1}{\\left(}\n$$\n");
+        let shared = SharedImages::default();
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(520, 240).expect("pixmap");
+        math_render(
+            &mut renderer,
+            &mut fonts,
+            &doc,
+            &theme,
+            &shared,
+            std::env::temp_dir(),
+            &mut pixmap,
+        );
+        let snapshot = renderer.snapshot().expect("snapshot");
+        // Either the parser accepted the input (and rendered) or the fallback
+        // text is shown; in both cases the raw TeX stays visible and nothing
+        // panicked.
+        let visible: String = snapshot
+            .lines
+            .iter()
+            .flat_map(|line| line.fragments.iter())
+            .map(|fragment| fragment.text.as_str())
+            .collect();
+        assert!(
+            visible.contains("frac") || snapshot.lines.iter().any(|line| !line.maths.is_empty()),
+            "formula content disappeared: {visible:?}"
+        );
+        assert!(non_background_pixels(&pixmap, &theme) > 0);
+    }
+
+    #[test]
+    fn sample5_fixture_renders_its_formulas() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse(include_str!("../../../fixtures/sample5.md"));
+        let shared = SharedImages::default();
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(800, 3000).expect("pixmap");
+        math_render(
+            &mut renderer,
+            &mut fonts,
+            &doc,
+            &theme,
+            &shared,
+            std::env::temp_dir(),
+            &mut pixmap,
+        );
+        let placements: Vec<_> = renderer
+            .snapshot()
+            .expect("snapshot")
+            .lines
+            .iter()
+            .flat_map(|line| line.maths.iter().cloned())
+            .collect();
+        assert!(
+            placements.len() >= 10,
+            "expected many formulas in sample5, got {}",
+            placements.len()
+        );
+        assert!(placements.iter().any(|placement| placement.display));
+        assert!(placements.iter().any(|placement| !placement.display));
+        assert!(placements.iter().all(|placement| placement.image.is_some()));
+        assert!(
+            shared.cache_used_bytes() > 0,
+            "formula rasters missing from the shared cache"
+        );
+        assert!(shared.cache_used_bytes() <= DEFAULT_IMAGE_CACHE_BYTES);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use qmdv_highlight::{HighlightJob, Highlighter};
 use crate::code::{shape_code_row, CodeRowSpec, TAB_WIDTH};
 use crate::fonts::Fonts;
 use crate::image_cache::DecodedImage;
+use crate::math;
 use crate::media::{resolve_source, ImageRequest, ImageSource, MediaContext};
 use crate::theme::{Color, Theme};
 
@@ -124,6 +125,25 @@ pub struct ImagePlacement {
     pub state: ImageState,
 }
 
+/// A rasterized formula placed on a visual line.
+///
+/// Inline formulas share a text line with its baseline; display formulas get a
+/// dedicated line. The raster size is known before pixels are available, so
+/// the document layout never shifts (the renderer renders synchronously).
+#[derive(Debug, Clone)]
+pub struct MathPlacement {
+    /// Left edge in document X.
+    pub x: f32,
+    /// Top edge relative to the line's top.
+    pub y: f32,
+    /// Raster width / height in logical pixels.
+    pub w: f32,
+    pub h: f32,
+    pub image: Option<Arc<DecodedImage>>,
+    pub tex: String,
+    pub display: bool,
+}
+
 /// A painted rectangle attached to a line (table cells / grid, inline code
 /// backgrounds). `x` is in document coordinates, `y` is relative to
 /// [`Line::y`].
@@ -214,6 +234,8 @@ pub struct Line {
     pub details: Option<usize>,
     /// Block-level image reserved by this line.
     pub image: Option<ImagePlacement>,
+    /// Rasterized formulas placed on this line (inline or display).
+    pub maths: Vec<MathPlacement>,
 }
 
 /// An internal styled text run (post-flatten).
@@ -645,6 +667,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
         BlockKind::CodeBlock { text, lang } => {
             layout_code_block(ctx, block.id, text, lang, area, out)
         }
+        BlockKind::MathBlock { tex } => layout_display_math(ctx, tex, Align::Center, area, out),
         BlockKind::Rule => {
             let height = ctx.theme.line_height_for(ctx.theme.base_font_size);
             push_line(
@@ -662,6 +685,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                     decorations: Vec::new(),
                     details: None,
                     image: None,
+                    maths: Vec::new(),
                     source_row: None,
                     x_range: None,
                 },
@@ -688,7 +712,9 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
     content + ctx.theme.block_gap
 }
 
-/// Layout a paragraph, splitting block-level images out of the text flow.
+/// Layout a paragraph, splitting block-level images and formulas out of the
+/// text flow. Inline formulas are appended to the preceding text line (baseline
+/// aligned) when they fit; display formulas get their own centred line.
 fn layout_paragraph(
     ctx: &mut Ctx,
     inlines: &[Inline],
@@ -699,47 +725,125 @@ fn layout_paragraph(
 ) -> f32 {
     let mut y = area.y;
     let mut start = 0usize;
-    for (index, inline) in inlines.iter().enumerate() {
-        let Inline::Image {
-            url,
-            alt,
-            width,
-            height,
-            ..
-        } = inline
-        else {
-            continue;
-        };
-        if index > start {
-            let runs = flatten(&inlines[start..index]);
-            y += shape_runs_aligned(
-                ctx,
-                &runs,
-                Area {
-                    x: area.x,
-                    y,
-                    width: area.width,
-                },
-                spec,
-                align,
-                out,
-            );
+    let mut index = 0usize;
+    while index < inlines.len() {
+        match &inlines[index] {
+            Inline::Image {
+                url,
+                alt,
+                width,
+                height,
+                ..
+            } => {
+                if index > start {
+                    let runs = flatten(&inlines[start..index]);
+                    y += shape_runs_aligned(
+                        ctx,
+                        &runs,
+                        Area {
+                            x: area.x,
+                            y,
+                            width: area.width,
+                        },
+                        spec,
+                        align,
+                        out,
+                    );
+                }
+                y += layout_image(
+                    ctx,
+                    url,
+                    alt,
+                    *width,
+                    *height,
+                    align,
+                    Area {
+                        x: area.x,
+                        y,
+                        width: area.width,
+                    },
+                    out,
+                );
+                start = index + 1;
+                index += 1;
+            }
+            Inline::Math { display: true, tex } => {
+                if index > start {
+                    let runs = flatten(&inlines[start..index]);
+                    y += shape_runs_aligned(
+                        ctx,
+                        &runs,
+                        Area {
+                            x: area.x,
+                            y,
+                            width: area.width,
+                        },
+                        spec,
+                        align,
+                        out,
+                    );
+                }
+                y += layout_display_math(
+                    ctx,
+                    tex,
+                    align,
+                    Area {
+                        x: area.x,
+                        y,
+                        width: area.width,
+                    },
+                    out,
+                );
+                start = index + 1;
+                index += 1;
+            }
+            Inline::Math {
+                display: false,
+                tex,
+            } => {
+                let had_text = index > start;
+                if had_text {
+                    let runs = flatten(&inlines[start..index]);
+                    y += shape_runs_aligned(
+                        ctx,
+                        &runs,
+                        Area {
+                            x: area.x,
+                            y,
+                            width: area.width,
+                        },
+                        spec,
+                        align,
+                        out,
+                    );
+                }
+                let next = inlines[index + 1..]
+                    .iter()
+                    .position(|inline| matches!(inline, Inline::Image { .. } | Inline::Math { .. }))
+                    .map(|offset| index + 1 + offset)
+                    .unwrap_or(inlines.len());
+                let (advance, consumed) = layout_inline_math(
+                    ctx,
+                    tex,
+                    &inlines[index + 1..next],
+                    Area {
+                        x: area.x,
+                        y,
+                        width: area.width,
+                    },
+                    spec,
+                    // Attach whenever the previous line ends exactly at the
+                    // current Y (text or an earlier formula), not only when
+                    // text was flushed in this iteration.
+                    true,
+                    out,
+                );
+                y += advance;
+                start = index + 1 + consumed;
+                index = start;
+            }
+            _ => index += 1,
         }
-        y += layout_image(
-            ctx,
-            url,
-            alt,
-            *width,
-            *height,
-            align,
-            Area {
-                x: area.x,
-                y,
-                width: area.width,
-            },
-            out,
-        );
-        start = index + 1;
     }
     if start < inlines.len() {
         let runs = flatten(&inlines[start..]);
@@ -757,6 +861,270 @@ fn layout_paragraph(
         );
     }
     y - area.y
+}
+
+/// Build an empty visual line carrying only a formula placement.
+fn math_line(ctx: &Ctx, x: f32, y: f32, height: f32, placement: MathPlacement) -> Line {
+    Line {
+        y,
+        height,
+        x,
+        block: ctx.block,
+        fragments: Vec::new(),
+        background: None,
+        left_bars: Vec::new(),
+        rule: false,
+        marker: None,
+        decorations: Vec::new(),
+        details: None,
+        image: None,
+        maths: vec![placement],
+        source_row: None,
+        x_range: None,
+    }
+}
+
+/// Layout a display formula as a centred, standalone line.
+fn layout_display_math(
+    ctx: &mut Ctx,
+    tex: &str,
+    align: Align,
+    area: Area,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let base = ctx.theme.base_font_size;
+    let rendered = match math::render_math(
+        ctx.fonts,
+        ctx.media.as_ref().map(|media| &media.images),
+        tex,
+        true,
+        ctx.theme.dark,
+        base,
+        ctx.theme.text,
+    ) {
+        Ok(rendered) => rendered,
+        Err(_) => {
+            // Fall back to the raw TeX in a code-like style.
+            let runs = vec![Run {
+                text: format!("${tex}$"),
+                style: TextStyle {
+                    code: true,
+                    ..TextStyle::default()
+                },
+                link: None,
+            }];
+            return shape_runs(
+                ctx,
+                &runs,
+                area,
+                TextSpec {
+                    font_size: base,
+                    color: ctx.theme.text,
+                },
+                out,
+            );
+        }
+    };
+    let width = rendered.raster_width();
+    let height = rendered.raster_height();
+    let remaining = (area.width - width).max(0.0);
+    let offset = match align {
+        Align::Right => remaining,
+        Align::Left => 0.0,
+        _ => remaining * 0.5,
+    };
+    let line = math_line(
+        ctx,
+        area.x,
+        area.y,
+        height,
+        MathPlacement {
+            x: area.x + offset,
+            y: 0.0,
+            w: width,
+            h: height,
+            image: Some(rendered.image),
+            tex: tex.to_owned(),
+            display: true,
+        },
+    );
+    push_line(out, line, &ctx.y_range);
+    height
+}
+
+/// Place an inline formula. Returns how much extra vertical space was used
+/// beyond the already-laid text.
+fn layout_inline_math(
+    ctx: &mut Ctx,
+    tex: &str,
+    tail: &[Inline],
+    area: Area,
+    spec: TextSpec,
+    allow_attach: bool,
+    out: &mut Vec<Line>,
+) -> (f32, usize) {
+    let rendered = match math::render_math(
+        ctx.fonts,
+        ctx.media.as_ref().map(|media| &media.images),
+        tex,
+        false,
+        ctx.theme.dark,
+        spec.font_size,
+        spec.color,
+    ) {
+        Ok(rendered) => rendered,
+        Err(_) => {
+            let runs = vec![Run {
+                text: format!("${tex}$"),
+                style: TextStyle {
+                    code: true,
+                    ..TextStyle::default()
+                },
+                link: None,
+            }];
+            return (shape_runs(ctx, &runs, area, spec, out), 0);
+        }
+    };
+    let pad = rendered.pad;
+    let width = rendered.raster_width();
+    let height = rendered.raster_height();
+    let gap = spec.font_size * 0.25;
+
+    let mut placed = false;
+    let mut line_index = 0usize;
+    let mut baseline = area.y;
+    let mut right = area.x;
+    let mut bottom = area.y;
+
+    if allow_attach {
+        if let Some(index) = out.len().checked_sub(1) {
+            let line = &out[index];
+            if line.block == ctx.block
+                && line.image.is_none()
+                && (line.y + line.height - area.y).abs() < 1.0
+            {
+                let line_right = line
+                    .fragments
+                    .iter()
+                    .flat_map(|fragment| fragment.glyphs.iter())
+                    .map(|glyph| glyph.x as f32 + glyph.w)
+                    .fold(line.x, f32::max);
+                let line_baseline = line.y + line.height * 0.78;
+                if line_right + gap + width <= area.x + area.width {
+                    let math_x = line_right + gap;
+                    let top = line_baseline - rendered.height - pad;
+                    let old_bottom = line.y + line.height;
+                    let new_top = line.y.min(top);
+                    let new_bottom = old_bottom.max(line_baseline + rendered.depth + pad);
+                    let line = &mut out[index];
+                    line.y = new_top;
+                    line.height = new_bottom - new_top;
+                    line.maths.push(MathPlacement {
+                        x: math_x,
+                        y: top - new_top,
+                        w: width,
+                        h: height,
+                        image: Some(rendered.image.clone()),
+                        tex: tex.to_owned(),
+                        display: false,
+                    });
+                    placed = true;
+                    line_index = index;
+                    baseline = line_baseline;
+                    right = math_x + width;
+                    bottom = new_bottom;
+                }
+            }
+        }
+    }
+
+    if !placed {
+        let before = out.len();
+        let line = math_line(
+            ctx,
+            area.x,
+            area.y,
+            height,
+            MathPlacement {
+                x: area.x,
+                y: 0.0,
+                w: width,
+                h: height,
+                image: Some(rendered.image),
+                tex: tex.to_owned(),
+                display: false,
+            },
+        );
+        push_line(out, line, &ctx.y_range);
+        if out.len() > before {
+            placed = true;
+            line_index = out.len() - 1;
+        }
+        baseline = area.y + pad + rendered.height;
+        right = area.x + width;
+        bottom = area.y + height;
+    }
+
+    // Continue the following text on the same line when it fits. This keeps
+    // prose such as "日本語 $x$ 日本語" on one line instead of forcing every
+    // post-formula run onto a new line.
+    let mut consumed = 0usize;
+    if placed && !tail.is_empty() {
+        let remaining = area.x + area.width - (right + gap);
+        if remaining > spec.font_size * 4.0 {
+            let runs = flatten(tail);
+            if !runs.is_empty() {
+                let (mut lines, _) = shape_runs_all(
+                    ctx,
+                    &runs,
+                    Area {
+                        x: area.x,
+                        y: out[line_index].y,
+                        width: remaining,
+                    },
+                    spec,
+                );
+                if lines.len() == 1 {
+                    if let Some(mut tail_line) = lines.pop() {
+                        let tail_baseline = tail_line.y + tail_line.height * 0.78;
+                        shift_line(
+                            &mut tail_line,
+                            right + gap - area.x,
+                            baseline - tail_baseline,
+                        );
+                        let line = &mut out[line_index];
+                        let old_bottom = line.y + line.height;
+                        line.fragments.extend(tail_line.fragments);
+                        line.decorations.extend(tail_line.decorations);
+                        let new_top = line.y.min(tail_line.y);
+                        let new_bottom = old_bottom.max(tail_line.y + tail_line.height);
+                        line.y = new_top;
+                        line.height = new_bottom - new_top;
+                        bottom = new_bottom;
+                        consumed = tail.len();
+                    }
+                }
+            }
+        }
+    }
+
+    ((bottom - area.y).max(0.0), consumed)
+}
+
+/// Offset a laid-out line's glyphs and decorations in document space.
+fn shift_line(line: &mut Line, dx: f32, dy: f32) {
+    let dx = dx.round() as i32;
+    let dy = dy.round() as i32;
+    for fragment in &mut line.fragments {
+        for glyph in &mut fragment.glyphs {
+            glyph.x += dx;
+            glyph.y += dy;
+        }
+    }
+    for decoration in &mut line.decorations {
+        decoration.x += dx as f32;
+        decoration.y += dy as f32;
+    }
 }
 
 /// Shape runs and apply paragraph alignment (`<p align>`, `<center>`).
@@ -1070,6 +1438,7 @@ fn layout_image(
             decorations,
             details: None,
             image: Some(placement),
+            maths: Vec::new(),
             source_row: None,
             x_range: None,
         },
@@ -1435,6 +1804,7 @@ fn layout_table(
                 decorations: Vec::new(),
                 details: None,
                 image: None,
+                maths: Vec::new(),
                 source_row: None,
                 x_range: None,
             });
@@ -1807,6 +2177,7 @@ fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (V
             decorations,
             details: None,
             image: None,
+            maths: Vec::new(),
             source_row: None,
             x_range: None,
         });
@@ -2052,6 +2423,7 @@ fn estimate_into(
         BlockKind::CodeBlock { text, .. } => {
             theme.line_height_for(theme.base_font_size) * code_line_count(text) as f32
         }
+        BlockKind::MathBlock { tex } => estimate_math_height(tex, theme),
         BlockKind::Rule => theme.line_height_for(theme.base_font_size),
         BlockKind::RawHtml { text } => {
             theme.line_height_for(theme.base_font_size) * text.lines().count().max(1) as f32
@@ -2109,6 +2481,7 @@ fn estimate_paragraph(
                     image_metrics(media, url, *image_width, *image_height_attr, width, false);
                 image_height += metrics.height + IMAGE_PAD * 2.0;
             }
+            Inline::Math { display: true, tex } => image_height += estimate_math_height(tex, theme),
             other => text_units += inline_units(std::slice::from_ref(other)),
         }
     }
@@ -2124,6 +2497,18 @@ fn estimate_lines(units: usize, width: f32, font_size: f32, theme: &Theme) -> f3
     let chars_per_line = (width / (font_size * 0.6)).max(1.0);
     let lines = (units as f32 / chars_per_line).ceil().max(1.0);
     lines * theme.line_height_for(font_size)
+}
+
+/// Cheap formula height estimate (no font shaping) used for off-screen blocks.
+fn estimate_math_height(tex: &str, theme: &Theme) -> f32 {
+    let base = theme.base_font_size;
+    match qmdv_math::parse(tex) {
+        Ok(expr) => {
+            let boxed = qmdv_math::layout(&expr, &qmdv_math::ApproxMeasurer, base);
+            (boxed.height + boxed.depth + 2.0).max(theme.line_height_for(base))
+        }
+        Err(_) => theme.line_height_for(base),
+    }
 }
 
 fn attrs_for(
@@ -2253,7 +2638,12 @@ fn flatten_inlines(
                 style.link = previous;
                 *link = previous_url;
             }
-            Inline::Image { alt, .. } => push_run(out, alt, *style, link.clone()),
+            Inline::Image { alt, .. } => {
+                push_run(out, alt, *style, link.clone());
+            }
+            Inline::Math { tex, .. } => {
+                push_run(out, tex, *style, link.clone());
+            }
             Inline::SoftBreak => push_run(out, " ", *style, link.clone()),
             Inline::HardBreak => push_run(out, "\n", *style, link.clone()),
             Inline::FootnoteReference { number, .. } => {
@@ -2323,6 +2713,7 @@ fn inline_units(inlines: &[Inline]) -> usize {
             }
             Inline::Link { children, .. } => units += inline_units(children),
             Inline::Image { alt, .. } => units += text_units(alt),
+            Inline::Math { tex, .. } => units += text_units(tex),
             Inline::FootnoteReference { number, .. } => {
                 units += number.to_string().chars().count();
             }

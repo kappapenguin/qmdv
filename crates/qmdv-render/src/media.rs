@@ -27,7 +27,9 @@ use std::time::UNIX_EPOCH;
 
 use qmdv_core::links::{classify_link, LinkTarget};
 
-use crate::image_cache::{DecodedImage, ImageCache, ImageKey, DEFAULT_IMAGE_CACHE_BYTES};
+use crate::image_cache::{
+    DecodedImage, ImageCache, ImageKey, MathKey, MediaKey, DEFAULT_IMAGE_CACHE_BYTES,
+};
 use image::ImageDecoder as _;
 
 /// Largest bitmap we are willing to decode (24 MP). The decoded result is
@@ -270,6 +272,27 @@ impl SharedImages {
 
     pub fn cached(&self, key: &ImageKey) -> Option<Arc<DecodedImage>> {
         self.inner.lock().ok()?.cache.get_image(key)
+    }
+
+    /// Look up a rasterized formula (shared 10 MB LRU with images).
+    pub fn cached_math(&self, key: &MathKey) -> Option<Arc<DecodedImage>> {
+        self.inner.lock().ok()?.cache.get(&MediaKey::Math(*key))
+    }
+
+    /// Store a rasterized formula in the shared 10 MB LRU.
+    ///
+    /// Returns `false` when the raster alone exceeds the whole budget (the
+    /// formula is then simply re-rendered on demand).
+    pub fn insert_math(&self, key: MathKey, image: Arc<DecodedImage>) -> bool {
+        self.inner
+            .lock()
+            .map(|mut book| book.cache.insert(MediaKey::Math(key), image))
+            .unwrap_or(false)
+    }
+
+    /// Number of cached media entries (images + math, diagnostics / tests).
+    pub fn cached_media_count(&self) -> usize {
+        self.inner.lock().map(|book| book.cache.len()).unwrap_or(0)
     }
 
     fn identity(&self, path: &Path) -> Result<(u64, u64), String> {

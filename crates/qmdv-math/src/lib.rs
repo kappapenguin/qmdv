@@ -1,13 +1,21 @@
 //! qmdv-math: pure-Rust LaTeX math parser and layout engine.
 //!
-//! Phase 4 will add the parser (fractions, roots, scripts, matrices, greek
-//! letters, operators) and box-based layout. No external processes, no JS.
-//! This crate must stay window-free and testable without a display.
+//! The crate stays window-free and has no dependency on the renderer. It
+//! parses a TeX subset into an owned AST ([`ast`]), lays the AST out with a
+//! pluggable [`layout::TextMeasurer`] and returns positioned items that the
+//! renderer rasterizes with `cosmic-text` + `tiny-skia`.
+//!
+//! Error handling is intentionally total: [`parser::parse`] returns
+//! [`parser::MathError`] instead of panicking, and unknown commands are kept
+//! as visible text so a malformed formula never crashes the viewer.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn math_module_smoke() {
-        assert_eq!(2 + 2, 4);
-    }
-}
+pub mod ast;
+pub mod layout;
+pub mod parser;
+
+pub use ast::{big_op_text, AccentKind, Expr, MathStyle, Symbol};
+pub use layout::{
+    layout, layout_inline, layout_with_style, ApproxMeasurer, Item, LayoutStyle, MathBox,
+    TextMeasurer, TextMetrics,
+};
+pub use parser::{parse, MathError};

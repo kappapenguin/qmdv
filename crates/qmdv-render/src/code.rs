@@ -543,6 +543,7 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
             decorations: Vec::new(),
             details: None,
             image: None,
+            maths: Vec::new(),
             source_row: spec.row,
             x_range: None,
         });
@@ -563,6 +564,7 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
             decorations: Vec::new(),
             details: None,
             image: None,
+            maths: Vec::new(),
             source_row: spec.row,
             x_range: None,
         });

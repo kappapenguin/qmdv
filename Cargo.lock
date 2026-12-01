@@ -1772,6 +1772,7 @@ dependencies = [
  "image",
  "qmdv-core",
  "qmdv-highlight",
+ "qmdv-math",
  "resvg",
  "tiny-skia 0.12.0",
  "usvg",

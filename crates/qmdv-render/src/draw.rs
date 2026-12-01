@@ -211,6 +211,15 @@ fn draw_line(
             draw_placement_image(pixmap, image, placement, top, view, clip);
         }
     }
+
+    // Rasterized formulas (inline or display; a line can hold several).
+    for placement in &line.maths {
+        if let Some(image) = &placement.image {
+            let x0 = view.origin_x + placement.x;
+            let y0 = top + placement.y;
+            blit_image(pixmap, image, x0, y0, placement.w, placement.h, clip);
+        }
+    }
 }
 
 /// Paint selection and search-hit rectangles beneath a line's glyphs.
@@ -454,15 +463,29 @@ fn draw_placement_image(
     view: &Viewport,
     clip: &Clip,
 ) {
-    if image.width() == 0 || image.height() == 0 || placement.w <= 0.0 || placement.h <= 0.0 {
-        return;
-    }
     let x0 = view.origin_x + placement.x;
     let y0 = line_top + placement.y;
+    blit_image(pixmap, image, x0, y0, placement.w, placement.h, clip);
+}
+
+/// Blit a decoded RGBA raster into a rectangle (nearest-neighbour when the
+/// cached entry size differs from the target, which normally cannot happen).
+fn blit_image(
+    pixmap: &mut Pixmap,
+    image: &DecodedImage,
+    x0: f32,
+    y0: f32,
+    width: f32,
+    height: f32,
+    clip: &Clip,
+) {
+    if image.width() == 0 || image.height() == 0 || width <= 0.0 || height <= 0.0 {
+        return;
+    }
     let left = (x0.floor() as i32).max(clip.x0);
     let top = (y0.floor() as i32).max(clip.y0);
-    let right = ((x0 + placement.w).ceil() as i32).min(clip.x1);
-    let bottom = ((y0 + placement.h).ceil() as i32).min(clip.y1);
+    let right = ((x0 + width).ceil() as i32).min(clip.x1);
+    let bottom = ((y0 + height).ceil() as i32).min(clip.y1);
     if right <= left || bottom <= top {
         return;
     }
@@ -470,11 +493,11 @@ fn draw_placement_image(
     let source_width = image.width() as usize;
     let source_height = image.height() as usize;
     for py in top..bottom {
-        let v = (((py as f32 + 0.5 - y0) / placement.h) * source_height as f32)
+        let v = (((py as f32 + 0.5 - y0) / height) * source_height as f32)
             .floor()
             .clamp(0.0, (source_height - 1) as f32) as usize;
         for px in left..right {
-            let u = (((px as f32 + 0.5 - x0) / placement.w) * source_width as f32)
+            let u = (((px as f32 + 0.5 - x0) / width) * source_width as f32)
                 .floor()
                 .clamp(0.0, (source_width - 1) as f32) as usize;
             let index = (v * source_width + u) * 4;
@@ -673,6 +696,7 @@ mod tests {
             decorations: Vec::new(),
             details: None,
             image: None,
+            maths: Vec::new(),
         };
         let query = qmdv_core::search::SearchQuery::new("fn main");
         let spans = line_query_spans(&line, &query);

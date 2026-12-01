@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 3.5b（Phase 3 レビュー Major 4 件 + 関連 Minor の修正）完了 → Phase 4（LaTeX 数式 + Mermaid 図）待ち**
+- 現在フェーズ: **Phase 4a（Pure Rust LaTeX 数式）完了 → Phase 4b（Mermaid 図）待ち**
 
 ## 全体進捗チェックリスト
 
@@ -23,6 +23,8 @@
 - [x] Phase 3.5a: Phase 3 レビュー Critical 5 件の修正（details 整合・危険スキーム拒否・syntect 改行・HTML 深さ/void・ハイライトキー衝突）
 - [x] Phase 3.5b: Phase 3 レビュー Major（メモリ・テーブル・検索ハイライト）
 - [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
+  - [x] Phase 4a: LaTeX 数式（パーサ・レイアウト・描画・共通 LRU キャッシュ）
+  - [ ] Phase 4b: Mermaid 図
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
 ## 直近の完了内容
@@ -121,13 +123,21 @@
   - Minor: `<details>` マーカー色を先頭行の先頭 Fragment のみに限定 / コードビューの `GUTTER_GAP` を snapshot origin と描画原点の両方へ反映 / 画像の `<p align>`・`<center>` を `layout_image` へ反映 / `toggle_details` は `clear_layout()`（heights+snapshot のみ）/ `sync_media` は同一コンテキストなら no-op / `<sup>`・`<sub>` ネスト時の両フラグ復元 / `decode_entities` の `;` 探索を 16 バイト上限 / コード読込の `LineSource` 構築を 1 回に（`qmdv_core::lines::decode_utf8`）/ `normalize_path_key` を `tree::path_key` に統一 / `scroll_to_match` で `code_metrics` を事前準備 / `spans_for_range` のクランプ確認。外部リンクは C-2 の `open::that_detached` を維持。
   - テスト **206 件 → 230 件**（core 113 / render 94 / highlight 14 / app 7 / 他 2）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 78.3〜85.9ms / 26.5MB、sample3.md 73.6〜80.7ms / 26.9MB、sample4.md 59.5〜71.3ms / 25.2MB。`fixtures/sample4.md` は起動 4 秒後（画像デコード後）WS 27.3MB・5 秒生存を確認。442KiB のコード（全行 span の上限近傍）で WS 39.0MB、1.05MB のコード（チェックポイント）で WS 35.6MB。
 
+- 2026-12-01: **Phase 4a 完了（Pure Rust LaTeX 数式）**。
+  - `qmdv-math`（新規実装）: `ast.rs` / `parser.rs` / `layout.rs` を追加。`Expr`（`Seq` / `Symbol` / `Frac` / `Sqrt` / `Script` / `Matrix` / `Delim` / `BigOp` / `Accent` / `Styled` / `Text` / `Space`）、ギリシャ文字・演算子・関数名（直立）・`\frac`/`\dfrac`・`\sqrt[n]`・`\left…\right`・`matrix`/`pmatrix`/`bmatrix`/`vmatrix`/`Vmatrix`/`cases`・アクセント・`\text`・`\mathbb` 等をパース。未知コマンドは `Symbol::Text("\\cmd")` として安全に表示し、構造エラーは `Result<Expr, MathError>`。`TextMeasurer` trait（em 単位）と `layout` / `layout_inline` / `layout_with_style` が分数線・根号・上下付き（0.7 倍）・行列（列幅/行間/罫線）・自動伸縮括弧・総和/積分の display/inline 配置を計算。`ApproxMeasurer` はオフスクリーン高さ推定用。テスト 18 件（パース・レイアウト・MockMeasurer・行列・括弧伸縮・非パニック）。
+  - `qmdv-core`: `Options::ENABLE_MATH` を有効化し、`Inline::Math { display, tex }` と `BlockKind::MathBlock { tex }` を追加。インライン `$…$` / ディスプレイ `$$…$$`、`\$` エスケープ、複数行 `$$`、```` ```math ```` / ```` ```latex ```` フェンスを処理。検索投影と `flatten_text` に TeX を含めた。テスト 4 件追加。
+  - `qmdv-render`: `math.rs` を追加。`CosmicMeasurer`（`Fonts` + cosmic-text、em 変換）と `render_math`（parse → layout → tiny-skia に文字/罫線/パスを描画 → straight RGBA へ un-premultiply）。`Line::math: Option<MathPlacement>` を追加し、インライン数式は直前テキスト行のベースラインへ配置（収まらなければ新規行）、ディスプレイ数式は中央寄せの専用行。`BlockKind::MathBlock` をレイアウト。描画エラー時は `$tex$` をコード風に表示。キャッシュは `MathKey`（tex ハッシュ + ラスタ寸法 + dark）で `SharedImages` の **画像と共通 10MB LRU**（`cached_math` / `insert_math` を追加）。テーマ/ズーム変更はキーが変わり自動で再生成。テスト 8 件追加（表示・インライン・キャッシュ再利用・不正 TeX・sample5 全数式）。
+  - `qmdv-app`: 数式はレイアウト時に同期描画（軽量・初回フレームで最終サイズ確定）。`--bench-startup` の対象外処理は不要で、sample.md は従来どおり。
+  - フィクスチャ `fixtures/sample5.md`（インライン/ディスプレイ数式・分数・根号・総和・積分・極限・行列・`\left/\right`・ギリシャ文字・アクセント・math フェンス・日本語混在）。
+  - テスト **230 件 → 259 件**（core 117 / render 102 / highlight 14 / math 18 / app 7 / mermaid 1）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 61.5ms / 26.6MB、sample5.md 45.6〜85.2ms / 25.4MB。`qmdv fixtures/sample5.md` は 3 秒生存・WS 26.4MB。
+
 ## 次に着手すべきタスク（優先順）
 
-1. **Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）**（担当: `general` + Flash）
-   - 数式・Mermaid のラスタ結果は `SharedImages` の単一 10MB LRU を共有する。`qmdv_render::image_cache` のキーは **`MediaKey::Image | Math | Mermaid`** に汎用化済み（`MathKey` / `MermaidKey` は `source_hash` + 表示サイズ + `dark`）。`ImageCache::insert/get` を直接使い、画像用は `insert_image/get_image`。10MB は画像 + 数式 + Mermaid の合算上限。
-   - `SharedImages` の pending / failure / dimensions（256 件上限、メタデータ 1 秒 TTL）と同じ管理に数式/Mermaid を載せる場合は、キーを `MediaKey` へ広げる（現状は画像専用 API。Phase 4 で `MediaKey` 対応の pending に拡張する）。
-   - 数式・Mermaid も非同期デコード + プレースホルダ高 = 最終表示高のパターンを踏襲し、デコード並列は既存の 2 ワーカーレーンを共有する。
-   - `Inline::RawHtml` / `BlockKind::RawHtml` とインライン HTML の扱い（Phase 3b-2）を再利用できる。
+1. **Phase 4b: Mermaid 図（Pure Rust）**（担当: `general` + Flash）
+   - `qmdv-mermaid` にパーサ + グラフレイアウトを実装し、```` ```mermaid ```` フェンスを `BlockKind::Mermaid { source }`（新設）へ。Phase 4a の `Line.math` / `MathPlacement` と同じパターン（`BlockKind` → 専用 Line → ラスタ blit）を踏襲できる。
+   - ラスタは `SharedImages` の単一 10MB LRU を共有。キーは `MediaKey::Mermaid(MermaidKey)`（`source_hash` + 表示サイズ + `dark`）が準備済み。`SharedImages` に `cached_mermaid` / `insert_mermaid` を追加する（Phase 4a の `cached_math` / `insert_math` が実装例）。
+   - 数式はレイアウト時に同期描画している（軽量）。Mermaid が重い場合は既存の 2 ワーカーレーンに載せるが、プレースホルダ高 = 最終表示高を守ること。
+   - `Inline::Math` は見出し・テーブルセル・details summary では `flatten` により TeX 文字列として表示される（Phase 4a の既知 TODO）。Mermaid はブロックのみなので同様の制約はない。
 2. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
 ## 性能計測ログ
@@ -178,6 +188,12 @@
 | 2026-12-01 | — | — | 27.30 (WS) / 10.93 (Private) | fixtures/sample4.md | Phase 3.5b 起動 4 秒後（画像デコード後）。5 秒生存も確認 |
 | 2026-12-01 | — | — | 39.0 (WS) / 23.4 (Private) | 442KiB / 6,000 行（一時生成） | 全行 span モードの上限近傍。起動 4 秒後 |
 | 2026-12-01 | — | — | 35.6 (WS) / 19.9 (Private) | 1.05MB / 16,000 行（一時生成） | チェックポイントモード。起動 4 秒後 |
+| 2026-12-01 | 43.65 / 44.33 / 26.77 | 85.41 / 73.74 / 54.13 | 26.53〜26.60 | fixtures/sample.md | Phase 4a 直後 3 回（回帰なし） |
+| 2026-12-01 | 37.88 / 29.47 / 26.25 | 70.74 / 51.04 / 47.06 | 25.30〜25.32 | fixtures/sample5.md | Phase 4a 直後 3 回（数式含む初回フレーム・ビルド直後） |
+| 2026-12-01 | 45.25 / 44.76 / 27.90 | 85.51 / 79.10 / 49.86 | 25.25〜25.29 | fixtures/sample5.md | Phase 4a 直後 3 回（数式含む初回フレーム） |
+| 2026-12-01 | 44.08 / 35.27 / 24.72 | 85.22 / 60.44 / 45.64 | 25.36〜25.39 | fixtures/sample5.md | Phase 4a 最終 3 回（インライン数式の同一行継続対応後） |
+| 2026-12-01 | 34.42 | 61.49 | 26.55 | fixtures/sample.md | Phase 4a 最終（回帰なし） |
+| 2026-12-01 | — | — | 26.43 (WS) | fixtures/sample5.md | Phase 4a 起動 3 秒後（数式ラスタ込み）。3 秒生存確認 |
 
 - 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3.5b: sample.md 78.3〜85.9ms / 26.5MB、sample3.md 73.6〜80.7ms / 26.9MB、sample4.md 59.5〜71.3ms / 25.2MB。sample4 起動 4 秒後の WS 27.3MB）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動ではコード 442KiB 全行 span で WS 39.0MB、1.05MB チェックポイントで 35.6MB。release ビルド直後の 1 回目はフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
@@ -198,10 +214,19 @@
 - コードビュー（Phase 3a）: `qmdv-render::code` が `LineSource` の可視行だけを `cosmic-text` でシェイプする。行高は幅・折り返し・フォントごとに `CodeMetrics` へキャッシュし、20000 行でも可視 80 行未満のシェイプで済む。行番号ガターは本文と別描画で固定（水平スクロールの影響を受けない）。`Fragment.text` / `Glyph.byte` はタブ展開後の論理行ローカル座標に統一し、選択・検索・コピーを既存基盤で処理する（タブはスペースとしてコピーされる）。折り返しは `Wrap::Glyph`、オフ時は `Wrap::None` + タブ別の水平オフセット。
 - GFM 拡張（Phase 3b-1）: テーブルはセルごとに `Line` を持たせ、`Fragment`/`Glyph` のバイト位置をセル内テキストとして既存の選択・検索基盤にそのまま載せる。背景・罫線・角丸は `Line.decorations`（document X、line 相対 Y）としてレイアウトが生成し、draw がグリフより先に塗る。列幅は「実測自然幅 + 列ごと最小幅」の純関数で決め、収まらなければ比例縮小 → セル内折り返し。脚注は AST で参照番号を参照順に確定し、定義を文書末尾の番号付きリストとして自動挿入する（レイアウト・検索・選択の特別扱いを不要にするため）。Alerts は背景 + 左バー + タイトル行で表現し、本文色は変えない。リンクは `Fragment.link` に URL を伝播し、`qmdv-core::links::classify_link` がアンカー / 相対ファイル / 外部 URL を純粋に分類、app がスクロール・タブオープン・`open` クレートへ振り分ける。
 - HTML / 画像（Phase 3b-2 / 3.5b）: HTML は `qmdv-core::html` の手書きトークナイザで許可タグのみ解釈し、`<details>` はパース時に `BlockKind::Details` へ、開閉状態はタブの `Document` 内の `open` フィールドに保持する（クリック時は `toggle_details(id)` → `Renderer::clear_layout()`）。HTML ブロックの対応閉じタグはタグ深さで求める。details 本文はパース時に Markdown として再帰パース（深さ上限 3、ID は外側文書へ再採番）。画像はパス（文書ディレクトリ基準）→ ヘッダ probe で自然サイズ決定 → `SharedImages` の LRU を確認 → 未取得なら **2 ワーカーレーン**でデコードし `EventLoopProxy` で再描画。キャッシュキーは `MediaKey::Image((path, mtime, 表示幅, 表示高))` で、Phase 4 の `Math` / `Mermaid` と 10MB を共有する。デコードは `image::Limits` とヘッダ検証で 24MP / 128MB ピークを上限化し、SVG は外部リソースを読まない。リモート URL は取得せず、`data:` URI は未対応プレースホルダ。`--bench-startup` は従来どおりテキスト初回フレームで終了するため、画像デコード後 RAM は通常起動の 4 秒後定常値で計測する。
+- LaTeX 数式（Phase 4a）: `qmdv-math` はウィンドウ非依存のパーサ + box レイアウトで、`TextMeasurer` により em 単位のメトリクスを受け取る。`qmdv-render` の `CosmicMeasurer` が cosmic-text で計測し、`render_math` が tiny-skia の Pixmap に文字（SwashCache）と罫線/パスを描いて straight RGBA へ変換する。レイアウトはレイアウトパス内で同期実行し、`Line::math`（`MathPlacement`）として本文と同じ描画パイプラインに載せる（`draw` が `blit_image` で転送）。インラインは直前行のベースライン（`line.y + height*0.78`）に合わせ、収まらなければ専用行。直後のテキストは同じ行に収まる範囲で同じ行へ継続する。ディスプレイは中央寄せの専用行。キャッシュは `MathKey { source_hash, width, height, dark }` で `SharedImages` の共通 10MB LRU に入り、`source_hash` は tex + display フラグ、size はラスタ寸法（ズームで変化）。エラー時は `$tex$` をコードスタイルで表示する。
 
 ## 既知の課題・ブロッカー
 
-- **Phase 4 への引継ぎ**: `qmdv-render::image_cache::ImageCache` はバイト数 LRU のまま、キーを `MediaKey { Image(ImageKey), Math(MathKey), Mermaid(MermaidKey) }` に汎用化済み。`insert` / `get` は `MediaKey`、画像専用は `insert_image` / `get_image`。`MathKey` / `MermaidKey` は `source_hash` + `width` + `height` + `dark`。Phase 4 はこの LRU をそのまま共有し、`SharedImages` の pending/failure 管理を `MediaKey` へ広げるか、数式/Mermaid 用の小さな pending セットを追加する（`SharedImages` は現状 `ImageKey` 専用）。10MB は画像 + 数式 + Mermaid の合算上限。
+- **Phase 4a の既知 TODO**:
+  - インライン数式は直前の行（テキストまたは先行する数式）のベースラインに載せ、直後のテキストも同じ行に収まる場合は同じ行へ続ける（`"アクセント: $x$ と $y$"` が 1 行になる）。数式が行に収まらない場合は数式単独の行になる。
+  - `Inline::Math` は見出し・テーブルセル・`<details>` summary では数式ラスタ化せず、`flatten` により TeX 文字列として表示する（`flatten` は数式非対応箇所の安全側フォールバック）。
+  - 数式ラスタはレイアウト時に同期生成する。キャッシュヒットでも parse + layout（cosmic-text shaping）は毎フレーム行うため、1 画面に数百の数式がある場合は Phase 5 で tex→ラスタのレイアウト結果キャッシュを検討。
+  - 数式の検索ハイライト・選択コピーは不可（検索投影には TeX が含まれるが、行にテキスト Fragment がない）。数式の上での `position_at` は `None`。
+  - 行列はベースライン下端合わせ（TeX の axis 中央揃えではない）。`\begin{array}` 等の列指定は未対応（matrix 系のみ）。`\overbrace`・`\underbrace`・`\substack`・`\color`・`\require` 等は未対応（未知コマンドは `\cmd` として表示）。
+  - 数式ラスタの上限は 4096×4096 px。超える数式は `$tex$` のコード風フォールバック。テーマ色は `theme.text` 固定（数式専用色は未定義）。
+  - 数式キャッシュは `SharedImages` の LRU に直接 insert するのみで、pending/failure 管理には載せていない（同期描画のため多重要求は起きない）。
+- **Phase 4 への引継ぎ**: `qmdv-render::image_cache::ImageCache` はバイト数 LRU のまま、キーを `MediaKey { Image(ImageKey), Math(MathKey), Mermaid(MermaidKey) }` に汎用化済み。`insert` / `get` は `MediaKey`、画像専用は `insert_image` / `get_image`。`MathKey` / `MermaidKey` は `source_hash` + `width` + `height` + `dark`。Phase 4a で `MathKey` を実際に使用済み（`SharedImages::cached_math` / `insert_math`）。Phase 4b は `MermaidKey` 用に同じ API を追加し、10MB は画像 + 数式 + Mermaid の合算上限。
 - **Phase 3b-2 の既知 TODO**:
   - `data:` URI 画像は未対応（プレースホルダ表示）。リモート画像は仕様どおり取得せずプレースホルダ（`http(s)` 以外のスキームも Remote 扱い）。
   - GIF は image クレートの先頭フレーム静止表示。アニメーション再生は未対応。

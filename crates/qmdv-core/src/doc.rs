@@ -95,6 +95,10 @@ pub enum BlockKind {
         lang: String,
         text: String,
     },
+    /// A display-math code fence (```` ```math ```` / ```` ```latex ````).
+    MathBlock {
+        tex: String,
+    },
     Rule,
     /// Raw HTML kept as text (rendered verbatim later).
     RawHtml {
@@ -195,6 +199,11 @@ pub enum Inline {
     Superscript(Vec<Inline>),
     /// `<sub>…</sub>`.
     Subscript(Vec<Inline>),
+    /// Inline / display math (`$…$` or `$$…$$`). `tex` is the raw LaTeX.
+    Math {
+        display: bool,
+        tex: String,
+    },
     /// A `[^label]` reference. `number` is assigned in first-reference order.
     FootnoteReference {
         name: String,
@@ -223,6 +232,7 @@ impl Document {
         options.insert(Options::ENABLE_TASKLISTS);
         options.insert(Options::ENABLE_FOOTNOTES);
         options.insert(Options::ENABLE_GFM);
+        options.insert(Options::ENABLE_MATH);
 
         let line_starts = line_starts(markdown);
         let mut parser = ParserState::new(&line_starts, markdown.len(), depth, align);
@@ -549,8 +559,27 @@ impl<'a> ParserState<'a> {
                 };
                 self.push_inline(Inline::FootnoteReference { name, number }, start);
             }
-            Event::InlineMath(s) | Event::DisplayMath(s) => {
-                self.push_inline(Inline::Code(s.into_string()), start);
+            Event::InlineMath(s) => {
+                if self.hidden_inline.is_none() {
+                    self.push_inline(
+                        Inline::Math {
+                            display: false,
+                            tex: s.into_string(),
+                        },
+                        start,
+                    );
+                }
+            }
+            Event::DisplayMath(s) => {
+                if self.hidden_inline.is_none() {
+                    self.push_inline(
+                        Inline::Math {
+                            display: true,
+                            tex: s.into_string(),
+                        },
+                        start,
+                    );
+                }
             }
         }
     }
@@ -985,10 +1014,16 @@ impl<'a> ParserState<'a> {
                 }
                 return;
             }
-            LeafKind::CodeBlock { lang } => BlockKind::CodeBlock {
-                lang,
-                text: leaf.text,
-            },
+            LeafKind::CodeBlock { lang } => {
+                if lang.eq_ignore_ascii_case("math") || lang.eq_ignore_ascii_case("latex") {
+                    BlockKind::MathBlock { tex: leaf.text }
+                } else {
+                    BlockKind::CodeBlock {
+                        lang,
+                        text: leaf.text,
+                    }
+                }
+            }
             LeafKind::HtmlBlock => unreachable!("handled above"),
         };
         let block = Block::new(self.take_id(), kind, leaf.start_line, end_line);
@@ -1705,6 +1740,7 @@ fn flatten_text(inlines: &[Inline]) -> String {
             | Inline::Subscript(children) => out.push_str(&flatten_text(children)),
             Inline::Link { children, .. } => out.push_str(&flatten_text(children)),
             Inline::Image { alt, .. } => out.push_str(alt),
+            Inline::Math { tex, .. } => out.push_str(tex),
             Inline::FootnoteReference { number, .. } => out.push_str(&number.to_string()),
             Inline::SoftBreak | Inline::HardBreak => out.push(' '),
         }
@@ -2322,7 +2358,9 @@ mod tests {
                     BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
                         walk(blocks, out);
                     }
-                    BlockKind::CodeBlock { text, .. } | BlockKind::RawHtml { text } => {
+                    BlockKind::CodeBlock { text, .. }
+                    | BlockKind::MathBlock { tex: text }
+                    | BlockKind::RawHtml { text } => {
                         out.push_str(text);
                         out.push('\n');
                     }
@@ -2573,5 +2611,81 @@ mod tests {
         assert!(text.contains("inner body"), "inner body lost: {text:?}");
         assert!(text.contains("outer end"), "outer end lost: {text:?}");
         assert!(text.contains("after"), "following text lost: {text:?}");
+    }
+
+    #[test]
+    fn math_inline_and_display_are_parsed() {
+        let doc = parse("Euler: $e^{i\\pi} + 1 = 0$.\n");
+        let paragraph = paragraph_inlines(&doc.blocks[0].kind);
+        let math = paragraph
+            .iter()
+            .find_map(|inline| match inline {
+                Inline::Math { display, tex } => Some((*display, tex.clone())),
+                _ => None,
+            })
+            .expect("inline math");
+        assert!(!math.0);
+        assert!(math.1.contains("e^{i\\pi}"));
+
+        let doc = parse("$$\n\\frac{1}{2} + \\sqrt{2}\n$$\n");
+        let math = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Paragraph { inlines, .. } => {
+                    inlines.iter().find_map(|inline| match inline {
+                        Inline::Math { display, tex } => Some((*display, tex.clone())),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("display math");
+        assert!(math.0, "$$…$$ must be display math");
+        assert!(math.1.contains("\\frac"), "tex lost: {math:?}");
+        // Multi-line display math keeps the newline inside the TeX source.
+        assert!(math.1.contains('\n'), "newlines lost: {math:?}");
+    }
+
+    #[test]
+    fn escaped_dollar_is_not_math() {
+        let doc = parse("price \\$5 and \\$10\n");
+        let paragraph = paragraph_inlines(&doc.blocks[0].kind);
+        assert!(
+            !paragraph
+                .iter()
+                .any(|inline| matches!(inline, Inline::Math { .. })),
+            "escaped dollar became math: {paragraph:?}"
+        );
+        assert_eq!(flatten_text(paragraph), "price $5 and $10");
+    }
+
+    #[test]
+    fn math_fences_become_math_blocks() {
+        let doc = parse(
+            "```math\n\\sum_{i=0}^{n} i\n```\n\n```latex\nx^2\n```\n\n```rust\nfn main() {}\n```\n",
+        );
+        let math_blocks: Vec<&str> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::MathBlock { tex } => Some(tex.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(math_blocks.len(), 2, "math fences missing: {math_blocks:?}");
+        assert!(math_blocks[0].contains("\\sum"));
+        assert!(math_blocks[1].contains("x^2"));
+        assert!(doc.blocks.iter().any(
+            |block| matches!(&block.kind, BlockKind::CodeBlock { lang, .. } if lang == "rust")
+        ));
+    }
+
+    #[test]
+    fn math_text_is_included_in_the_search_projection() {
+        let doc = parse("before $x^2$ after\n\n```math\n\\alpha\n```\n");
+        let index = crate::search::text_index(&doc);
+        assert!(index.text.contains("x^2"), "inline math missing");
+        assert!(index.text.contains("\\alpha"), "fence math missing");
     }
 }
