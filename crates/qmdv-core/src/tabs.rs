@@ -364,6 +364,34 @@ impl TabSet {
         }
     }
 
+    /// Close every tab except `active`, which becomes the active tab.
+    ///
+    /// Returns the number of tabs that were closed. An unknown `active` id
+    /// closes nothing (the set is left untouched).
+    pub fn close_others(&mut self, active: TabId) -> usize {
+        if self.tab(active).is_none() {
+            return 0;
+        }
+        let before = self.tabs.len();
+        self.tabs.retain(|tab| tab.id == active);
+        self.active = Some(active);
+        if let Some(tab) = self.tab_mut(active) {
+            tab.updated = false;
+        }
+        before - self.tabs.len()
+    }
+
+    /// Close every tab (used by "すべてのタブを閉じる").
+    ///
+    /// The window is not closed by this call; the caller decides what to show
+    /// afterwards. Returns the number of tabs that were closed.
+    pub fn close_all(&mut self) -> usize {
+        let count = self.tabs.len();
+        self.tabs.clear();
+        self.active = None;
+        count
+    }
+
     /// Replace a tab's content after an on-disk change.
     ///
     /// Returns `true` when the content actually changed. Active tabs update in
@@ -704,5 +732,58 @@ mod tests {
         assert!(!is_viewable_path(Path::new("photo.png")));
         assert!(!is_viewable_path(Path::new("archive.zip")));
         assert!(!is_viewable_path(Path::new("no-extension")));
+    }
+
+    // --- Phase 6b: context-menu bulk close -----------------------------
+
+    #[test]
+    fn close_others_keeps_only_the_target_and_activates_it() {
+        let mut set = TabSet::new();
+        let a = set.open_text(Some(PathBuf::from("a.md")), "a");
+        let b = set.open_text(Some(PathBuf::from("b.md")), "b");
+        let c = set.open_text(Some(PathBuf::from("c.md")), "c");
+        assert_eq!(set.active_id(), Some(c));
+        set.tab_mut(c).unwrap().updated = true;
+
+        let closed = set.close_others(b);
+        assert_eq!(closed, 2);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.ids(), vec![b]);
+        assert_eq!(set.active_id(), Some(b));
+        // The surviving tab is activated, so its update marker is cleared.
+        assert!(!set.tab(b).unwrap().updated);
+        assert!(set.tab(a).is_none() && set.tab(c).is_none());
+        // Closing the only remaining tab still behaves like `close`.
+        assert_eq!(set.close_others(b), 0);
+    }
+
+    #[test]
+    fn close_others_with_an_unknown_id_changes_nothing() {
+        let mut set = TabSet::new();
+        let a = set.open_text(Some(PathBuf::from("a.md")), "a");
+        let b = set.open_text(Some(PathBuf::from("b.md")), "b");
+        assert_eq!(set.close_others(9999), 0);
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.ids(), vec![a, b]);
+        assert_eq!(set.active_id(), Some(b));
+    }
+
+    #[test]
+    fn close_all_empties_the_set_and_allows_new_tabs() {
+        let mut set = TabSet::new();
+        let a = set.open_text(Some(PathBuf::from("a.md")), "a");
+        let b = set.open_text(Some(PathBuf::from("b.md")), "b");
+        assert_eq!(set.close_all(), 2);
+        assert!(set.is_empty());
+        assert_eq!(set.active_id(), None);
+        assert!(set.active().is_none());
+        // Reopening a tab allocates a fresh id that does not collide.
+        let c = set.open_text(Some(PathBuf::from("c.md")), "c");
+        assert_ne!(c, a);
+        assert_ne!(c, b);
+        assert_eq!(set.active_id(), Some(c));
+        assert_eq!(set.close_all(), 1);
+        assert!(set.is_empty());
+        assert_eq!(set.close_all(), 0);
     }
 }

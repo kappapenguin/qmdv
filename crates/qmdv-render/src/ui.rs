@@ -21,6 +21,15 @@ pub(crate) struct UiText<'a> {
     pub clip: Rect,
 }
 
+/// Rough text width without shaping (ASCII ~0.56em, other glyphs ~1em).
+pub(crate) fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    let em = text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.56 } else { 1.0 })
+        .sum::<f32>();
+    em * font_size
+}
+
 /// Shape and draw one line of UI text, clipped to `text.clip`.
 pub(crate) fn draw_text(fonts: &mut Fonts, pixmap: &mut Pixmap, text: UiText<'_>) {
     if text.text.is_empty() || text.clip.width <= 0.0 || text.clip.height <= 0.0 {

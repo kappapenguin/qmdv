@@ -21,9 +21,19 @@ use qmdv_core::search::{text_index, SearchState, TextIndex};
 use qmdv_core::tabs::{TabId, TabKind, TabSet};
 use qmdv_core::tree::{path_key as normalize_path_key, path_starts_with, TreeState};
 use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_FULL_FILE_BYTES};
+use qmdv_render::context_menu::{
+    draw_context_menu, ContextMenu, ContextMenuStyle, MenuAction, MenuItem,
+};
+use qmdv_render::scrollbar::{draw_scrollbar, in_hover_zone, ScrollbarGeometry, ScrollbarHit};
 use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
-use qmdv_render::sidebar::{draw_outline, draw_sidebar, outline_row_at, OutlineRow, SidebarStyle};
-use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
+use qmdv_render::sidebar::{
+    draw_outline, draw_sidebar, outline_row_at, sidebar_content_rect, sidebar_tab_hit, OutlineRow,
+    SidebarMode, SidebarStyle,
+};
+use qmdv_render::tabs::{draw_tab_bar_at, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
+use qmdv_render::toolbar::{
+    draw_toolbar, ToolbarAction, ToolbarLayout, ToolbarState, ToolbarStyle,
+};
 use qmdv_render::{
     fill_area, CodeFrame, DecodeScheduler, DecodedImage, Fonts, Frame, Highlights, ImageKey,
     ImageRequest, MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection,
@@ -75,12 +85,14 @@ const ZOOM_MAX: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.1;
 /// Coalesce a burst of watcher events for the same file.
 const RELOAD_DEBOUNCE_MS: u64 = 80;
+/// Keep the overlay scrollbar visible this long after a wheel/key scroll.
+const SCROLLBAR_LINGER_MS: u64 = 700;
 
-/// What the sidebar lists: the directory tree or the active document outline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarMode {
-    Tree,
-    Outline,
+/// An in-progress overlay-scrollbar drag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollbarDrag {
+    /// Distance from the top of the thumb to the grab point.
+    grab_offset: f32,
 }
 
 /// A prepared highlight job coming back from a worker thread.
@@ -575,6 +587,7 @@ struct WindowState {
     /// The user toggled the theme manually; stop following the OS theme.
     manual_theme: bool,
     zoom: f32,
+    toolbar_style: ToolbarStyle,
     tab_style: TabBarStyle,
     sidebar_style: SidebarStyle,
     search_style: SearchBarStyle,
@@ -585,15 +598,30 @@ struct WindowState {
     surface_size: (u32, u32),
     cursor: (f32, f32),
     modifiers: ModifiersState,
+    /// Toolbar button under the pointer (hover highlight).
+    toolbar_hover: Option<ToolbarAction>,
 
     // Directory sidebar.
     sidebar: TreeState,
     sidebar_mode: SidebarMode,
+    /// The drawer is shown. Ctrl+B / the toolbar button flips it.
+    sidebar_open: bool,
     sidebar_width: f32,
     tree_scroll: f32,
     splitter_drag: bool,
-    /// The pointer is over a link (cursor icon state, avoids re-setting it).
-    hover_link: bool,
+    /// The pointer is over a link / button / scrollbar (cursor icon state).
+    pointer_cursor: bool,
+
+    // Overlay scrollbar.
+    scrollbar_hover: bool,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    scrollbar_visible_until: Instant,
+    /// Whether the last frame painted a visible scrollbar (for expiry redraws).
+    scrollbar_drawn: bool,
+
+    // Right-click context menu.
+    /// The menu and the tab its actions apply to.
+    context_menu: Option<(ContextMenu, TabId)>,
 
     // Search.
     search: SearchUi,
@@ -656,6 +684,7 @@ impl WindowState {
             dark,
             manual_theme: false,
             zoom: 1.0,
+            toolbar_style: ToolbarStyle::from_theme(&theme),
             tab_style: TabBarStyle::from_theme(&theme),
             sidebar_style: SidebarStyle::from_theme(&theme),
             search_style: SearchBarStyle::from_theme(&theme),
@@ -666,12 +695,19 @@ impl WindowState {
             surface_size: (0, 0),
             cursor: (0.0, 0.0),
             modifiers: ModifiersState::default(),
+            toolbar_hover: None,
             sidebar,
             sidebar_mode: SidebarMode::Tree,
+            sidebar_open: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             tree_scroll: 0.0,
             splitter_drag: false,
-            hover_link: false,
+            pointer_cursor: false,
+            scrollbar_hover: false,
+            scrollbar_drag: None,
+            scrollbar_visible_until: Instant::now(),
+            scrollbar_drawn: false,
+            context_menu: None,
             search: SearchUi::default(),
             selection: None,
             whole_document_selected: false,
@@ -706,8 +742,52 @@ impl WindowState {
         self.clamp_scroll();
     }
 
+    fn toolbar_height(&self) -> f32 {
+        self.toolbar_style.height
+    }
+
     fn tab_bar_height(&self) -> f32 {
         self.tab_style.height
+    }
+
+    /// Y of the first row below the toolbar and the tab bar.
+    fn body_top(&self) -> f32 {
+        self.toolbar_height() + self.tab_bar_height()
+    }
+
+    fn toolbar_layout(&self) -> ToolbarLayout {
+        let (width, _) = self.logical_size();
+        ToolbarLayout::compute(width, self.toolbar_style)
+    }
+
+    fn toolbar_state(&self) -> ToolbarState {
+        let tab = self.tabs.active();
+        ToolbarState {
+            sidebar_open: self.sidebar_open,
+            dark: self.dark,
+            wrap_available: tab.is_some_and(|tab| tab.kind == TabKind::Code),
+            wrap_on: tab.is_some_and(|tab| tab.kind == TabKind::Code && tab.wrap),
+            zoom: self.zoom,
+        }
+    }
+
+    /// Open/close the drawer. Closes the context menu and drops stale selection.
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        self.splitter_drag = false;
+        self.context_menu = None;
+        self.clear_selection();
+        self.clamp_scroll();
+        self.clamp_tree_scroll();
+    }
+
+    /// Width actually occupied by the drawer (0 while closed).
+    fn sidebar_visible_width(&self) -> f32 {
+        if self.sidebar_open {
+            self.clamped_sidebar_width()
+        } else {
+            0.0
+        }
     }
 
     fn search_bar_height(&self) -> f32 {
@@ -720,33 +800,46 @@ impl WindowState {
 
     fn content_rect(&self) -> Rect {
         let (width, height) = self.logical_size();
-        let x = self.clamped_sidebar_width() + SPLITTER_WIDTH;
-        let y = self.tab_bar_height();
+        let sidebar = self.sidebar_visible_width();
+        let splitter = if self.sidebar_open {
+            SPLITTER_WIDTH
+        } else {
+            0.0
+        };
+        let x = sidebar + splitter;
+        let y = self.body_top();
         let h = (height - y - self.search_bar_height()).max(1.0);
         Rect::new(x, y, (width - x).max(1.0), h)
     }
 
     fn sidebar_rect(&self) -> Rect {
         let (_, height) = self.logical_size();
-        let y = self.tab_bar_height();
-        Rect::new(0.0, y, self.clamped_sidebar_width(), (height - y).max(1.0))
+        let y = self.body_top();
+        let width = self.sidebar_visible_width();
+        Rect::new(0.0, y, width, (height - y).max(0.0))
+    }
+
+    /// The sidebar area below the "ファイル / 目次" switcher.
+    fn sidebar_content_rect(&self) -> Rect {
+        sidebar_content_rect(self.sidebar_rect(), self.sidebar_style)
     }
 
     fn splitter_rect(&self) -> Rect {
         let (_, height) = self.logical_size();
-        let y = self.tab_bar_height();
-        Rect::new(
-            self.clamped_sidebar_width(),
-            y,
-            SPLITTER_WIDTH,
-            (height - y).max(1.0),
-        )
+        let y = self.body_top();
+        let x = self.sidebar_visible_width();
+        let width = if self.sidebar_open {
+            SPLITTER_WIDTH
+        } else {
+            0.0
+        };
+        Rect::new(x, y, width, (height - y).max(1.0))
     }
 
     fn search_rect(&self) -> Rect {
         let (width, height) = self.logical_size();
         let h = self.search_bar_height();
-        let x = self.clamped_sidebar_width() + SPLITTER_WIDTH;
+        let x = self.content_rect().x;
         Rect::new(x, height - h, (width - x).max(1.0), h)
     }
 
@@ -820,6 +913,55 @@ impl WindowState {
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
         }
+        self.mark_scrolled();
+    }
+
+    /// Jump the body to an absolute scroll offset (scrollbar clicks/drags).
+    fn set_body_scroll(&mut self, scroll: f32) {
+        if !scroll.is_finite() {
+            return;
+        }
+        let max = self.max_scroll();
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.scroll_y = scroll.clamp(0.0, max);
+        }
+        self.mark_scrolled();
+    }
+
+    /// Keep the overlay scrollbar visible for a short while after scrolling.
+    fn mark_scrolled(&mut self) {
+        self.scrollbar_visible_until = Instant::now() + Duration::from_millis(SCROLLBAR_LINGER_MS);
+    }
+
+    /// The overlay scrollbar for the active tab, if the content overflows.
+    fn scrollbar_geometry(&mut self) -> Option<ScrollbarGeometry> {
+        let rect = self.content_rect();
+        let total = self.total_height_current();
+        let scroll_y = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
+        ScrollbarGeometry::compute(total, rect.height, scroll_y, rect)
+    }
+
+    fn scrollbar_visible(&self) -> bool {
+        self.scrollbar_drag.is_some()
+            || self.scrollbar_hover
+            || Instant::now() < self.scrollbar_visible_until
+    }
+
+    /// Expire the linger timer: returns the next deadline or redraws to hide
+    /// a scrollbar whose timer just ran out.
+    fn scrollbar_tick(&mut self) -> Option<Instant> {
+        if self.scrollbar_hover || self.scrollbar_drag.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        if now < self.scrollbar_visible_until {
+            return Some(self.scrollbar_visible_until);
+        }
+        if self.scrollbar_drawn {
+            self.scrollbar_drawn = false;
+            self.request_redraw();
+        }
+        None
     }
 
     fn max_tree_scroll(&self) -> f32 {
@@ -835,7 +977,7 @@ impl WindowState {
                 rows as f32 * self.sidebar_style.row_height
             }
         };
-        (height - self.sidebar_rect().height).max(0.0)
+        (height - self.sidebar_content_rect().height).max(0.0)
     }
 
     /// Switch the sidebar between the file tree and the document outline.
@@ -875,7 +1017,7 @@ impl WindowState {
         let outline = tab.document.outline();
         let index = outline_row_at(
             y,
-            self.tab_bar_height(),
+            self.sidebar_content_rect().y,
             self.tree_scroll,
             self.sidebar_style.row_height,
             outline.len(),
@@ -1070,9 +1212,11 @@ impl WindowState {
         theme.base_font_size *= self.zoom;
         let dark_changed = self.theme.dark != theme.dark;
         self.theme = theme;
+        self.toolbar_style = ToolbarStyle::from_theme(&theme);
         self.tab_style = TabBarStyle::from_theme(&theme);
         self.sidebar_style = SidebarStyle::from_theme(&theme);
         self.search_style = SearchBarStyle::from_theme(&theme);
+        self.context_menu = None;
         for renderer in self.renderers.values_mut() {
             renderer.reset();
         }
@@ -1436,7 +1580,7 @@ impl WindowState {
     /// Handle a click inside the sidebar. Returns a file path to open, or
     /// `None` when a directory was toggled.
     fn sidebar_click(&mut self, y: f32) -> Option<PathBuf> {
-        let list_y = y - self.tab_bar_height() + self.tree_scroll;
+        let list_y = y - self.sidebar_content_rect().y + self.tree_scroll;
         let index = self
             .sidebar
             .row_index_at(list_y, self.sidebar_style.row_height)?;
@@ -1473,6 +1617,14 @@ impl WindowState {
         let content_rect = self.content_rect();
         let content_w = content_rect.width;
         let content_h = content_rect.height;
+        // Overlay scrollbar for the active tab (None when the content fits).
+        // Measured before any document borrow is taken.
+        let scrollbar_geometry = {
+            let rect = self.content_rect();
+            let total = self.total_height_current();
+            let current = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
+            ScrollbarGeometry::compute(total, rect.height, current, rect)
+        };
         let active = self.tabs.active_id();
         let scroll_y = active
             .and_then(|id| self.tabs.tab(id))
@@ -1500,6 +1652,16 @@ impl WindowState {
         let search_status = self.search.status();
         let search_text = self.search.query();
         let preedit = self.search.preedit.as_str();
+
+        // Overlay scrollbar visibility for this frame.
+        let scrollbar_visible = self.scrollbar_visible();
+        self.scrollbar_drawn = scrollbar_visible && scrollbar_geometry.is_some();
+        let toolbar_layout = self.toolbar_layout();
+        let toolbar_state = self.toolbar_state();
+        let tab_bar_top = self.body_top() - self.tab_bar_height();
+        let toolbar_hover = self.toolbar_hover;
+        let menu_style = ContextMenuStyle::from_theme(&self.theme);
+        let context_menu = self.context_menu.clone();
 
         let needs_pixmap = self
             .pixmap
@@ -1581,7 +1743,15 @@ impl WindowState {
                 ));
             }
 
-            draw_tab_bar(fonts, pixmap, &items, &layout, &self.theme);
+            draw_tab_bar_at(fonts, pixmap, &items, &layout, &self.theme, tab_bar_top);
+            draw_toolbar(
+                fonts,
+                pixmap,
+                &toolbar_layout,
+                &toolbar_state,
+                toolbar_hover,
+                &self.theme,
+            );
 
             fill_area(
                 pixmap,
@@ -1599,6 +1769,7 @@ impl WindowState {
                     sidebar_selected.as_deref(),
                     tree_scroll,
                     sidebar_rect,
+                    sidebar_mode,
                     &self.theme,
                     self.sidebar_style,
                 ),
@@ -1608,6 +1779,7 @@ impl WindowState {
                     &outline_rows,
                     tree_scroll,
                     sidebar_rect,
+                    sidebar_mode,
                     &self.theme,
                     self.sidebar_style,
                     "アウトラインなし",
@@ -1624,6 +1796,25 @@ impl WindowState {
                     preedit,
                     &search_status,
                 );
+            }
+            if scrollbar_visible {
+                if let Some(geometry) = scrollbar_geometry.as_ref() {
+                    let hovered = self.scrollbar_hover || self.scrollbar_drag.is_some();
+                    draw_scrollbar(
+                        pixmap,
+                        geometry,
+                        hovered,
+                        self.scrollbar_drag.is_some(),
+                        &self.theme,
+                    );
+                }
+            }
+        }
+
+        // The context menu floats above every other surface.
+        if fonts_loaded {
+            if let Some((menu, _)) = context_menu.as_ref() {
+                draw_context_menu(fonts, pixmap, menu, menu_style, &self.theme);
             }
         }
 
@@ -2242,6 +2433,7 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
+        state.context_menu = None;
         if state.tabs.activate(tab_id) {
             state.on_active_changed();
             state.update_title();
@@ -2253,6 +2445,7 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
+        state.context_menu = None;
         if state.tabs.select_index(index) {
             state.on_active_changed();
             state.update_title();
@@ -2264,6 +2457,7 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
+        state.context_menu = None;
         let changed = if forward {
             state.tabs.select_next().is_some()
         } else {
@@ -2280,6 +2474,7 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
+        state.context_menu = None;
         let id = state.tabs.open_placeholder();
         state.renderers.insert(id, Renderer::new());
         state.on_active_changed();
@@ -2291,6 +2486,7 @@ impl App {
         let empty = match self.windows.get_mut(&window_id) {
             Some(state) => {
                 let was_active = state.tabs.active_id() == Some(tab_id);
+                state.context_menu = None;
                 let result = state.tabs.close(tab_id);
                 state.renderers.remove(&tab_id);
                 state.code_highlights.remove(&tab_id);
@@ -2468,9 +2664,178 @@ impl App {
 
     fn open_search(&mut self, window_id: WindowId) {
         if let Some(state) = self.windows.get_mut(&window_id) {
+            state.context_menu = None;
             state.open_search();
             state.request_redraw();
         }
+    }
+
+    /// Run a toolbar button command.
+    fn run_toolbar_action(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        action: ToolbarAction,
+    ) {
+        match action {
+            ToolbarAction::ToggleSidebar => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.toggle_sidebar();
+                    state.request_redraw();
+                }
+            }
+            ToolbarAction::OpenFile => self.open_dialog(window_id),
+            ToolbarAction::OpenFolder => self.open_folder_dialog(window_id),
+            ToolbarAction::NewTab => self.new_tab(window_id),
+            ToolbarAction::NewWindow => self.new_window_for(event_loop, window_id),
+            ToolbarAction::Search => self.open_search(window_id),
+            ToolbarAction::ToggleTheme => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.toggle_theme();
+                    state.request_redraw();
+                }
+            }
+            ToolbarAction::ZoomOut => self.apply_zoom_command(window_id, -1),
+            ToolbarAction::ZoomReset => self.apply_zoom_command(window_id, 0),
+            ToolbarAction::ZoomIn => self.apply_zoom_command(window_id, 1),
+            ToolbarAction::ToggleWrap => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    if state.toggle_code_wrap() {
+                        state.request_redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Open the right-click menu for the tab bar (over a tab) or the body.
+    fn open_context_menu(&mut self, window_id: WindowId, x: f32, y: f32) {
+        let target = {
+            let Some(state) = self.windows.get(&window_id) else {
+                return;
+            };
+            if y < state.toolbar_height() {
+                // The toolbar has no context menu of its own.
+                return;
+            }
+            if y < state.body_top() {
+                let (width, _) = state.logical_size();
+                let items = state.tab_items();
+                let layout = TabBarLayout::compute(&items, width, state.tab_style);
+                match layout.hit_test(x, y - state.toolbar_height()) {
+                    TabHit::Tab(index) | TabHit::Close(index) => {
+                        state.tabs.ids().get(index).copied()
+                    }
+                    TabHit::Background => None,
+                }
+            } else {
+                let rect = state.content_rect();
+                let inside = x >= rect.x
+                    && x <= rect.x + rect.width
+                    && y >= rect.y
+                    && y <= rect.y + rect.height;
+                inside.then(|| state.tabs.active_id()).flatten()
+            }
+        };
+        let Some(target) = target else {
+            return;
+        };
+        // Right-clicking a background tab activates it first (the menu acts on
+        // that tab). Re-activating the current tab would drop the selection.
+        let already_active = self
+            .windows
+            .get(&window_id)
+            .and_then(|state| state.tabs.active_id())
+            == Some(target);
+        if !already_active {
+            self.activate_tab(window_id, target);
+        }
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        let has_selection = state.selection.is_some() || state.whole_document_selected;
+        let items = vec![
+            MenuItem::new("コピー", MenuAction::Copy, has_selection),
+            MenuItem::new(
+                "このタブ以外を閉じる",
+                MenuAction::CloseOthers,
+                state.tabs.len() > 1,
+            ),
+            MenuItem::new(
+                "すべてのタブを閉じる",
+                MenuAction::CloseAll,
+                !state.tabs.is_empty(),
+            ),
+        ];
+        let style = ContextMenuStyle::from_theme(&state.theme);
+        let (width, height) = state.logical_size();
+        state.context_menu =
+            ContextMenu::compute(items, x, y, width, height, style).map(|menu| (menu, target));
+        state.request_redraw();
+    }
+
+    fn run_menu_action(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        tab_id: TabId,
+        action: MenuAction,
+    ) {
+        match action {
+            MenuAction::Copy => self.copy_to_clipboard(window_id),
+            MenuAction::CloseOthers => self.close_other_tabs(window_id, tab_id),
+            MenuAction::CloseAll => self.close_all_tabs(window_id),
+        }
+    }
+
+    /// Close every tab except `tab_id` (which becomes active).
+    fn close_other_tabs(&mut self, window_id: WindowId, tab_id: TabId) {
+        let keep: Vec<TabId> = {
+            let Some(state) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            if state.tabs.tab(tab_id).is_none() {
+                return;
+            }
+            state.context_menu = None;
+            let was_active = state.tabs.active_id();
+            state.tabs.close_others(tab_id);
+            let keep: HashSet<TabId> = state.tabs.ids().into_iter().collect();
+            state.renderers.retain(|id, _| keep.contains(id));
+            state.code_highlights.retain(|id, _| keep.contains(id));
+            if was_active != state.tabs.active_id() {
+                state.on_active_changed();
+            }
+            state.update_title();
+            state.request_redraw();
+            keep.into_iter().collect()
+        };
+        // Drop pending highlight jobs for the tabs that were just closed.
+        self.pending_highlights
+            .retain(|(window, tab, _, _)| *window != window_id || keep.contains(tab));
+        self.sync_watches();
+    }
+
+    /// Close every tab and reopen the welcome tab (the window stays open).
+    fn close_all_tabs(&mut self, window_id: WindowId) {
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        state.context_menu = None;
+        state.tabs.close_all();
+        state.renderers.clear();
+        state.code_highlights.clear();
+        state.clear_selection();
+        state.search.invalidate();
+        let id = state.tabs.open_text(None, WELCOME_MD);
+        state.tabs.set_title(id, "Welcome");
+        state.renderers.insert(id, Renderer::new());
+        state.on_active_changed();
+        state.update_title();
+        state.request_redraw();
+        self.pending_highlights
+            .retain(|(window, _, _, _)| *window != window_id);
+        self.sync_watches();
     }
 
     fn copy_to_clipboard(&mut self, window_id: WindowId) {
@@ -2535,16 +2900,124 @@ impl App {
     }
 
     fn handle_click(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, x: f32, y: f32) {
-        // Tab bar first: it spans the full window width above the sidebar.
-        let (hit, tab_id, tab_height) = {
+        // Priority: context menu -> toolbar -> sidebar tabs -> scrollbar ->
+        // tab bar -> sidebar/splitter -> body.
+        //
+        // 1. Context menu: any click closes it; an enabled row runs its action.
+        if self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| state.context_menu.is_some())
+        {
+            let action = {
+                let Some(state) = self.windows.get_mut(&window_id) else {
+                    return;
+                };
+                let style = ContextMenuStyle::from_theme(&state.theme);
+                let Some((menu, tab_id)) = state.context_menu.take() else {
+                    return;
+                };
+                let hit = menu
+                    .hit(x, y, style)
+                    .and_then(|index| menu.items.get(index))
+                    .filter(|item| item.enabled)
+                    .map(|item| (item.action, tab_id));
+                state.request_redraw();
+                hit
+            };
+            if let Some((action, tab_id)) = action {
+                self.run_menu_action(event_loop, window_id, tab_id, action);
+            }
+            return;
+        }
+
+        // 2. Toolbar.
+        let toolbar_hit = {
+            let Some(state) = self.windows.get(&window_id) else {
+                return;
+            };
+            if y < state.toolbar_height() {
+                Some(state.toolbar_layout().hit(x, y))
+            } else {
+                None
+            }
+        };
+        if let Some(hit) = toolbar_hit {
+            if let Some(action) = hit {
+                self.run_toolbar_action(event_loop, window_id, action);
+            }
+            return;
+        }
+
+        // 3. Drawer switcher ("ファイル / 目次").
+        {
+            let Some(state) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            if state.sidebar_open {
+                let rect = state.sidebar_rect();
+                if let Some(mode) = sidebar_tab_hit(x, y, rect, state.sidebar_style) {
+                    if state.sidebar_mode != mode {
+                        state.sidebar_mode = mode;
+                        state.tree_scroll = 0.0;
+                        state.clamp_tree_scroll();
+                        state.request_redraw();
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 4. Overlay scrollbar: thumb grab or track jump (then keep dragging).
+        {
+            let Some(state) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            let rect = state.content_rect();
+            let on_edge = x >= rect.x + rect.width - qmdv_render::scrollbar::SCROLLBAR_WIDTH
+                && x <= rect.x + rect.width
+                && y >= rect.y
+                && y <= rect.y + rect.height;
+            if state.scrollbar_visible() && on_edge {
+                if let Some(geometry) = state.scrollbar_geometry() {
+                    match geometry.hit_test(x, y) {
+                        Some(ScrollbarHit::Thumb) => {
+                            state.scrollbar_drag = Some(ScrollbarDrag {
+                                grab_offset: y - geometry.thumb.y,
+                            });
+                            state.mark_scrolled();
+                            state.request_redraw();
+                            return;
+                        }
+                        Some(ScrollbarHit::Track) => {
+                            let grab = geometry.thumb.height * 0.5;
+                            let scroll = geometry.scroll_for_thumb_y(y - grab);
+                            state.set_body_scroll(scroll);
+                            state.scrollbar_drag = Some(ScrollbarDrag { grab_offset: grab });
+                            state.request_redraw();
+                            return;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+
+        // 5. Tab bar (below the toolbar).
+        let tab_bar_top = self
+            .windows
+            .get(&window_id)
+            .map(WindowState::toolbar_height)
+            .unwrap_or(0.0);
+        let (hit, tab_id, tab_bar_bottom) = {
             let Some(state) = self.windows.get(&window_id) else {
                 return;
             };
             let (width, _) = state.logical_size();
             let items = state.tab_items();
             let layout = TabBarLayout::compute(&items, width, state.tab_style);
-            let hit = if y < state.tab_bar_height() {
-                Some(layout.hit_test(x, y))
+            let hit = if y >= tab_bar_top && y < state.body_top() {
+                Some(layout.hit_test(x, y - tab_bar_top))
             } else {
                 None
             };
@@ -2553,7 +3026,7 @@ impl App {
                 _ => None,
             };
             let tab_id = index.and_then(|index| state.tabs.ids().get(index).copied());
-            (hit, tab_id, state.tab_bar_height())
+            (hit, tab_id, state.body_top())
         };
         if let Some(hit) = hit {
             match (hit, tab_id) {
@@ -2563,18 +3036,24 @@ impl App {
             }
             return;
         }
-        if y < tab_height {
+        if y < tab_bar_bottom {
             return;
         }
 
+        // 6. Sidebar / splitter / body.
         let mut open_path = None;
         let mut follow_link = None;
         {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return;
             };
-            let sidebar_width = state.clamped_sidebar_width();
-            if x < sidebar_width {
+            let sidebar_width = state.sidebar_visible_width();
+            let splitter_width = if state.sidebar_open {
+                SPLITTER_WIDTH
+            } else {
+                0.0
+            };
+            if state.sidebar_open && x < sidebar_width {
                 match state.sidebar_mode {
                     SidebarMode::Tree => {
                         open_path = state.sidebar_click(y);
@@ -2587,7 +3066,7 @@ impl App {
                         }
                     }
                 }
-            } else if x < sidebar_width + SPLITTER_WIDTH {
+            } else if state.sidebar_open && x < sidebar_width + splitter_width {
                 state.splitter_drag = true;
             } else if state.search.open && y >= state.logical_size().1 - state.search_bar_height() {
                 // The search bar consumes clicks inside its strip.
@@ -2653,6 +3132,20 @@ impl App {
             .get(&window_id)
             .map(|state| state.modifiers)
             .unwrap_or_default();
+
+        // The context menu closes on Esc (consumed) and on any other key while
+        // the key itself still performs its normal action.
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            if state.context_menu.is_some() {
+                if matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
+                    state.context_menu = None;
+                    state.request_redraw();
+                    return;
+                }
+                state.context_menu = None;
+                state.request_redraw();
+            }
+        }
 
         // Search input mode: typed characters edit the query, Enter/F3 move
         // between matches and Esc closes the bar.
@@ -2771,6 +3264,7 @@ impl App {
                 if let Some(tab) = state.tabs.active_mut() {
                     tab.scroll_y = 0.0;
                 }
+                state.mark_scrolled();
             }
             PhysicalKey::Code(KeyCode::End) => {
                 state.clear_selection();
@@ -2778,6 +3272,7 @@ impl App {
                 if let Some(tab) = state.tabs.active_mut() {
                     tab.scroll_y = max;
                 }
+                state.mark_scrolled();
             }
             _ => return,
         }
@@ -2850,6 +3345,12 @@ impl App {
             KeyCode::KeyO => self.open_dialog(window_id),
             KeyCode::KeyW => self.close_active_tab(event_loop, window_id),
             KeyCode::KeyF => self.open_search(window_id),
+            KeyCode::KeyB => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.toggle_sidebar();
+                    state.request_redraw();
+                }
+            }
             KeyCode::KeyC => self.copy_to_clipboard(window_id),
             KeyCode::KeyA => {
                 if let Some(state) = self.windows.get_mut(&window_id) {
@@ -3128,6 +3629,9 @@ impl ApplicationHandler<UserEvent> for App {
                     state.physical_h = size.height.max(1);
                     // Body width/height changed: caret offsets are stale.
                     state.clear_selection();
+                    state.scrollbar_drag = None;
+                    state.context_menu = None;
+                    state.toolbar_hover = None;
                     state.clamp_scroll();
                     state.clamp_tree_scroll();
                     state.request_redraw();
@@ -3137,6 +3641,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.scale = state.window.scale_factor() as f32;
                     state.clear_selection();
+                    state.scrollbar_drag = None;
+                    state.context_menu = None;
+                    state.toolbar_hover = None;
                     state.clamp_scroll();
                     state.clamp_tree_scroll();
                     state.request_redraw();
@@ -3148,9 +3655,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.splitter_drag = false;
                     state.selecting = false;
+                    state.scrollbar_drag = None;
+                    state.scrollbar_hover = false;
+                    state.context_menu = None;
                     state.modifiers = ModifiersState::default();
-                    if state.hover_link {
-                        state.hover_link = false;
+                    if state.pointer_cursor {
+                        state.pointer_cursor = false;
                         state.window.set_cursor(CursorIcon::Default);
                     }
                     state.request_redraw();
@@ -3175,26 +3685,93 @@ impl ApplicationHandler<UserEvent> for App {
                     if state.splitter_drag {
                         state.set_sidebar_width(logical.0);
                         state.request_redraw();
-                    } else if state.selecting {
+                        return;
+                    }
+                    if state.selecting {
                         state.update_selection(logical.0, logical.1);
                         state.request_redraw();
+                        return;
+                    }
+                    // Scrollbar drag keeps the grabbed point under the pointer.
+                    if let Some(drag) = state.scrollbar_drag {
+                        if let Some(geometry) = state.scrollbar_geometry() {
+                            let scroll = geometry.scroll_for_grab(drag.grab_offset, logical.1);
+                            state.set_body_scroll(scroll);
+                            state.request_redraw();
+                        }
+                    }
+
+                    let mut changed = false;
+                    // Context menu row hover.
+                    if state.context_menu.is_some() {
+                        let style = ContextMenuStyle::from_theme(&state.theme);
+                        let hover = state
+                            .context_menu
+                            .as_ref()
+                            .and_then(|(menu, _)| menu.hover_at(logical.0, logical.1, style));
+                        if let Some((menu, _)) = state.context_menu.as_mut() {
+                            if menu.hover != hover {
+                                menu.hover = hover;
+                                changed = true;
+                            }
+                        }
+                    }
+                    // Toolbar button hover.
+                    let toolbar_hover = if logical.1 < state.toolbar_height() {
+                        state.toolbar_layout().hit(logical.0, logical.1)
                     } else {
+                        None
+                    };
+                    if toolbar_hover != state.toolbar_hover {
+                        state.toolbar_hover = toolbar_hover;
+                        changed = true;
+                    }
+                    // Overlay scrollbar hover (right edge of the body pane).
+                    let over_scrollbar = {
                         let rect = state.content_rect();
                         let inside = logical.0 >= rect.x
                             && logical.0 <= rect.x + rect.width
                             && logical.1 >= rect.y
                             && logical.1 <= rect.y + rect.height;
-                        let hovering = inside
-                            && (state.link_at(logical.0, logical.1).is_some()
-                                || state.details_at(logical.0, logical.1).is_some());
-                        if hovering != state.hover_link {
-                            state.hover_link = hovering;
-                            state.window.set_cursor(if hovering {
-                                CursorIcon::Pointer
-                            } else {
-                                CursorIcon::Default
-                            });
+                        if inside && in_hover_zone(logical.0, rect) {
+                            state.scrollbar_geometry().is_some()
+                        } else {
+                            false
                         }
+                    };
+                    if over_scrollbar != state.scrollbar_hover {
+                        state.scrollbar_hover = over_scrollbar;
+                        changed = true;
+                    }
+
+                    let over_menu = state
+                        .context_menu
+                        .as_ref()
+                        .is_some_and(|(menu, _)| menu.contains(logical.0, logical.1));
+                    let over_link = {
+                        let rect = state.content_rect();
+                        let inside = logical.0 >= rect.x
+                            && logical.0 <= rect.x + rect.width
+                            && logical.1 >= rect.y
+                            && logical.1 <= rect.y + rect.height;
+                        inside
+                            && (state.link_at(logical.0, logical.1).is_some()
+                                || state.details_at(logical.0, logical.1).is_some())
+                    };
+                    let pointer = state.toolbar_hover.is_some()
+                        || over_menu
+                        || state.scrollbar_hover
+                        || over_link;
+                    if pointer != state.pointer_cursor {
+                        state.pointer_cursor = pointer;
+                        state.window.set_cursor(if pointer {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Default
+                        });
+                    }
+                    if changed {
+                        state.request_redraw();
                     }
                 }
             }
@@ -3212,6 +3789,19 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let logical = self.windows.get(&id).map(|state| {
+                    let scale = state.scale.max(0.1);
+                    (state.cursor.0 / scale, state.cursor.1 / scale)
+                });
+                if let Some((x, y)) = logical {
+                    self.open_context_menu(id, x, y);
+                }
+            }
+            WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
@@ -3219,15 +3809,49 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.splitter_drag = false;
                     state.end_selection();
+                    if state.scrollbar_drag.take().is_some() {
+                        // Keep the bar visible briefly after the drag ends.
+                        state.mark_scrolled();
+                        state.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(state) = self.windows.get_mut(&id) {
+                    let mut changed = false;
+                    if state.scrollbar_hover {
+                        state.scrollbar_hover = false;
+                        changed = true;
+                    }
+                    if state.toolbar_hover.is_some() {
+                        state.toolbar_hover = None;
+                        changed = true;
+                    }
+                    if let Some((menu, _)) = state.context_menu.as_mut() {
+                        if menu.hover.is_some() {
+                            menu.hover = None;
+                            changed = true;
+                        }
+                    }
+                    if state.pointer_cursor {
+                        state.pointer_cursor = false;
+                        state.window.set_cursor(CursorIcon::Default);
+                    }
+                    if changed {
+                        state.request_redraw();
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(state) = self.windows.get_mut(&id) {
+                    // A wheel scroll dismisses the context menu.
+                    state.context_menu = None;
                     let scale = state.scale.max(0.1);
                     let logical_x = state.cursor.0 / scale;
                     let logical_y = state.cursor.1 / scale;
-                    let tree = logical_x < state.clamped_sidebar_width()
-                        && logical_y >= state.tab_bar_height();
+                    let tree = state.sidebar_open
+                        && logical_x < state.sidebar_visible_width()
+                        && logical_y >= state.body_top();
                     let line = state.theme.line_height_for(state.theme.base_font_size);
                     let dy = match delta {
                         MouseScrollDelta::LineDelta(_, y) => -y * line,
@@ -3281,7 +3905,14 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.ensure_web(event_loop);
         self.process_pending_reloads();
-        if let Some(next) = self.pending_reloads.iter().map(|pending| pending.due).min() {
+        let mut next = self.pending_reloads.iter().map(|pending| pending.due).min();
+        // Hide overlay scrollbars when their linger timer expires.
+        for state in self.windows.values_mut() {
+            if let Some(deadline) = state.scrollbar_tick() {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+        if let Some(next) = next {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);

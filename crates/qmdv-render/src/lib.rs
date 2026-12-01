@@ -9,6 +9,7 @@
 //! multi-window support in Phase 2 does not multiply memory usage.
 
 pub mod code;
+pub mod context_menu;
 mod draw;
 mod fonts;
 pub mod image_cache;
@@ -16,11 +17,13 @@ mod layout;
 pub mod math;
 pub mod media;
 pub mod mermaid;
+pub mod scrollbar;
 pub mod searchbar;
 pub mod selection;
 pub mod sidebar;
 pub mod tabs;
 mod theme;
+pub mod toolbar;
 mod ui;
 
 pub use crate::code::{CodeView, TAB_WIDTH};

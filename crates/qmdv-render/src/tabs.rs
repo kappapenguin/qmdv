@@ -9,7 +9,7 @@ use tiny_skia::Pixmap;
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
 use crate::theme::Theme;
-use crate::ui::{draw_text, UiText};
+use crate::ui::{draw_text, estimate_text_width, UiText};
 use crate::Rect;
 
 /// Title and status of one tab, as needed by the tab bar.
@@ -165,7 +165,8 @@ impl TabBarLayout {
     }
 }
 
-/// Draw the tab bar into `pixmap`.
+/// Draw the tab bar into `pixmap`. The bar is drawn at `origin_y` (the toolbar
+/// occupies the strip above it); `origin_y` is 0 in the plain test layout.
 pub fn draw_tab_bar(
     fonts: &mut Fonts,
     pixmap: &mut Pixmap,
@@ -173,13 +174,25 @@ pub fn draw_tab_bar(
     layout: &TabBarLayout,
     theme: &Theme,
 ) {
+    draw_tab_bar_at(fonts, pixmap, items, layout, theme, 0.0);
+}
+
+/// Draw the tab bar at `origin_y` in device logical pixels.
+pub fn draw_tab_bar_at(
+    fonts: &mut Fonts,
+    pixmap: &mut Pixmap,
+    items: &[TabBarItem],
+    layout: &TabBarLayout,
+    theme: &Theme,
+    origin_y: f32,
+) {
     let style = layout.style;
     let bar_width = layout.width;
-    let bar_clip = Clip::from_rect(Rect::new(0.0, 0.0, bar_width, style.height), pixmap);
+    let bar_clip = Clip::from_rect(Rect::new(0.0, origin_y, bar_width, style.height), pixmap);
     fill_rect(
         pixmap,
         0.0,
-        0.0,
+        origin_y,
         bar_width,
         style.height,
         theme.tab_bar_bg,
@@ -196,13 +209,13 @@ pub fn draw_tab_bar(
             theme.tab_inactive_bg
         };
         let clip = Clip::from_rect(
-            Rect::new(tab.rect.x, 0.0, tab.visible_width, style.height),
+            Rect::new(tab.rect.x, origin_y, tab.visible_width, style.height),
             pixmap,
         );
         fill_rect(
             pixmap,
             tab.rect.x,
-            0.0,
+            origin_y,
             tab.visible_width,
             style.height,
             bg,
@@ -226,7 +239,7 @@ pub fn draw_tab_bar(
         let text_right =
             (tab.close.x - style.tab_gap - marker_width).min(tab.rect.x + tab.visible_width - 2.0);
         let text_width = (text_right - text_x).max(0.0);
-        let text_y = (style.height - style.font_size * 1.3) * 0.5;
+        let text_y = origin_y + (style.height - style.font_size * 1.3) * 0.5;
         draw_text(
             fonts,
             pixmap,
@@ -262,14 +275,19 @@ pub fn draw_tab_bar(
         }
 
         if tab.close.x + tab.close.width <= tab.rect.x + tab.visible_width + 0.01 {
-            let close_clip = Rect::new(tab.close.x, tab.close.y, tab.close.width, tab.close.height);
+            let close_clip = Rect::new(
+                tab.close.x,
+                origin_y + tab.close.y,
+                tab.close.width,
+                tab.close.height,
+            );
             draw_text(
                 fonts,
                 pixmap,
                 UiText {
                     text: "\u{00d7}",
                     x: tab.close.x + 2.0,
-                    y: tab.close.y,
+                    y: origin_y + tab.close.y,
                     font_size: style.font_size * 1.1,
                     color: theme.tab_close,
                     clip: close_clip,
@@ -279,7 +297,7 @@ pub fn draw_tab_bar(
     }
 
     // Bottom border of the bar.
-    let border = Rect::new(0.0, style.height - 1.0, bar_width, 1.0);
+    let border = Rect::new(0.0, origin_y + style.height - 1.0, bar_width, 1.0);
     let border_clip = Clip::from_rect(border, pixmap);
     fill_rect(
         pixmap,
@@ -290,15 +308,6 @@ pub fn draw_tab_bar(
         theme.tab_border,
         &border_clip,
     );
-}
-
-/// Rough text width without shaping (ASCII ~0.56em, other glyphs ~1em).
-fn estimate_text_width(text: &str, font_size: f32) -> f32 {
-    let em = text
-        .chars()
-        .map(|c| if c.is_ascii() { 0.56 } else { 1.0 })
-        .sum::<f32>();
-    em * font_size
 }
 
 #[cfg(test)]

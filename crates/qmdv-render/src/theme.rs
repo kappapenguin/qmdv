@@ -108,6 +108,33 @@ pub struct Theme {
     pub tab_updated: Color,
     pub tab_error: Color,
 
+    // Toolbar (the strip above the tab bar).
+    pub toolbar_bg: Color,
+    pub toolbar_border: Color,
+    pub toolbar_text: Color,
+    pub toolbar_active_text: Color,
+    pub toolbar_disabled: Color,
+    pub toolbar_hover_bg: Color,
+    pub toolbar_active_bg: Color,
+
+    // Sidebar drawer switcher ("ファイル / 目次").
+    pub sidebar_tab_bg: Color,
+    pub sidebar_tab_active_bg: Color,
+    pub sidebar_tab_text: Color,
+    pub sidebar_tab_active_text: Color,
+
+    // Overlay scrollbar.
+    pub scrollbar_track: Color,
+    pub scrollbar_thumb: Color,
+    pub scrollbar_thumb_hover: Color,
+
+    // Right-click context menu.
+    pub menu_bg: Color,
+    pub menu_border: Color,
+    pub menu_text: Color,
+    pub menu_disabled: Color,
+    pub menu_hover_bg: Color,
+
     // Sidebar / directory tree colors.
     pub sidebar_bg: Color,
     pub sidebar_text: Color,
@@ -208,6 +235,25 @@ impl Theme {
             tab_close: Color::rgb(0x57, 0x60, 0x6a),
             tab_updated: Color::rgb(0x09, 0x69, 0xda),
             tab_error: Color::rgb(0xcf, 0x22, 0x2e),
+            toolbar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
+            toolbar_border: Color::rgb(0xd0, 0xd7, 0xde),
+            toolbar_text: Color::rgb(0x1f, 0x23, 0x28),
+            toolbar_active_text: Color::rgb(0x09, 0x69, 0xda),
+            toolbar_disabled: Color::rgb(0x8c, 0x95, 0x9f),
+            toolbar_hover_bg: Color::rgb(0xe2, 0xe7, 0xec),
+            toolbar_active_bg: Color::rgba(0x09, 0x69, 0xda, 0x26),
+            sidebar_tab_bg: Color::rgb(0xea, 0xee, 0xf2),
+            sidebar_tab_active_bg: Color::rgb(0xf6, 0xf8, 0xfa),
+            sidebar_tab_text: Color::rgb(0x57, 0x60, 0x6a),
+            sidebar_tab_active_text: Color::rgb(0x1f, 0x23, 0x28),
+            scrollbar_track: Color::rgba(0x6e, 0x77, 0x81, 0x22),
+            scrollbar_thumb: Color::rgba(0x6e, 0x77, 0x81, 0x77),
+            scrollbar_thumb_hover: Color::rgba(0x57, 0x60, 0x6a, 0xbb),
+            menu_bg: Color::rgb(0xff, 0xff, 0xff),
+            menu_border: Color::rgb(0xd0, 0xd7, 0xde),
+            menu_text: Color::rgb(0x1f, 0x23, 0x28),
+            menu_disabled: Color::rgb(0x8c, 0x95, 0x9f),
+            menu_hover_bg: Color::rgb(0xea, 0xee, 0xf2),
             sidebar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
             sidebar_text: Color::rgb(0x1f, 0x23, 0x28),
             sidebar_dir: Color::rgb(0x57, 0x60, 0x6a),
@@ -289,6 +335,25 @@ impl Theme {
             tab_close: Color::rgb(0x8b, 0x94, 0x9e),
             tab_updated: Color::rgb(0x2f, 0x81, 0xf7),
             tab_error: Color::rgb(0xf8, 0x51, 0x49),
+            toolbar_bg: Color::rgb(0x16, 0x1b, 0x22),
+            toolbar_border: Color::rgb(0x30, 0x36, 0x3d),
+            toolbar_text: Color::rgb(0xe6, 0xed, 0xf3),
+            toolbar_active_text: Color::rgb(0x44, 0x93, 0xf8),
+            toolbar_disabled: Color::rgb(0x6e, 0x76, 0x81),
+            toolbar_hover_bg: Color::rgb(0x21, 0x26, 0x2d),
+            toolbar_active_bg: Color::rgba(0x38, 0x8b, 0xfd, 0x33),
+            sidebar_tab_bg: Color::rgb(0x16, 0x1b, 0x22),
+            sidebar_tab_active_bg: Color::rgb(0x01, 0x04, 0x09),
+            sidebar_tab_text: Color::rgb(0x8b, 0x94, 0x9e),
+            sidebar_tab_active_text: Color::rgb(0xe6, 0xed, 0xf3),
+            scrollbar_track: Color::rgba(0x8b, 0x94, 0x9e, 0x33),
+            scrollbar_thumb: Color::rgba(0x8b, 0x94, 0x9e, 0x88),
+            scrollbar_thumb_hover: Color::rgba(0x8b, 0x94, 0x9e, 0xcc),
+            menu_bg: Color::rgb(0x16, 0x1b, 0x22),
+            menu_border: Color::rgb(0x30, 0x36, 0x3d),
+            menu_text: Color::rgb(0xe6, 0xed, 0xf3),
+            menu_disabled: Color::rgb(0x6e, 0x76, 0x81),
+            menu_hover_bg: Color::rgb(0x21, 0x26, 0x2d),
             sidebar_bg: Color::rgb(0x01, 0x04, 0x09),
             sidebar_text: Color::rgb(0xe6, 0xed, 0xf3),
             sidebar_dir: Color::rgb(0x8b, 0x94, 0x9e),
@@ -385,6 +450,25 @@ mod tests {
         assert!(light.selection_bg.a < 255);
         assert!(Theme::dark().search_highlight.a < 255);
         assert!(light.search_highlight_current.a > light.search_highlight.a);
+    }
+
+    #[test]
+    fn phase6b_colors_are_defined_for_both_themes() {
+        for theme in [Theme::light(), Theme::dark()] {
+            assert_ne!(theme.toolbar_bg, theme.background);
+            assert_ne!(theme.toolbar_text, theme.toolbar_disabled);
+            assert_ne!(theme.toolbar_hover_bg, theme.toolbar_bg);
+            assert_ne!(theme.sidebar_tab_bg, theme.sidebar_tab_active_bg);
+            assert_ne!(theme.sidebar_tab_text, theme.sidebar_tab_active_text);
+            assert!(theme.scrollbar_track.a < theme.scrollbar_thumb.a);
+            assert!(theme.scrollbar_thumb.a < theme.scrollbar_thumb_hover.a);
+            assert_ne!(theme.menu_bg, theme.sidebar_bg);
+            assert_ne!(theme.menu_border, theme.menu_bg);
+            assert_ne!(theme.menu_text, theme.menu_disabled);
+            assert_ne!(theme.menu_hover_bg, theme.menu_bg);
+        }
+        assert_ne!(Theme::light().toolbar_bg, Theme::dark().toolbar_bg);
+        assert_ne!(Theme::light().menu_bg, Theme::dark().menu_bg);
     }
 
     #[test]

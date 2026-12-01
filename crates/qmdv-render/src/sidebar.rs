@@ -22,6 +22,8 @@ pub struct SidebarStyle {
     pub indent: f32,
     pub icon_width: f32,
     pub padding: f32,
+    /// Height of the "ファイル / 目次" switcher strip at the top.
+    pub tab_height: f32,
 }
 
 impl Default for SidebarStyle {
@@ -32,6 +34,7 @@ impl Default for SidebarStyle {
             indent: 14.0,
             icon_width: 16.0,
             padding: 8.0,
+            tab_height: 26.0,
         }
     }
 }
@@ -47,12 +50,149 @@ impl SidebarStyle {
             indent: base.indent * scale,
             icon_width: base.icon_width * scale,
             padding: base.padding * scale,
+            tab_height: base.tab_height * scale,
         }
     }
 }
 
-/// Draw the visible sidebar rows. `scroll_y` is the tree's scroll offset in
-/// logical pixels; rows are clipped to `rect`.
+/// What the sidebar lists: the directory tree or the active document outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarMode {
+    Tree,
+    Outline,
+}
+
+/// The part of the sidebar below the switcher strip.
+pub fn sidebar_content_rect(rect: Rect, style: SidebarStyle) -> Rect {
+    let tab_height = style.tab_height.min(rect.height);
+    Rect::new(
+        rect.x,
+        rect.y + tab_height,
+        rect.width,
+        (rect.height - tab_height).max(0.0),
+    )
+}
+
+/// Hit test the "ファイル / 目次" tabs at the top of `rect`.
+///
+/// `rect` is the full sidebar rectangle (including the switcher strip).
+pub fn sidebar_tab_hit(x: f32, y: f32, rect: Rect, style: SidebarStyle) -> Option<SidebarMode> {
+    if rect.width <= 0.0 || rect.height <= 0.0 || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    if x < rect.x || x >= rect.x + rect.width {
+        return None;
+    }
+    let tab_height = style.tab_height.min(rect.height);
+    if y < rect.y || y >= rect.y + tab_height {
+        return None;
+    }
+    // The tabs split the strip in half: ファイル on the left, 目次 on the right.
+    if x < rect.x + rect.width * 0.5 {
+        Some(SidebarMode::Tree)
+    } else {
+        Some(SidebarMode::Outline)
+    }
+}
+
+/// Draw the switcher strip at the top of `rect`.
+pub fn draw_sidebar_tabs(
+    fonts: &mut Fonts,
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    mode: SidebarMode,
+    theme: &Theme,
+    style: SidebarStyle,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let height = style.tab_height.min(rect.height);
+    if height <= 0.0 {
+        return;
+    }
+    let strip = Rect::new(rect.x, rect.y, rect.width, height);
+    let clip = Clip::from_rect(strip, pixmap);
+    fill_rect(
+        pixmap,
+        strip.x,
+        strip.y,
+        strip.width,
+        strip.height,
+        theme.sidebar_tab_bg,
+        &clip,
+    );
+
+    let half = strip.width * 0.5;
+    let active_x = match mode {
+        SidebarMode::Tree => strip.x,
+        SidebarMode::Outline => strip.x + half,
+    };
+    fill_rect(
+        pixmap,
+        active_x,
+        strip.y,
+        half,
+        strip.height,
+        theme.sidebar_tab_active_bg,
+        &clip,
+    );
+
+    let text_height = (style.font_size * 1.4).max(1.0);
+    let text_y = strip.y + (strip.height - text_height) * 0.5;
+    for (index, (label, tab_mode)) in [
+        ("ファイル", SidebarMode::Tree),
+        ("目次", SidebarMode::Outline),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tab_x = strip.x + half * index as f32;
+        let color = if tab_mode == mode {
+            theme.sidebar_tab_active_text
+        } else {
+            theme.sidebar_tab_text
+        };
+        draw_text(
+            fonts,
+            pixmap,
+            UiText {
+                text: label,
+                x: tab_x + style.padding,
+                y: text_y,
+                font_size: style.font_size,
+                color,
+                clip: Rect::new(tab_x + 1.0, strip.y, (half - 2.0).max(1.0), strip.height),
+            },
+        );
+    }
+
+    // Bottom border of the strip and the right-hand sidebar border.
+    fill_rect(
+        pixmap,
+        strip.x,
+        strip.y + strip.height - 1.0,
+        strip.width,
+        1.0,
+        theme.sidebar_border,
+        &clip,
+    );
+    fill_rect(
+        pixmap,
+        strip.x + strip.width - 1.0,
+        strip.y,
+        1.0,
+        strip.height,
+        theme.sidebar_border,
+        &clip,
+    );
+}
+
+/// Draw the switcher strip and the visible sidebar rows.
+///
+/// `scroll_y` is the tree's scroll offset in logical pixels; rows are clipped
+/// to the area below the "ファイル / 目次" strip. `rect` is the full sidebar
+/// rectangle (including the strip).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sidebar(
     fonts: &mut Fonts,
@@ -61,10 +201,16 @@ pub fn draw_sidebar(
     selected: Option<&Path>,
     scroll_y: f32,
     rect: Rect,
+    mode: SidebarMode,
     theme: &Theme,
     style: SidebarStyle,
 ) {
     if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    draw_sidebar_tabs(fonts, pixmap, rect, mode, theme, style);
+    let rect = sidebar_content_rect(rect, style);
+    if rect.height <= 0.0 {
         return;
     }
     let clip = Clip::from_rect(rect, pixmap);
@@ -186,7 +332,7 @@ pub fn outline_row_at(
     (index < rows).then_some(index)
 }
 
-/// Draw the outline rows in the same sidebar rectangle the tree uses.
+/// Draw the outline rows in the area below the sidebar switcher strip.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_outline(
     fonts: &mut Fonts,
@@ -194,11 +340,17 @@ pub fn draw_outline(
     rows: &[OutlineRow],
     scroll_y: f32,
     rect: Rect,
+    mode: SidebarMode,
     theme: &Theme,
     style: SidebarStyle,
     empty_text: &str,
 ) {
     if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    draw_sidebar_tabs(fonts, pixmap, rect, mode, theme, style);
+    let rect = sidebar_content_rect(rect, style);
+    if rect.height <= 0.0 {
         return;
     }
     let clip = Clip::from_rect(rect, pixmap);
@@ -359,6 +511,7 @@ mod tests {
             None,
             11.0,
             Rect::new(0.0, 0.0, 40.0, 40.0),
+            SidebarMode::Tree,
             &theme,
             SidebarStyle::default(),
         );
@@ -412,6 +565,7 @@ mod tests {
             &rows,
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
+            SidebarMode::Outline,
             &theme,
             SidebarStyle::default(),
             "アウトラインなし",
@@ -430,10 +584,59 @@ mod tests {
             &[],
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
+            SidebarMode::Outline,
             &theme,
             SidebarStyle::default(),
             "アウトラインなし",
         );
+    }
+
+    #[test]
+    fn the_sidebar_switcher_tabs_split_the_top_strip() {
+        let style = SidebarStyle::default();
+        let rect = Rect::new(0.0, 40.0, 200.0, 300.0);
+        assert_eq!(
+            sidebar_tab_hit(10.0, 45.0, rect, style),
+            Some(SidebarMode::Tree)
+        );
+        assert_eq!(
+            sidebar_tab_hit(190.0, 45.0, rect, style),
+            Some(SidebarMode::Outline)
+        );
+        // Exactly on the divider belongs to the outline half.
+        assert_eq!(
+            sidebar_tab_hit(100.0, 45.0, rect, style),
+            Some(SidebarMode::Outline)
+        );
+        // Below the strip and outside the sidebar are misses.
+        assert_eq!(
+            sidebar_tab_hit(10.0, 40.0 + style.tab_height, rect, style),
+            None
+        );
+        assert_eq!(sidebar_tab_hit(201.0, 45.0, rect, style), None);
+        assert_eq!(sidebar_tab_hit(10.0, 39.0, rect, style), None);
+        assert_eq!(sidebar_tab_hit(f32::NAN, 45.0, rect, style), None);
+        // Short sidebars clamp the strip to their height.
+        let short = Rect::new(0.0, 0.0, 200.0, 10.0);
+        assert_eq!(
+            sidebar_tab_hit(10.0, 5.0, short, style),
+            Some(SidebarMode::Tree)
+        );
+        assert_eq!(sidebar_tab_hit(10.0, 20.0, short, style), None);
+    }
+
+    #[test]
+    fn the_sidebar_content_starts_below_the_switcher() {
+        let style = SidebarStyle::default();
+        let rect = Rect::new(5.0, 40.0, 200.0, 300.0);
+        let content = sidebar_content_rect(rect, style);
+        assert_eq!(content.x, 5.0);
+        assert!((content.y - (40.0 + style.tab_height)).abs() < 0.001);
+        assert_eq!(content.width, 200.0);
+        assert!((content.height - (300.0 - style.tab_height)).abs() < 0.001);
+        // A rect shorter than the strip yields an empty content area.
+        let tiny = sidebar_content_rect(Rect::new(0.0, 0.0, 10.0, 4.0), style);
+        assert_eq!(tiny.height, 0.0);
     }
 
     #[test]
