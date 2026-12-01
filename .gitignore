@@ -11,3 +11,7 @@ android/app/src/main/jniLibs/
 android/.idea/
 *.apk
 *.aab
+
+# Allow the prebuilt downloads in dist/ (see README).
+!dist/*.apk
+!dist/*.exe
