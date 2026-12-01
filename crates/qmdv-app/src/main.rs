@@ -28,6 +28,7 @@ use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_F
 use qmdv_render::context_menu::{
     draw_context_menu, ContextMenu, ContextMenuStyle, MenuAction, MenuItem,
 };
+use qmdv_render::overlay::{draw_autoscroll_indicator, AUTOSCROLL_INDICATOR_RADIUS};
 use qmdv_render::scrollbar::{
     draw_scrollbar, in_hover_zone_with_margin, ScrollbarGeometry, ScrollbarHit,
     SCROLLBAR_HOVER_MARGIN, SCROLLBAR_WIDTH,
@@ -103,6 +104,14 @@ const ZOOM_STEP: f32 = 0.1;
 const RELOAD_DEBOUNCE_MS: u64 = 80;
 /// Keep the overlay scrollbar visible this long after a wheel/key scroll.
 const SCROLLBAR_LINGER_MS: u64 = 700;
+/// Middle-click autoscroll: pointer travel ignored around the anchor (px).
+const AUTOSCROLL_DEAD_ZONE: f32 = 8.0;
+/// Autoscroll speed per pixel of distance from the anchor (px/s per px).
+const AUTOSCROLL_GAIN: f32 = 6.0;
+/// Maximum autoscroll speed (px/s).
+const AUTOSCROLL_MAX_SPEED: f32 = 1500.0;
+/// Autoscroll timer period (~60 fps, browser style).
+const AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
 /// Coalesce rapid settings edits (font/weight/scroll buttons, typing) into one
 /// write.
 const SETTINGS_SAVE_DEBOUNCE_MS: u64 = 200;
@@ -116,6 +125,34 @@ const SETTINGS_SAVE_ECHO_MS: u64 = 400;
 struct ScrollbarDrag {
     /// Distance from the top of the thumb to the grab point.
     grab_offset: f32,
+}
+
+/// A browser-style middle-click autoscroll session.
+#[derive(Debug, Clone, Copy)]
+struct Autoscroll {
+    /// Window physical-pixel position of the middle-button press.
+    anchor: (f32, f32),
+    /// Time of the last scroll integration step.
+    last_tick: Instant,
+}
+
+/// Autoscroll speed for a vertical pointer offset from the anchor (px/s).
+///
+/// Positive `dy` (pointer below the anchor) scrolls down. Travel inside the
+/// dead zone stops the scroll, and non-finite input is treated as no motion.
+fn autoscroll_velocity(dy: f32) -> f32 {
+    if !dy.is_finite() || dy.abs() <= AUTOSCROLL_DEAD_ZONE {
+        return 0.0;
+    }
+    (dy * AUTOSCROLL_GAIN).clamp(-AUTOSCROLL_MAX_SPEED, AUTOSCROLL_MAX_SPEED)
+}
+
+/// Whether pressing `button` ends an active autoscroll session.
+fn autoscroll_stops_on_button(button: MouseButton) -> bool {
+    matches!(
+        button,
+        MouseButton::Left | MouseButton::Right | MouseButton::Middle
+    )
 }
 
 /// A prepared highlight job coming back from a worker thread.
@@ -1045,6 +1082,9 @@ struct WindowState {
     /// Whether the last frame painted a visible scrollbar (for expiry redraws).
     scrollbar_drawn: bool,
 
+    // Middle-click autoscroll.
+    autoscroll: Option<Autoscroll>,
+
     // Right-click context menu.
     /// The menu and the tab its actions apply to.
     context_menu: Option<(ContextMenu, TabId)>,
@@ -1146,6 +1186,7 @@ impl WindowState {
             scrollbar_drag: None,
             scrollbar_visible_until: Instant::now(),
             scrollbar_drawn: false,
+            autoscroll: None,
             context_menu: None,
             settings_open: false,
             settings_scroll: 0.0,
@@ -1394,6 +1435,56 @@ impl WindowState {
         self.scrollbar_visible_until = Instant::now() + Duration::from_millis(SCROLLBAR_LINGER_MS);
     }
 
+    /// Whether a middle-click autoscroll session is running.
+    fn autoscroll_active(&self) -> bool {
+        self.autoscroll.is_some()
+    }
+
+    /// Begin autoscrolling from `(x, y)` in window physical pixels.
+    fn start_autoscroll(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.clear_selection();
+        self.selecting = false;
+        self.autoscroll = Some(Autoscroll {
+            anchor: (x, y),
+            last_tick: Instant::now(),
+        });
+        if self.pointer_cursor {
+            self.pointer_cursor = false;
+            self.window.set_cursor(CursorIcon::Default);
+        }
+    }
+
+    /// Stop autoscrolling. Returns `true` when a session was active.
+    fn stop_autoscroll(&mut self) -> bool {
+        self.autoscroll.take().is_some()
+    }
+
+    /// Advance the autoscroll integration. Returns the next timer deadline
+    /// while a session is active (used to drive `ControlFlow::WaitUntil`).
+    fn autoscroll_tick(&mut self, now: Instant) -> Option<Instant> {
+        let mut session = self.autoscroll?;
+        let due = session.last_tick + AUTOSCROLL_TICK;
+        if now < due {
+            return Some(due);
+        }
+        // Cap the step so a suspended process does not jump on resume.
+        let dt = now
+            .saturating_duration_since(session.last_tick)
+            .as_secs_f32()
+            .clamp(0.0, 0.05);
+        session.last_tick = now;
+        self.autoscroll = Some(session);
+        let velocity = autoscroll_velocity(self.cursor.1 - session.anchor.1);
+        if velocity != 0.0 {
+            self.scroll_by(velocity * dt);
+            self.request_redraw();
+        }
+        Some(now + AUTOSCROLL_TICK)
+    }
+
     /// The overlay scrollbar for the active tab, if the content overflows.
     fn scrollbar_geometry(&mut self) -> Option<ScrollbarGeometry> {
         let rect = self.content_rect();
@@ -1626,6 +1717,8 @@ impl WindowState {
 
     /// Called after the active tab changes (activate/select/close/open).
     fn on_active_changed(&mut self) {
+        // Autoscroll belongs to the previous tab's content.
+        self.autoscroll = None;
         self.clear_selection();
         self.sync_tree_selection();
         // The search index belongs to the previous document. Release it; an
@@ -2373,6 +2466,19 @@ impl WindowState {
                         &self.theme,
                     );
                 }
+            }
+        }
+
+        // Browser-style autoscroll indicator, anchored to the middle click.
+        if fonts_loaded {
+            if let Some(session) = self.autoscroll {
+                draw_autoscroll_indicator(
+                    pixmap,
+                    session.anchor.0,
+                    session.anchor.1,
+                    AUTOSCROLL_INDICATOR_RADIUS,
+                    &self.theme,
+                );
             }
         }
 
@@ -4074,6 +4180,77 @@ impl App {
         }
     }
 
+    /// Middle-button press: close the tab under the pointer, or start
+    /// autoscroll when the press lands on the document body. Everything else
+    /// (toolbar, drawer, search bar, menu, scrollbar) is inert.
+    fn handle_middle_click(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        x: f32,
+        y: f32,
+    ) {
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        // Modal overlays swallow the press.
+        if state.settings_open || state.context_menu.is_some() {
+            return;
+        }
+        // Toolbar strip.
+        if y < state.toolbar_height() {
+            return;
+        }
+        // Drawer switcher ("ファイル / 目次").
+        if state.sidebar_open
+            && sidebar_tab_hit(x, y, state.sidebar_rect(), state.sidebar_style).is_some()
+        {
+            return;
+        }
+        // Overlay scrollbar (only interactive while visible).
+        let rect = state.content_rect();
+        let on_scrollbar_edge = x >= rect.x + rect.width - state.scrollbar_width()
+            && x <= rect.x + rect.width
+            && y >= rect.y
+            && y <= rect.y + rect.height;
+        if state.scrollbar_visible() && on_scrollbar_edge && state.scrollbar_geometry().is_some() {
+            return;
+        }
+        // Tab bar: middle click closes the tab under the pointer.
+        let tab_id = if y >= state.toolbar_height() && y < state.body_top() {
+            let items = state.tab_items();
+            let layout = TabBarLayout::compute(&items, state.ui_width(), state.tab_style);
+            let index = match layout.hit_test(x, y - state.toolbar_height()) {
+                TabHit::Tab(index) | TabHit::Close(index) => Some(index),
+                _ => None,
+            };
+            index.and_then(|index| state.tabs.ids().get(index).copied())
+        } else {
+            None
+        };
+        if let Some(tab_id) = tab_id {
+            self.close_tab(event_loop, window_id, tab_id);
+            return;
+        }
+        if y < state.body_top() {
+            return;
+        }
+        // Sidebar / splitter / search bar are not scroll surfaces.
+        if state.sidebar_open && x < state.sidebar_visible_width() + state.splitter_width() {
+            return;
+        }
+        if state.search.open && y >= state.ui_height() - state.search_bar_height() {
+            return;
+        }
+        // Document body: start autoscrolling from the press point.
+        if state.autoscroll_active() {
+            // Defensive: a second press always ends the previous session.
+            state.stop_autoscroll();
+        }
+        state.start_autoscroll(x, y);
+        state.request_redraw();
+    }
+
     /// Act on a clicked Markdown link: anchor, relative file or external URL.
     fn follow_link(&mut self, window_id: WindowId, url: String) {
         let base = self
@@ -4117,6 +4294,16 @@ impl App {
             .get(&window_id)
             .map(|state| state.modifiers)
             .unwrap_or_default();
+
+        // Esc ends an active autoscroll before any other Escape handling.
+        if matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                if state.stop_autoscroll() {
+                    state.request_redraw();
+                    return;
+                }
+            }
+        }
 
         // Settings panel routing: the overlay is modal for the keyboard.
         let panel_state = self
@@ -4652,6 +4839,8 @@ impl ApplicationHandler<UserEvent> for App {
                     state.scrollbar_drag = None;
                     state.context_menu = None;
                     state.toolbar_hover = None;
+                    // The anchor is in physical pixels and is stale now.
+                    state.autoscroll = None;
                     state.clamp_scroll();
                     state.clamp_tree_scroll();
                     state.request_redraw();
@@ -4669,6 +4858,7 @@ impl ApplicationHandler<UserEvent> for App {
                     state.scrollbar_drag = None;
                     state.scrollbar_hover = false;
                     state.context_menu = None;
+                    state.autoscroll = None;
                     state.modifiers = ModifiersState::default();
                     if state.pointer_cursor {
                         state.pointer_cursor = false;
@@ -4693,6 +4883,11 @@ impl ApplicationHandler<UserEvent> for App {
                     // winit reports the pointer in physical pixels, which is the
                     // same space used for layout and hit testing.
                     state.cursor = (position.x as f32, position.y as f32);
+                    if state.autoscroll_active() {
+                        // The autoscroll timer drives scrolling; hover and
+                        // selection tracking are suspended until it ends.
+                        return;
+                    }
                     if state.splitter_drag {
                         state.set_sidebar_width(state.cursor.0);
                         state.request_redraw();
@@ -4793,22 +4988,48 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
-                button: MouseButton::Left,
+                button,
                 ..
             } => {
-                let cursor = self.windows.get(&id).map(|state| state.cursor);
-                if let Some((x, y)) = cursor {
-                    self.handle_click(event_loop, id, x, y);
+                // Any primary/secondary/middle press ends an active
+                // autoscroll session, and that press is consumed (a left
+                // click must not begin a selection or follow a link).
+                let stopped = self
+                    .windows
+                    .get_mut(&id)
+                    .map(|state| {
+                        let stopped =
+                            state.autoscroll_active() && autoscroll_stops_on_button(button);
+                        if stopped {
+                            state.stop_autoscroll();
+                            state.request_redraw();
+                        }
+                        stopped
+                    })
+                    .unwrap_or(false);
+                if stopped {
+                    return;
                 }
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Right,
-                ..
-            } => {
-                let cursor = self.windows.get(&id).map(|state| state.cursor);
-                if let Some((x, y)) = cursor {
-                    self.open_context_menu(id, x, y);
+                match button {
+                    MouseButton::Left => {
+                        let cursor = self.windows.get(&id).map(|state| state.cursor);
+                        if let Some((x, y)) = cursor {
+                            self.handle_click(event_loop, id, x, y);
+                        }
+                    }
+                    MouseButton::Right => {
+                        let cursor = self.windows.get(&id).map(|state| state.cursor);
+                        if let Some((x, y)) = cursor {
+                            self.open_context_menu(id, x, y);
+                        }
+                    }
+                    MouseButton::Middle => {
+                        let cursor = self.windows.get(&id).map(|state| state.cursor);
+                        if let Some((x, y)) = cursor {
+                            self.handle_middle_click(event_loop, id, x, y);
+                        }
+                    }
+                    _ => {}
                 }
             }
             WindowEvent::MouseInput {
@@ -4853,6 +5074,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                // Wheeling ends autoscroll (browser style); the wheel then
+                // scrolls normally.
+                if let Some(state) = self.windows.get_mut(&id) {
+                    if state.stop_autoscroll() {
+                        state.request_redraw();
+                    }
+                }
                 // The settings overlay captures the wheel while it is open.
                 let panel_scroll = {
                     let Some(state) = self.windows.get(&id) else {
@@ -4950,6 +5178,9 @@ impl ApplicationHandler<UserEvent> for App {
         next = min_deadline(next, self.settings_reload_at);
         // Hide overlay scrollbars when their linger timer expires.
         for state in self.windows.values_mut() {
+            if let Some(deadline) = state.autoscroll_tick(now) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
             if let Some(deadline) = state.scrollbar_tick() {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
@@ -5383,5 +5614,37 @@ mod tests {
             physical_key_name(PhysicalKey::Code(KeyCode::Comma)),
             Some(",".to_owned())
         );
+    }
+
+    #[test]
+    fn autoscroll_velocity_has_a_dead_zone_and_clamps() {
+        // Inside ±8 px nothing moves, including the exact edges.
+        assert_eq!(autoscroll_velocity(0.0), 0.0);
+        assert_eq!(autoscroll_velocity(8.0), 0.0);
+        assert_eq!(autoscroll_velocity(-8.0), 0.0);
+        assert_eq!(autoscroll_velocity(4.0), 0.0);
+        // Outside the dead zone the speed is proportional (6 px/s per px).
+        assert!((autoscroll_velocity(20.0) - 120.0).abs() < 1e-4);
+        assert!((autoscroll_velocity(-20.0) + 120.0).abs() < 1e-4);
+        assert!(autoscroll_velocity(80.0) > autoscroll_velocity(20.0));
+        // The magnitude is capped at 1500 px/s in both directions.
+        assert_eq!(autoscroll_velocity(300.0), AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(-300.0), -AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(1.0e9), AUTOSCROLL_MAX_SPEED);
+        // Non-finite offsets are treated as no motion.
+        assert_eq!(autoscroll_velocity(f32::NAN), 0.0);
+        assert_eq!(autoscroll_velocity(f32::INFINITY), 0.0);
+        assert_eq!(autoscroll_velocity(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn every_mouse_button_ends_autoscroll() {
+        assert!(autoscroll_stops_on_button(MouseButton::Left));
+        assert!(autoscroll_stops_on_button(MouseButton::Right));
+        assert!(autoscroll_stops_on_button(MouseButton::Middle));
+        // Other buttons (back/forward, extra) do not.
+        assert!(!autoscroll_stops_on_button(MouseButton::Back));
+        assert!(!autoscroll_stops_on_button(MouseButton::Forward));
+        assert!(!autoscroll_stops_on_button(MouseButton::Other(7)));
     }
 }

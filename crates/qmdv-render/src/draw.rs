@@ -617,7 +617,14 @@ fn clip_for(view: &Viewport, pixmap: &Pixmap) -> Clip {
 }
 
 /// Blend a straight-alpha source color into the (premultiplied) pixmap.
-fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, clip: &Clip, color: Color, coverage: u8) {
+pub(crate) fn blend_pixel(
+    pixmap: &mut Pixmap,
+    x: i32,
+    y: i32,
+    clip: &Clip,
+    color: Color,
+    coverage: u8,
+) {
     if coverage == 0 || color.a == 0 {
         return;
     }

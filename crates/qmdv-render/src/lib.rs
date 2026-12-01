@@ -17,6 +17,7 @@ mod layout;
 pub mod math;
 pub mod media;
 pub mod mermaid;
+pub mod overlay;
 pub mod scrollbar;
 pub mod searchbar;
 pub mod selection;
