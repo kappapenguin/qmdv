@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use qmdv_render::{MathKey, MathRequest, MermaidKey, MermaidRequest};
@@ -24,7 +25,7 @@ use serde_json::Value;
 use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
-use wry::{Rect, WebViewBuilder};
+use wry::{Rect, WebContext, WebViewBuilder};
 
 /// gzip-compressed mermaid.js required by the app (kept in the workspace, never
 /// fetched). Compressed to keep the binary small.
@@ -80,6 +81,7 @@ fn page_html(katex_css: &str) -> String {
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
 <style id="qmdv-katex-css">{katex_css}
 .katex-display{{margin:0 !important;}}</style>
 <style>html,body{{margin:0;padding:0;background:transparent;overflow:hidden}}</style>
@@ -87,6 +89,36 @@ fn page_html(katex_css: &str) -> String {
 <script>window.ipc.postMessage(JSON.stringify({{ready:true}}));</script>
 </body></html>"#
     )
+}
+
+/// Only the internal `about:blank` document may be navigated to. Everything
+/// else (http/https/file/javascript/data, window.open, downloads) is denied.
+fn allow_navigation(url: &str) -> bool {
+    url == "about:blank"
+}
+
+/// One-shot gate for wry's initial page load.
+///
+/// On WebView2 `with_html` manifests as a `data:text/html;…` navigation, so the
+/// very first `data:text/html` navigation must be allowed (it *is* our bundled
+/// page). Every later navigation — including a second data: URL injected by
+/// page content — is denied.
+#[derive(Debug, Default)]
+struct NavigationGate {
+    initial_loaded: bool,
+}
+
+impl NavigationGate {
+    fn allow(&mut self, url: &str) -> bool {
+        if allow_navigation(url) {
+            return true;
+        }
+        if !self.initial_loaded && url.starts_with("data:text/html") {
+            self.initial_loaded = true;
+            return true;
+        }
+        false
+    }
 }
 
 const BRIDGE_JS: &str = r#"
@@ -118,7 +150,11 @@ window.__qmdvRender = function (id, src, dark) {
         pie: { useMaxWidth: false },
         er: { useMaxWidth: false }
       });
-      const out = await mermaid.render('qmdv_diagram_' + id, src);
+      const out = await window.__qmdvTimeout(
+        mermaid.render('qmdv_diagram_' + id, src),
+        15000,
+        'Mermaid'
+      );
       window.ipc.postMessage(JSON.stringify({ id: id, ok: true, svg: out.svg }));
     } catch (error) {
       window.ipc.postMessage(JSON.stringify({
@@ -185,6 +221,8 @@ async function qmdvKatexRasterize(tex, displayMode, fontSizePx, colorHex, maxWid
     width = Math.max(1, rect.width);
     height = Math.max(1, rect.height);
   }
+  // Do not keep the formula HTML around in the measurement host.
+  host.textContent = '';
 
   const css = document.getElementById('qmdv-katex-css');
   const pad = 1;
@@ -343,38 +381,67 @@ fn parse_ipc(body: &str) -> Option<IpcPayload> {
     }
 }
 
-/// Which keys were already requested (success or failure), so a raster that is
-/// rejected or evicted from the LRU is never requested again in a loop.
+/// Bounded bookkeeping for engine requests.
+///
+/// `in_flight` only holds keys that are currently being rendered, and is
+/// cleared when the WebView reports success *or* failure. A completed key is
+/// therefore re-admissible once its raster has been evicted from the 10 MB LRU
+/// (layout looks the LRU up first, so there is no retry storm while it is
+/// cached). `failed` stays for the lifetime of the WebView (bounded), so a
+/// broken diagram/formula is never requested in a loop.
 #[derive(Debug, Default)]
 struct RequestBook {
-    mermaid_seen: HashSet<MermaidKey>,
+    mermaid_in_flight: HashSet<MermaidKey>,
     mermaid_failed: HashSet<MermaidKey>,
-    math_seen: HashSet<MathKey>,
+    math_in_flight: HashSet<MathKey>,
     math_failed: HashSet<MathKey>,
 }
 
+/// Upper bound on remembered failures (see [`RequestBook`]).
+const MAX_FAILED_KEYS: usize = 512;
+
+fn remember_failed<T: Eq + std::hash::Hash + Clone>(set: &mut HashSet<T>, key: T) {
+    if set.len() >= MAX_FAILED_KEYS {
+        if let Some(old) = set.iter().next().cloned() {
+            set.remove(&old);
+        }
+    }
+    set.insert(key);
+}
+
 impl RequestBook {
-    /// Returns `true` for the first request of a key.
+    /// Returns `true` when the key is neither failed nor already in flight.
     fn admit_mermaid(&mut self, key: MermaidKey) -> bool {
         if self.mermaid_failed.contains(&key) {
             return false;
         }
-        self.mermaid_seen.insert(key)
+        self.mermaid_in_flight.insert(key)
+    }
+
+    /// Success/abort: the key may be requested again once it is not cached.
+    fn complete_mermaid(&mut self, key: MermaidKey) {
+        self.mermaid_in_flight.remove(&key);
     }
 
     fn fail_mermaid(&mut self, key: MermaidKey) {
-        self.mermaid_failed.insert(key);
+        self.mermaid_in_flight.remove(&key);
+        remember_failed(&mut self.mermaid_failed, key);
     }
 
     fn admit_math(&mut self, key: MathKey) -> bool {
         if self.math_failed.contains(&key) {
             return false;
         }
-        self.math_seen.insert(key)
+        self.math_in_flight.insert(key)
+    }
+
+    fn complete_math(&mut self, key: MathKey) {
+        self.math_in_flight.remove(&key);
     }
 
     fn fail_math(&mut self, key: MathKey) {
-        self.math_failed.insert(key);
+        self.math_in_flight.remove(&key);
+        remember_failed(&mut self.math_failed, key);
     }
 }
 
@@ -400,14 +467,33 @@ pub enum WebIpc {
 }
 
 /// Lazily created WebView shared by Mermaid and KaTeX + pending bookkeeping.
+///
+/// Field order matters: `webview` must be declared before the window it is a
+/// child of (and before the WebContext), so dropping the engine releases the
+/// WebView before its parent HWND / context.
 pub struct WebEngine {
-    _window: Arc<Window>,
     webview: wry::WebView,
+    _web_context: WebContext,
+    _window: Arc<Window>,
     ready: bool,
     next_id: u64,
     queued: Vec<Job>,
     pending: HashMap<u64, Pending>,
     book: RequestBook,
+}
+
+/// Per-user WebView2 data directory. Bundled applications installed under
+/// `Program Files` must not try to write their user data next to the binary.
+fn user_data_directory() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        None
+    };
+    let base = base.unwrap_or_else(std::env::temp_dir);
+    let path = base.join("qmdv").join("webview2");
+    let _ = std::fs::create_dir_all(&path);
+    Some(path)
 }
 
 impl WebEngine {
@@ -431,11 +517,24 @@ impl WebEngine {
         // this point when it contains at least one diagram or formula.
         let init_script = format!("{}\n{}\n{BRIDGE_JS}", mermaid_js()?, katex_js()?);
         let html = page_html(&katex_css()?);
-        let webview = WebViewBuilder::new()
+        let mut web_context = WebContext::new(user_data_directory());
+        let navigation_gate = std::sync::Arc::new(std::sync::Mutex::new(NavigationGate::default()));
+        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_html(html)
             .with_initialization_script(init_script)
             .with_visible(false)
             .with_focused(false)
+            // Strict CSP + hard navigation/window/download refusal: the page is
+            // a pure local renderer and must never reach the network or open
+            // windows. The one-shot gate admits only wry's initial page load.
+            .with_navigation_handler(move |url: String| {
+                navigation_gate
+                    .lock()
+                    .map(|mut gate| gate.allow(&url))
+                    .unwrap_or(false)
+            })
+            .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
+            .with_download_started_handler(|_url, _path| false)
             .with_bounds(Rect {
                 position: winit::dpi::LogicalPosition::new(0, 0).into(),
                 size: LogicalSize::new(640, 480).into(),
@@ -446,8 +545,9 @@ impl WebEngine {
             .build_as_child(&window)
             .map_err(|error| format!("WebView: {error}"))?;
         Ok(Self {
-            _window: window,
             webview,
+            _web_context: web_context,
+            _window: window,
             ready: false,
             next_id: 1,
             queued: Vec::new(),
@@ -512,16 +612,26 @@ impl WebEngine {
                         return;
                     }
                 };
+                let font_px = if request.font_px.is_finite() {
+                    request.font_px.clamp(1.0, 512.0)
+                } else {
+                    16.0
+                };
+                let max_width = if request.max_width.is_finite() {
+                    request.max_width.max(1.0)
+                } else {
+                    1.0
+                };
                 (
                     Pending::Math { key: request.key },
                     format!(
                         "window.__qmdvKatex({id}, {tex}, {}, {:.3}, \"#{:02x}{:02x}{:02x}\", {:.3});",
                         request.display,
-                        request.font_px,
+                        font_px,
                         request.color.r,
                         request.color.g,
                         request.color.b,
-                        request.max_width
+                        max_width
                     ),
                 )
             }
@@ -568,6 +678,10 @@ impl WebEngine {
                 }
                 if error.is_some() {
                     self.book.fail_mermaid(key);
+                } else {
+                    // Success: the raster may be requested again only after it
+                    // is evicted from the LRU (layout checks the LRU first).
+                    self.book.complete_mermaid(key);
                 }
                 Some(WebIpc::Mermaid {
                     key,
@@ -591,10 +705,23 @@ impl WebEngine {
                 }
                 if error.is_some() {
                     self.book.fail_math(key);
+                } else {
+                    self.book.complete_math(key);
                 }
                 Some(WebIpc::Math { key, error, png })
             }
         }
+    }
+
+    /// The app could not rasterize/decode or cache a successful payload; mark
+    /// the key failed so the renderer falls back and stops requesting it.
+    pub fn note_mermaid_failed(&mut self, key: MermaidKey) {
+        self.book.fail_mermaid(key);
+    }
+
+    /// Same as [`Self::note_mermaid_failed`] for KaTeX PNGs.
+    pub fn note_math_failed(&mut self, key: MathKey) {
+        self.book.fail_math(key);
     }
 }
 
@@ -609,7 +736,7 @@ mod tests {
     }
 
     fn math_key(tex: &str) -> MathKey {
-        qmdv_render::web_math_key(tex, true, 40, 20, false)
+        qmdv_render::web_math_key(tex, true, 16.0, 40, 20, false)
     }
 
     #[test]
@@ -635,6 +762,10 @@ mod tests {
         assert!(
             !css.contains("</style"),
             "the stylesheet cannot be embedded in a <style> element"
+        );
+        assert!(
+            !css.contains("]]>"),
+            "the stylesheet cannot be embedded in an SVG CDATA section"
         );
         let fonts = css.matches("data:font/woff2;base64,").count();
         assert_eq!(fonts, 20, "expected the 20 bundled woff2 fonts");
@@ -704,16 +835,19 @@ mod tests {
     }
 
     #[test]
-    fn requests_are_admitted_once_and_failures_are_never_retried() {
+    fn requests_are_admitted_once_while_in_flight_and_failures_are_never_retried() {
         let mut book = RequestBook::default();
         let math = math_key(r"\frac{a}{b}");
         assert!(book.admit_math(math), "first request must be issued");
         assert!(
             !book.admit_math(math),
-            "the same formula must not be requested twice"
+            "the same formula must not be requested twice while in flight"
         );
-        // A raster that arrived but was rejected/evicted is not re-requested:
-        // the key stays `seen` for the lifetime of the WebView (no LRU loop).
+        // Success completion frees the key again: once the raster has been
+        // evicted from the LRU, layout may legitimately request it again.
+        book.complete_math(math);
+        assert!(book.admit_math(math), "completed keys are re-admissible");
+        // A failure, on the other hand, is permanent (bounded).
         book.fail_math(math);
         assert!(!book.admit_math(math));
 
@@ -725,11 +859,56 @@ mod tests {
         let diagram = mermaid_key("flowchart TD\nA --> B\n");
         assert!(book.admit_mermaid(diagram));
         assert!(!book.admit_mermaid(diagram));
+        book.complete_mermaid(diagram);
+        assert!(book.admit_mermaid(diagram));
         book.fail_mermaid(diagram);
         assert!(!book.admit_mermaid(diagram));
         // Math failures do not affect diagram admission.
         let another = mermaid_key("flowchart LR\nX --> Y\n");
         assert!(book.admit_mermaid(another));
+    }
+
+    #[test]
+    fn failed_key_bookkeeping_is_bounded() {
+        let mut book = RequestBook::default();
+        for index in 0..(MAX_FAILED_KEYS + 50) {
+            book.fail_math(qmdv_render::web_math_key(
+                &format!("x_{index}"),
+                false,
+                16.0,
+                10,
+                10,
+                false,
+            ));
+        }
+        assert!(book.math_failed.len() <= MAX_FAILED_KEYS);
+    }
+
+    #[test]
+    fn navigation_is_restricted_to_about_blank() {
+        assert!(allow_navigation("about:blank"));
+        assert!(!allow_navigation("https://example.com"));
+        assert!(!allow_navigation("http://example.com"));
+        assert!(!allow_navigation("file:///C:/Windows/System32/calc.exe"));
+        assert!(!allow_navigation("javascript:alert(1)"));
+        assert!(!allow_navigation(
+            "data:text/html,<script>alert(1)</script>"
+        ));
+        assert!(!allow_navigation("about:srcdoc"));
+    }
+
+    #[test]
+    fn only_the_initial_data_page_navigation_is_admitted() {
+        let mut gate = NavigationGate::default();
+        let page = "data:text/html;charset=utf-8;base64,PCFkb2N0eXBlIGh0bWw+";
+        assert!(gate.allow(page), "the bundled page must load");
+        // A second data: navigation (e.g. injected by page content) is denied.
+        assert!(!gate.allow(page));
+        assert!(!gate.allow("https://example.com"));
+        assert!(!gate.allow("file:///C:/Windows/win.ini"));
+        assert!(!gate.allow("javascript:alert(1)"));
+        // `about:blank` (the initial empty document) stays allowed.
+        assert!(gate.allow("about:blank"));
     }
 
     #[test]
@@ -740,5 +919,25 @@ mod tests {
         assert!(html.contains("katex-display{margin:0 !important;}"));
         assert!(!html.contains("url(fonts/"));
         assert!(html.contains("ready:true"));
+        // C-2: a strict CSP must be present before any resource is loaded.
+        assert!(
+            html.contains("http-equiv=\"Content-Security-Policy\""),
+            "missing CSP meta tag"
+        );
+        for directive in [
+            "default-src 'none'",
+            "script-src 'unsafe-inline'",
+            "style-src 'unsafe-inline'",
+            "img-src data:",
+            "font-src data:",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+        ] {
+            assert!(html.contains(directive), "CSP is missing `{directive}`");
+        }
+        let csp = html.find("Content-Security-Policy").expect("csp");
+        let style = html.find("<style").expect("style");
+        assert!(csp < style, "the CSP must precede the stylesheets");
     }
 }

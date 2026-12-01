@@ -1452,8 +1452,8 @@ mod tests {
         assert!(requests.iter().any(|request| request.display));
         assert!(requests.iter().any(|request| !request.display));
         // Inline and display keys never collide for the same TeX.
-        let display = crate::math::web_math_key("a+b", true, 30, 20, false);
-        let inline = crate::math::web_math_key("a+b", false, 30, 20, false);
+        let display = crate::math::web_math_key("a+b", true, 16.0, 30, 20, false);
+        let inline = crate::math::web_math_key("a+b", false, 16.0, 30, 20, false);
         assert_ne!(display, inline);
     }
 
@@ -1517,6 +1517,229 @@ mod tests {
         assert_eq!(
             (placement.w as u32, placement.h as u32),
             (request.width, request.height)
+        );
+    }
+
+    #[test]
+    fn unsupported_mermaid_still_requests_the_webview_engine() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        // `gitGraph` is not supported by the Pure Rust parser; the shared
+        // WebView (mermaid.js) must still be asked, not a code block.
+        let doc = Document::parse("```mermaid\ngitGraph\n commit\n```\n");
+        let shared = SharedImages::default();
+        let mut renderer = Renderer::new();
+        renderer.set_media(Some(MediaContext::new(
+            std::env::temp_dir(),
+            shared.clone(),
+        )));
+        let mut pixmap = Pixmap::new(600, 400).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 600.0,
+                height: 400.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let requests = renderer.take_mermaid_requests();
+        assert_eq!(requests.len(), 1, "WebView request expected for gitGraph");
+        assert!(requests[0].width > 0 && requests[0].height > 0);
+        // The reserved box keeps the document height stable.
+        assert!(renderer.total_height(&doc, 600.0, &theme) > 0.0);
+    }
+
+    #[test]
+    fn webview_math_raster_skips_the_pure_rust_raster() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("$$\n\\frac{a}{b}\n$$\n");
+        let placeholder = SharedImages::default();
+        let mut renderer = Renderer::new();
+        renderer.set_media(Some(MediaContext::new(
+            std::env::temp_dir(),
+            placeholder.clone(),
+        )));
+        let mut pixmap = Pixmap::new(500, 300).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 500.0,
+                height: 300.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let request = renderer
+            .take_math_requests()
+            .into_iter()
+            .next()
+            .expect("KaTeX request");
+        let web = Arc::new(DecodedImage::new(20, 10, vec![0x40; 20 * 10 * 4]).expect("web raster"));
+        // Fresh cache with only the WebView raster: a render must not insert a
+        // second (Pure Rust) copy, which would double the LRU footprint.
+        let shared = SharedImages::default();
+        assert!(shared.insert_math(request.key, web.clone()));
+        renderer.set_media(Some(MediaContext::new(
+            std::env::temp_dir(),
+            shared.clone(),
+        )));
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 500.0,
+                height: 300.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        assert_eq!(
+            shared.cached_media_count(),
+            1,
+            "the Pure Rust raster must not be re-inserted when KaTeX is cached"
+        );
+        assert!(renderer.take_math_requests().is_empty());
+    }
+
+    #[test]
+    fn webview_mermaid_raster_skips_the_pure_rust_raster() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let source = "flowchart TD\nA[開始] --> B[終了]\n";
+        let doc = Document::parse(&format!("```mermaid\n{source}```\n"));
+        let mut renderer = Renderer::new();
+        renderer.set_media(Some(MediaContext::new(
+            std::env::temp_dir(),
+            SharedImages::default(),
+        )));
+        let mut pixmap = Pixmap::new(600, 400).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 600.0,
+                height: 400.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let request = renderer
+            .take_mermaid_requests()
+            .into_iter()
+            .next()
+            .expect("mermaid request");
+        let web = Arc::new(
+            DecodedImage::new(
+                request.width,
+                request.height,
+                vec![0x40; (request.width * request.height * 4) as usize],
+            )
+            .expect("web raster"),
+        );
+        let shared = SharedImages::default();
+        assert!(shared.insert_mermaid(request.key, web.clone()));
+        renderer.set_media(Some(MediaContext::new(
+            std::env::temp_dir(),
+            shared.clone(),
+        )));
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 600.0,
+                height: 400.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        assert_eq!(
+            shared.cached_media_count(),
+            1,
+            "the Pure Rust raster must not be re-inserted when mermaid.js is cached"
+        );
+        assert!(renderer.take_mermaid_requests().is_empty());
+    }
+
+    #[test]
+    fn webview_failure_keys_fall_back_without_re_requesting() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("$$\nx+y\n$$\n");
+        let shared = SharedImages::default();
+        let mut renderer = Renderer::new();
+        renderer.set_media(Some(MediaContext::new(
+            std::env::temp_dir(),
+            shared.clone(),
+        )));
+        let mut pixmap = Pixmap::new(500, 300).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 500.0,
+                height: 300.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let request = renderer
+            .take_math_requests()
+            .into_iter()
+            .next()
+            .expect("KaTeX request");
+        shared.mark_math_web_failed(request.key);
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 500.0,
+                height: 300.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        assert!(
+            renderer.take_math_requests().is_empty(),
+            "a failed WebView key must not be requested again"
+        );
+        // WebView-unavailable documents stop queueing entirely.
+        shared.mark_web_unavailable();
+        assert!(shared.web_unavailable());
+    }
+
+    #[test]
+    fn consecutive_inline_math_does_not_overlap() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("$a$$b$\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..300.0, 500.0, &theme);
+        let maths: Vec<_> = lines.iter().flat_map(|line| line.maths.iter()).collect();
+        assert_eq!(maths.len(), 2, "both formulas must be placed");
+        let (first, second) = (maths[0], maths[1]);
+        assert!(
+            second.x + 0.01 >= first.x + first.w,
+            "inline formulas overlap: {first:?} / {second:?}"
         );
     }
 }

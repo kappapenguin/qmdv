@@ -55,6 +55,15 @@ pub const MAX_DECODE_CONCURRENCY: usize = 2;
 /// Largest SVG source file that is parsed (raw bytes kept in memory).
 pub const MAX_SVG_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Largest per-side raster target accepted for a Mermaid / SVG render. The
+/// Mermaid path reserves at most 4096 px; anything larger is rejected before a
+/// pixmap is allocated.
+pub const MAX_SVG_RASTER_DIMENSION: u32 = 4096;
+
+/// Upper bound on remembered WebView failure keys (bounded, like the other
+/// bookkeeping maps).
+pub const MAX_WEB_FAILED_KEYS: usize = 512;
+
 /// Re-read file metadata at most once per second per path.
 const META_TTL_MS: u64 = 1_000;
 
@@ -224,6 +233,12 @@ struct Bookkeeping {
     dimensions: BoundedMap<(PathBuf, u64, u64), (u32, u32)>,
     failures: BoundedMap<ImageKey, String>,
     identities: BoundedMap<PathBuf, LocalId>,
+    /// The shared WebView could not be created: never queue engine requests.
+    web_unavailable: bool,
+    /// Web-view keys whose render failed *after* being issued. Layout uses
+    /// these to stop re-requesting a doomed key and fall back to Pure Rust.
+    mermaid_web_failed: BoundedMap<MermaidKey, ()>,
+    math_web_failed: BoundedMap<MathKey, ()>,
 }
 
 /// Process-wide media cache + decode bookkeeping, shared by every window.
@@ -253,6 +268,9 @@ impl SharedImages {
                 dimensions: BoundedMap::new(MAX_CACHE_ENTRIES),
                 failures: BoundedMap::new(MAX_CACHE_ENTRIES),
                 identities: BoundedMap::new(MAX_IDENTITY_ENTRIES),
+                web_unavailable: false,
+                mermaid_web_failed: BoundedMap::new(MAX_WEB_FAILED_KEYS),
+                math_web_failed: BoundedMap::new(MAX_WEB_FAILED_KEYS),
             })),
         }
     }
@@ -301,6 +319,53 @@ impl SharedImages {
         self.inner
             .lock()
             .map(|mut book| book.cache.insert(MediaKey::Mermaid(key), image))
+            .unwrap_or(false)
+    }
+
+    /// Record that the shared WebView is not available at all. Layout stops
+    /// queueing mermaid.js / KaTeX requests until the process restarts.
+    pub fn mark_web_unavailable(&self) {
+        if let Ok(mut book) = self.inner.lock() {
+            book.web_unavailable = true;
+        }
+    }
+
+    /// Whether engine requests must not be queued (no usable WebView).
+    pub fn web_unavailable(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|book| book.web_unavailable)
+            .unwrap_or(false)
+    }
+
+    /// Record that the WebView could not render this diagram. The key is never
+    /// requested again; layout falls back to the Pure Rust / code block path.
+    pub fn mark_mermaid_web_failed(&self, key: MermaidKey) {
+        if let Ok(mut book) = self.inner.lock() {
+            book.mermaid_web_failed.insert(key, ());
+        }
+    }
+
+    /// Whether this diagram's WebView render already failed.
+    pub fn mermaid_web_failed(&self, key: &MermaidKey) -> bool {
+        self.inner
+            .lock()
+            .map(|book| book.mermaid_web_failed.peek(key).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Record that the WebView could not render this formula.
+    pub fn mark_math_web_failed(&self, key: MathKey) {
+        if let Ok(mut book) = self.inner.lock() {
+            book.math_web_failed.insert(key, ());
+        }
+    }
+
+    /// Whether this formula's KaTeX render already failed.
+    pub fn math_web_failed(&self, key: &MathKey) -> bool {
+        self.inner
+            .lock()
+            .map(|book| book.math_web_failed.peek(key).is_some())
             .unwrap_or(false)
     }
 
@@ -714,13 +779,30 @@ fn looks_like_svg(data: &[u8]) -> bool {
 
 /// svg options that never touch the filesystem or the network.
 fn svg_options() -> usvg::Options<'static> {
+    svg_options_inner(true)
+}
+
+/// svg options for untrusted engine output (mermaid.js): neither string nor
+/// `data:` image references are resolved, so `<image href="data:…">` cannot be
+/// used as an image bomb.
+fn svg_options_no_images() -> usvg::Options<'static> {
+    svg_options_inner(false)
+}
+
+fn svg_options_inner(allow_data: bool) -> usvg::Options<'static> {
     usvg::Options {
         // The default string resolver opens relative/absolute paths, including
         // `file:///…` and UNC paths. A document must not be able to read
         // arbitrary local files through `<image href>`, so external references
         // are dropped.
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_data: if allow_data {
+                usvg::ImageHrefResolver::default_data_resolver()
+            } else {
+                Box::new(
+                    |_mime: &str, _data: std::sync::Arc<Vec<u8>>, _options: &usvg::Options| None,
+                )
+            },
             resolve_string: Box::new(|_href, _options| None),
         },
         // `usvg::Options::default()` ships an *empty* font database, which
@@ -789,11 +871,14 @@ fn decode_svg(data: &[u8], width: u32, height: u32) -> Result<Arc<DecodedImage>,
 /// distorted when the reserved box's aspect ratio differs from the SVG's.
 pub fn render_svg(svg: &str, width: u32, height: u32) -> Result<Arc<DecodedImage>, String> {
     check_raster_target(width, height)?;
+    if width > MAX_SVG_RASTER_DIMENSION || height > MAX_SVG_RASTER_DIMENSION {
+        return Err("SVG のラスタが大きすぎます".to_owned());
+    }
     if svg.len() as u64 > MAX_SVG_BYTES {
         return Err("SVG が大きすぎます".to_owned());
     }
-    let tree =
-        usvg::Tree::from_str(svg, &svg_options()).map_err(|error| format!("SVG: {error}"))?;
+    let tree = usvg::Tree::from_str(svg, &svg_options_no_images())
+        .map_err(|error| format!("SVG: {error}"))?;
     let size = tree.size();
     let scale = (width as f32 / size.width().max(1.0))
         .min(height as f32 / size.height().max(1.0))
@@ -833,6 +918,9 @@ pub fn render_svg(svg: &str, width: u32, height: u32) -> Result<Arc<DecodedImage
 fn check_raster_target(width: u32, height: u32) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Err("invalid size".to_owned());
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err("画像が大きすぎます".to_owned());
     }
     if u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
         return Err("画像が大きすぎます".to_owned());
@@ -1092,5 +1180,26 @@ mod tests {
         }
         assert_eq!(shared.cached_dimension_count(), MAX_CACHE_ENTRIES);
         assert_eq!(shared.cached_failure_count(), MAX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn engine_svg_data_images_are_never_decoded() {
+        // A 1×1 transparent PNG embedded as a data URI: mermaid.js output must
+        // not be able to smuggle an image bomb through `render_svg`.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" width="10" height="10"/></svg>"##;
+        let image = render_svg(svg, 10, 10).expect("render");
+        assert_eq!((image.width(), image.height()), (10, 10));
+        assert!(
+            image.pixels().chunks_exact(4).all(|pixel| pixel[3] == 0),
+            "the data URI image was rasterized"
+        );
+    }
+
+    #[test]
+    fn render_svg_rejects_oversized_targets() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
+        assert!(render_svg(svg, MAX_SVG_RASTER_DIMENSION + 1, 10).is_err());
+        assert!(render_svg(svg, 10, MAX_SVG_RASTER_DIMENSION + 1).is_err());
+        assert!(render_svg(svg, 0, 10).is_err());
     }
 }

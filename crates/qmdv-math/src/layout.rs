@@ -5,6 +5,8 @@
 //! are already positioned relative to the formula baseline (positive Y goes
 //! down). The renderer only has to rasterize text items and paint rules/lines.
 
+use std::cell::Cell;
+
 use crate::ast::{big_op_text, AccentKind, Expr, MathStyle, Symbol};
 
 /// Metrics of a text run, in em units for the requested size.
@@ -130,6 +132,38 @@ pub fn layout_with_style(
     )
 }
 
+/// Layout recursion guard. The parser already bounds the AST depth, but the
+/// layout API can be called with a hand-built AST, so it must be self-defensive
+/// too (a stack overflow would kill the process).
+const MAX_LAYOUT_DEPTH: usize = 96;
+
+thread_local! {
+    static LAYOUT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct LayoutDepthGuard {
+    too_deep: bool,
+}
+
+impl LayoutDepthGuard {
+    fn enter() -> Self {
+        let depth = LAYOUT_DEPTH.with(|cell| {
+            let value = cell.get().saturating_add(1);
+            cell.set(value);
+            value
+        });
+        Self {
+            too_deep: depth > MAX_LAYOUT_DEPTH,
+        }
+    }
+}
+
+impl Drop for LayoutDepthGuard {
+    fn drop(&mut self) {
+        LAYOUT_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_expr(
     expr: &Expr,
@@ -139,6 +173,10 @@ fn layout_expr(
     style: LayoutStyle,
     text_style: MathStyle,
 ) -> MathBox {
+    let guard = LayoutDepthGuard::enter();
+    if guard.too_deep {
+        return MathBox::default();
+    }
     match expr {
         Expr::Seq(items) => layout_sequence(items, measurer, base, size, style, text_style),
         Expr::Symbol(symbol) => layout_symbol(symbol, measurer, base, size, text_style),
@@ -1113,5 +1151,16 @@ mod tests {
         let metrics = ApproxMeasurer.measure("abc", 1.0, MathStyle::Normal);
         assert!(metrics.width > 0.0);
         assert!(metrics.ascent <= metrics.height);
+    }
+
+    #[test]
+    fn hand_built_deep_asts_do_not_overflow_the_stack() {
+        // Bypass the parser's own depth guard: the layout must defend itself.
+        let mut expr = Expr::Symbol(Symbol::Char('x'));
+        for _ in 0..2_000 {
+            expr = Expr::Seq(vec![expr]);
+        }
+        let boxed = layout(&expr, &MockMeasurer, 14.0);
+        assert!(boxed.width.is_finite() && boxed.height.is_finite());
     }
 }

@@ -938,6 +938,9 @@ fn looks_like_start(token: &str) -> bool {
 
 fn parse_duration(token: &str) -> Option<f32> {
     let token = token.trim().to_ascii_lowercase();
+    // 100 years: a duration beyond this is meaningless for a gantt chart and
+    // would make the layout (guides / bars) pathological.
+    const MAX_DURATION_DAYS: f32 = 36_500.0;
     let (number, unit) = token.split_at(
         token
             .char_indices()
@@ -956,23 +959,37 @@ fn parse_duration(token: &str) -> Option<f32> {
         "m" | "min" | "minutes" => 1.0 / 1440.0,
         _ => return None,
     };
-    Some(value * factor)
+    let days = value * factor;
+    if !days.is_finite() {
+        return Some(MAX_DURATION_DAYS);
+    }
+    Some(days.clamp(0.0, MAX_DURATION_DAYS))
 }
 
 /// Parse `YYYY-MM-DD` (also accepts `/`) into days since the Unix epoch.
+///
+/// The year is restricted to `1..=9999` so the civil-date arithmetic can never
+/// overflow and a hostile date cannot produce a multi-million-year axis.
 fn parse_date(token: &str) -> Option<i64> {
     let token = token.trim();
     let mut parts = token.split(['-', '/']);
     let year = parts.next()?.parse::<i64>().ok()?;
     let month = parts.next()?.parse::<u32>().ok()?;
     let day = parts.next()?.parse::<u32>().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let mut extra = parts;
+    if extra.next().is_some() {
+        return None;
+    }
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     Some(days_from_civil(year, month, day))
 }
 
 /// Howard Hinnant's civil-date to days-since-epoch algorithm.
+///
+/// All intermediate values stay far below `i64::MAX` for the `1..=9999` range
+/// enforced by [`parse_date`].
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
@@ -1139,6 +1156,22 @@ mod tests {
         assert!((chart.tasks[1].start_day - 5.0).abs() < 0.01);
         assert!((chart.tasks[2].start_day - 19.0).abs() < 0.01);
         assert!((chart.tasks[2].duration_days - 14.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn gantt_durations_and_dates_are_bounded() {
+        // A huge (but parseable) duration clamps to 100 years.
+        let duration = parse_duration("999999999999d").expect("duration");
+        assert!(duration <= 36_500.0, "{duration}");
+        assert_eq!(parse_duration("1e30d"), None);
+        // Out-of-range years are rejected instead of overflowing the civil math.
+        assert_eq!(parse_date("999999999-01-01"), None);
+        assert_eq!(parse_date("0-01-01"), None);
+        assert!(parse_date("9999-12-31").is_some());
+        assert!(parse_date("2024-01-01").is_some());
+        // Gantt parsing with a hostile duration terminates immediately.
+        assert!(parse("gantt\n task :a, 2024-01-01, 999999999999d\n").is_ok());
+        assert!(parse("gantt\n task :a, 999999999-01-01, 5d\n").is_ok());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 4 完了（4a/4b/4c）→ Phase 4 レビュー / Phase 5 待ち**
+- 現在フェーズ: **Phase 4.5 完了（Phase 4 レビュー指摘の修正）→ Phase 5 待ち**
 
 ## 全体進捗チェックリスト
 
@@ -151,6 +151,24 @@
   - 実機確認（Windows / WebView2）: `qmdv fixtures/sample5.md` を 8 秒起動し、**19 個の KaTeX PNG（base64 2〜15KB、126×38 〜 656×116 の 2x ラスタ）が IPC で到着**することを一時ログで確認（デバッグ出力は削除済み）。PNG を実ファイルへ書き出し、`e^{iπ}+1=0`・ギリシャ文字・演算子が KaTeX フォントで描画されていることを目視確認。プロセスは 6 秒以上生存、WS 36.8MB（親プロセス）。sample6（Mermaid）も 6 秒生存・WS 39.1MB で回帰なし。
   - release バイナリ **11.53MB → 12.59MB**（同梱 KaTeX gzip 342KB + コード）。`--bench-startup` は従来どおり WebView を初期化せず高速。
 
+- 2026-12-02: **Phase 4.5 完了（Phase 4 レビュー Critical 5 / Major 8 / Minor の修正）**。詳細は「Phase 4.5 レビュー対応」参照。
+  - C-1: `WebEngine` のフィールド順を `webview` → `WebContext` → `_window` に変更（親 HWND より先に WebView を破棄）。最後の可視ウィンドウを閉じた時と `ApplicationHandler::exiting` で `web = None` + キュー `clear`。`ensure_web` は `windows.is_empty() || bench` で早期 return。
+  - C-2: `page_html` に厳格 CSP（`default-src 'none'` / `script-src`・`style-src` は `'unsafe-inline'` / `img-src data:` / `font-src data:` 等）を追加。`with_navigation_handler`（`allow_navigation` = about:blank のみ + 初回 `data:text/html;…` を 1 回だけ許可する `NavigationGate`）、`with_new_window_req_handler(Deny)`、`with_download_started_handler(false)` を設定。※ WebView2 の `with_html` は初回が `data:text/html;base64,…` ナビゲーションになるため、単純な about:blank 一致ではページ自体が読めない（実機で確認してゲート方式に修正）。
+  - C-3: gantt の `parse_date` を年 1..=9999 に制限、`parse_duration` を 36,500 日（100 年）へクランプ。`layout_gantt` は total_days を 36,500 日へ、ガイドは最大 500 本（必要時は間隔を拡大）。回帰テスト付き。`1e30d` は未対応単位として即スキップ（無限ループなし）。
+  - C-4: `qmdv-math::Parser` に `depth` + `MAX_DEPTH=64` を導入（`parse_list` / `parse_atom` / `parse_command` / `parse_environment`）。`MathError::too_deep` で安全に `Err`。`layout_expr` にも thread-local 深さガード（手組み AST 対策）。2000 段括弧 / 200 段 `\frac` / 200 段スクリプトの回帰テスト。
+  - C-5: 10MB LRU の二重占有を解消。`measure_math` / `measure_mermaid` で予約寸法だけ先に求め、WebView キーがヒットしたら Pure Rust ラスタライズと Pure Rust キー挿入を完全にスキップ。`RequestBook` を `in_flight`（実行中）+ 上限 512 の `failed` に分離し、成功時は in_flight から除去（LRU 追い出し後に再要求可能）。WebView 失敗キーは `SharedImages` の失敗集合にも記録し、レイアウトが再要求しない。回帰テスト (a)(b)(c) 付き。
+  - M-1: KaTeX/数式ラスタは予約ボックスへ contain（アスペクト維持・中央寄せ）。`blit_image` をバイリニア補間に変更し 2x HiDPI の細線を保持。`web_math_image` の `max_width` に `area.width`（4096 クランプ）を渡す。
+  - M-2: Pure Rust パース失敗時も WebView が利用可能なら mermaid.js / KaTeX を要求（未対応 `gitGraph` 等は既定予約ボックス 640×260、数式はテキスト幅推定）。失敗キー / WebView 不在時のみコードブロック・生 TeX へフォールバック。`gitGraph` の WebView リクエスト回帰テスト付き。
+  - M-3: mermaid.js 実行に `Promise.race` 15 秒タイムアウト（共有 Promise キューの永久停止を防止）。
+  - M-4: `render_svg` は `resolve_data` も無効化して `data:` 画像ボムを遮断。`check_raster_target` に辺長上限（20,000 / Mermaid 4096）を追加。`data:image/png` 入り SVG の安全処理テスト付き。
+  - M-5: Pure Rust `render_math` は `checked_mul` で 2,000,000 画素上限を検証。
+  - M-6: `schedule_mermaid_renders` / `schedule_math_renders` は `web_failed || bench` で即 return（キュー蓄積防止）。
+  - M-7: インライン数式の右端に既存 `line.maths` を含め、`$a$$b$` の重なりを解消。背の高い数式は `line.y` を動かさず既存 fragments / decorations / maths / marker を下へシフトして行高を拡張。回帰テスト付き。
+  - M-8: `WebContext::new(Some(%LOCALAPPDATA%/qmdv/webview2))`（非 Windows は temp_dir 配下）で WebView2 の user data directory を指定。Program Files 配下からでも初期化可能。
+  - Minor: sequence lifeline を破線描画 / `Note over B,A` の min-max と `Note left of` の X クランプ / 未閉じグループを `while let` で全閉じ / `draw_line`・`draw_dashed_line` の is_finite とステップ上限 / math IPC の font_px・max_width 有限ガード / KaTeX 測定 host の `textContent=''` / CSS の `]]>` 非含有テスト / `DecodedImage::new` の `checked_mul` / `web_math_key` に font_px（0.1px 量子化）を含める / `decode_katex_png` は `ImageFormat::Png` 明示 / `layout_graph` の冗長 `.contains` 削除。
+  - テスト **307 件 → 323 件**（app 15 / core 119 / highlight 14 / math 20 / mermaid 32 / render 123）。`build / test / clippy -D warnings / fmt` クリーン。release **12.03MB**。
+  - 実機（Windows / WebView2）: CSP + NavigationGate 下で `sample5.md` の KaTeX PNG **16 枚**、`sample6.md` の mermaid.js SVG ラスタ **2 枚**（可視分）が IPC で到着し、7〜10 秒生存（stderr 0 行）。WS 37.22MB / 38.84MB。
+
 ## 次に着手すべきタスク（優先順）
 
 1. **Phase 4 レビュー**（google/gemini-4-neon、4a/4b/4c をまとめて 1 回）
@@ -219,6 +237,11 @@
 | 2026-12-02 | 43.00 / 33.25 / 30.24 | 80.83 / 54.15 / 51.12 | 25.79〜25.83 | fixtures/sample5.md | Phase 4c 直後 3 回（WebView 非初期化。KaTeX は初回描画後に遅延生成） |
 | 2026-12-02 | — | — | 36.8 (WS) | fixtures/sample5.md | Phase 4c 通常起動 6 秒後（KaTeX PNG 19 枚到着後。WebView2 子プロセスは別計上） |
 | 2026-12-02 | — | — | 39.1 (WS) | fixtures/sample6.md | Phase 4c 通常起動 6 秒後（Mermaid 回帰確認。WebView 共用後） |
+| 2026-12-02 | 42.56 / 41.61 | 85.73 / 81.86 | 26.76〜26.86 | fixtures/sample.md | Phase 4.5 最終ウォーム 2 回（WebView 非初期化） |
+| 2026-12-02 | 47.21 / 34.05 | 87.85 / 65.68 | 25.76〜25.85 | fixtures/sample5.md | Phase 4.5 最終ウォーム 2 回（KaTeX は初回描画後に遅延生成） |
+| 2026-12-02 | 29.66 / 29.11 | 64.42 / 60.76 | 26.70〜26.73 | fixtures/sample6.md | Phase 4.5 最終ウォーム 2 回（Pure Rust レイアウト/ラスタのみ） |
+| 2026-12-02 | — | — | 37.22 (WS) | fixtures/sample5.md | Phase 4.5 通常起動 7 秒後（CSP + NavigationGate 下で KaTeX PNG 16 枚到着） |
+| 2026-12-02 | — | — | 38.84 (WS) | fixtures/sample6.md | Phase 4.5 通常起動 7 秒後（CSP + NavigationGate 下で mermaid.js SVG 2 枚到着） |
 
 - 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3.5b: sample.md 78.3〜85.9ms / 26.5MB、sample3.md 73.6〜80.7ms / 26.9MB、sample4.md 59.5〜71.3ms / 25.2MB。sample4 起動 4 秒後の WS 27.3MB）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動ではコード 442KiB 全行 span で WS 39.0MB、1.05MB チェックポイントで 35.6MB。release ビルド直後の 1 回目はフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
@@ -242,7 +265,7 @@
 - HTML / 画像（Phase 3b-2 / 3.5b）: HTML は `qmdv-core::html` の手書きトークナイザで許可タグのみ解釈し、`<details>` はパース時に `BlockKind::Details` へ、開閉状態はタブの `Document` 内の `open` フィールドに保持する（クリック時は `toggle_details(id)` → `Renderer::clear_layout()`）。HTML ブロックの対応閉じタグはタグ深さで求める。details 本文はパース時に Markdown として再帰パース（深さ上限 3、ID は外側文書へ再採番）。画像はパス（文書ディレクトリ基準）→ ヘッダ probe で自然サイズ決定 → `SharedImages` の LRU を確認 → 未取得なら **2 ワーカーレーン**でデコードし `EventLoopProxy` で再描画。キャッシュキーは `MediaKey::Image((path, mtime, 表示幅, 表示高))` で、Phase 4 の `Math` / `Mermaid` と 10MB を共有する。デコードは `image::Limits` とヘッダ検証で 24MP / 128MB ピークを上限化し、SVG は外部リソースを読まない。リモート URL は取得せず、`data:` URI は未対応プレースホルダ。`--bench-startup` は従来どおりテキスト初回フレームで終了するため、画像デコード後 RAM は通常起動の 4 秒後定常値で計測する。
 - LaTeX 数式（Phase 4a）: `qmdv-math` はウィンドウ非依存のパーサ + box レイアウトで、`TextMeasurer` により em 単位のメトリクスを受け取る。`qmdv-render` の `CosmicMeasurer` が cosmic-text で計測し、`render_math` が tiny-skia の Pixmap に文字（SwashCache）と罫線/パスを描いて straight RGBA へ変換する。レイアウトはレイアウトパス内で同期実行し、`Line::math`（`MathPlacement`）として本文と同じ描画パイプラインに載せる（`draw` が `blit_image` で転送）。インラインは直前行のベースライン（`line.y + height*0.78`）に合わせ、収まらなければ専用行。直後のテキストは同じ行に収まる範囲で同じ行へ継続する。ディスプレイは中央寄せの専用行。キャッシュは `MathKey { source_hash, width, height, dark }` で `SharedImages` の共通 10MB LRU に入り、`source_hash` は tex + display フラグ、size はラスタ寸法（ズームで変化）。エラー時は `$tex$` をコードスタイルで表示する。
 - Mermaid（Phase 4b）: **mermaid.js 12.4.0（同梱・gzip 1.66MB）を `wry` の単一 WebView で実行して SVG を得る**のがプライマリ。WebView は Mermaid ブロックが初めて画面に出たときだけ隠しウィンドウとして遅延生成し、`htmlLabels:false` / `useMaxWidth:false` / `securityLevel:'strict'` で描画、Promise キューで直列化し IPC で SVG を返す。`qmdv-render::render_svg` が resvg で**Pure Rust レイアウトが予約した箱**へ contain ラスタライズし、`MediaKey::Mermaid`（`svg_mermaid_key`、Pure Rust キーとは別ハッシュ）で共通 10MB LRU に保存する。WebView 不在・失敗時は `qmdv-mermaid` の Pure Rust パーサ/レイアウト/描画（`render_mermaid`）を即時表示し、それも失敗する場合は `mermaid` コードブロック + エラー行にフォールバックする。**高さは初回フレームで Pure Rust レイアウトから確定**し、SVG 到着後も同じ箱に収めるのでスクロール位置が跳ねない（図のアスペクト比が違う場合は左右/上下に余白が出る）。SVG の `<text>` は usvg 既定の空フォント DB では消えるため、`qmdv-render` が遅延ロードの共有 `fontdb` を SVG レンダリングに渡す。raster 上限は 4096px / 2MP。`--bench-startup` は WebView を初期化しない。
-- KaTeX（Phase 4c）: **KaTeX 0.19.1（同梱・gzip: JS 76KB / CSS 266KB）を Mermaid と同一の `wry` WebView で実行して PNG を得る**のがプライマリ。CSS は全 woff2 を `data:font/woff2;base64,…` にインライン化し（woff/ttf は除去）、WebView ページの `<style>` と、`<foreignObject>` を含む SVG の両方へ埋め込む。これにより SVG-as-image が外部フォントを読まずに描画でき、`canvas.toDataURL('image/png')` も taint されない（完全オフライン）。JS は `renderToString` → オフスクリーン DOM 実測（`document.fonts.ready` 待ち）→ 最大幅で縮小 → 2x HiDPI canvas → base64 PNG。Rust 側は `decode_katex_png`（PNG ヘッダで 4096px / 2MP / base64 12MB を検証）で RGBA 化し、`MediaKey::Math`（`web_math_key`、Pure Rust キーとはドメイン分離）で共通 10MB LRU に保存する。レイアウトは可視数式ごとに Pure Rust のラスタ寸法を**予約ボックス**としてキーに使い、KaTeX PNG 到着後も `MathPlacement.w/h` を変えない（高さ・スクロール安定）。`RequestBook` は成功/失敗を問わずキーを `seen` に固定するため、LRU 追い出し後に再要求する無限ループは起きない。WebView は数式も Mermaid もない文書では生成しない。
+- KaTeX（Phase 4c）: **KaTeX 0.19.1（同梱・gzip: JS 76KB / CSS 266KB）を Mermaid と同一の `wry` WebView で実行して PNG を得る**のがプライマリ。CSS は全 woff2 を `data:font/woff2;base64,…` にインライン化し（woff/ttf は除去）、WebView ページの `<style>` と、`<foreignObject>` を含む SVG の両方へ埋め込む。これにより SVG-as-image が外部フォントを読まずに描画でき、`canvas.toDataURL('image/png')` も taint されない（完全オフライン）。JS は `renderToString` → オフスクリーン DOM 実測（`document.fonts.ready` 待ち）→ 最大幅で縮小 → 2x HiDPI canvas → base64 PNG。Rust 側は `decode_katex_png`（PNG ヘッダで 4096px / 2MP / base64 12MB を検証）で RGBA 化し、`MediaKey::Math`（`web_math_key`、Pure Rust キーとはドメイン分離）で共通 10MB LRU に保存する。レイアウトは可視数式ごとに Pure Rust のラスタ寸法を**予約ボックス**としてキーに使い、KaTeX PNG 到着後も `MathPlacement.w/h` を変えない（高さ・スクロール安定）。`RequestBook` は実行中キーを `in_flight` に保持し、成功時は LRU 在庫で再要求を抑止（LRU 追い出し後は再要求可）、失敗キーのみ上限付き `failed` に固定する。WebView は数式も Mermaid もない文書では生成しない。
 
 ## 既知の課題・ブロッカー
 
@@ -252,13 +275,13 @@
   - KaTeX のラスタは Pure Rust の**予約ボックス**へ contain 相当（JS 側で最大幅に縮小）して収める。KaTeX の自然幅が Pure Rust より広い場合は縮小され、Pure Rust よりやや小さく見えることがある。高さは予約ボックスで固定なのでスクロールは跳ねない。
   - PNG 予算は 4096px / 2MP / base64 12MB。超える数式は KaTeX を諦めて Pure Rust のまま表示（エラーは stderr のみ）。
   - KaTeX の `\href` 等は `trust:false` で無効。`\color` は CSS 変数の都合で数式内色指定が効かない場合がある（テーマ色で描画）。数式の検索ハイライト・選択コピーは引き続き不可（Phase 4a と同じ）。
-  - 共通 10MB LRU を画像・Pure Rust 数式・Mermaid・KaTeX で共有する。KaTeX ラスタが LRU から追い出されても `RequestBook` の `seen` により**再要求しない**（Pure Rust 表示へ静かに戻る）。無限ループは起きない。
+  - 共通 10MB LRU を画像・Pure Rust 数式・Mermaid・KaTeX で共有する。KaTeX ラスタが LRU から追い出された場合はレイアウトが LRU ミスを検出して再要求できる（`in_flight` は成功時に解除、失敗キーのみ `failed` に固定）。レイアウトは WebView キーを先に引くため Pure Rust ラスタを二重挿入しない。
   - KaTeX CSS は WebView ページの `<style>` へ埋め込み、SVG へは `textContent` を CDATA で複写する。フォントは全て data URI なので canvas は taint されない。
 - **Phase 4b（Mermaid）の既知 TODO / 制約**:
   - WebView は Windows の WebView2 で実機確認済み。macOS（WKWebView）/ Linux（WebKitGTK）は未検証。Linux では GTK 初期化が別途必要になる可能性がある。
   - WebView は非表示の 640x480 ウィンドウに常駐する。Mermaid または数式を含む文書を開くと WebView2 の子プロセス群（数百 MB）が起動するが、これは外部エンジン依存箇所として性能要件の対象外（アプリ本体 WS は 36.8〜39.1MB）。
   - 図の高さは Pure Rust レイアウトの予約箱で固定するため、mermaid.js の自然なアスペクト比と大きく異なる図は contain 表示で余白が出る。SVG 到着時に高さを再計算すれば見た目は良くなるが、スクロール位置が跳ねるため現方式を採用。
-  - Mermaid のリクエストは可視ブロックのみ（仮想スクロールどおり）。スクロールで新たに可視になった図は順次 SVG 化される。`MermaidWeb::seen` により同一キーの再要求は抑止するが、LRU から SVG ラスタが追い出された場合は Pure Rust ラスタのまま再生成されない。
+  - Mermaid のリクエストは可視ブロックのみ（仮想スクロールどおり）。スクロールで新たに可視になった図は順次 SVG 化される。`in_flight` + 上限付き `failed` で同一キーの多重要求を抑止し、LRU 追い出し後は再要求できる。Pure Rust 未対応図も WebView 利用可能なら既定予約ボックスで要求する。
   - `mermaid.initialize` は描画ごとにテーマを切替える。ダーク/ライトを同時に表示する複数ウィンドウでは直列キューのため順に処理される（同時刻のテーマ混在は起きない）。
   - mermaid.js の `securityLevel:'strict'` と `htmlLabels:false` を使用。KaTeX 数式ラベルなど一部の Mermaid 拡張構文は未検証。
   - ラスタ上限は 4096px / 2,000,000px（8MB）。超過図はコードブロック + エラー表示。
@@ -415,3 +438,35 @@
 **残 TODO（Phase 4 以降）**
 - `SharedImages` の pending/failure は画像専用キーのまま。数式/Mermaid を同じ管理に載せる際に `MediaKey` へ拡張する。
 - 1 フレームの検索ハイライトで可視行ごとに連結 `String` を確保する。Phase 5 でスクラッチバッファ再利用を検討。
+
+### Phase 4 レビュー（2026-12-02, google/gemini-4-neon）→ **Phase 4.5 で対応済み**
+
+**Critical（すべて ✅ 対応）**
+1. ✅ WebEngine の破棄順序逆転・終了前未破棄・`ensure_web` ガード（C-1）。フィールドを `webview` → `WebContext` → `_window` の順にし、最後の可視ウィンドウ終了時と `exiting` で `web = None`、キューも `clear`。`ensure_web` は `windows.is_empty() || bench` で即 return。
+2. ✅ WebView の厳格 CSP + ナビゲーション / 新規ウィンドウ / ダウンロード遮断（C-2）。`page_html` に CSP メタ、`with_navigation_handler` + `allow_navigation`（about:blank のみ）+ 初回 `data:text/html;…` 限定の `NavigationGate`、`with_new_window_req_handler(Deny)`、`with_download_started_handler(false)`。テスト: CSP メタ / `allow_navigation` / one-shot ゲート。**実機で Page が `data:text/html;base64,…` で読み込まれることを確認し、単純な about:blank 一致では壊れるためゲート方式で修正**。
+3. ✅ gantt 無限ループ / OOM / 日付オーバーフロー（C-3）。年 1..=9999、期間 100 年クランプ、`total_days` 上限、ガイド最大 500 本。回帰: `huge_gantt_durations_and_dates_are_bounded`、`gantt_durations_and_dates_are_bounded`。
+4. ✅ `qmdv-math` の再帰深さ上限（C-4）。`MAX_DEPTH=64` + `MathError::too_deep`、レイアウトにも thread-local 深さガード。回帰: `deeply_nested_input_is_rejected_instead_of_overflowing_the_stack`、`hand_built_deep_asts_do_not_overflow_the_stack`。
+5. ✅ 10MB LRU の二重占有・自己追い出しと `RequestBook` 永久ロックアウト（C-5）。`measure_math` / `measure_mermaid` で WebView キーを先に確認し、ヒット時は Pure Rust ラスタライズ / 挿入をスキップ。`in_flight` + 上限 512 の `failed` に分離し、成功時は in_flight 解除。回帰: `webview_math_raster_skips_the_pure_rust_raster`、`webview_mermaid_raster_skips_the_pure_rust_raster`、`webview_failure_keys_fall_back_without_re_requesting`、`requests_are_admitted_once_while_in_flight_and_failures_are_never_retried`。
+
+**Major（すべて ✅ 対応）**
+1. ✅ KaTeX PNG の等倍 contain & バイリニア縮小（M-1）。`contain_rect` + バイリニア `blit_image`。`web_math_image` の `max_width` は `area.width`。
+2. ✅ Pure Rust パース失敗時も本家 mermaid.js / KaTeX を呼ぶ（M-2）。`gitGraph` 等は既定 640×260 の予約ボックスで要求し、失敗キー / WebView 不在時のみコードブロック・生 TeX。回帰: `unsupported_mermaid_still_requests_the_webview_engine`。
+3. ✅ mermaid.js の 15 秒タイムアウト（M-3）。`window.__qmdvRender` を `__qmdvTimeout` でラップ。
+4. ✅ Mermaid SVG の `data:` 画像ボム遮断 & 辺長検証（M-4）。`render_svg` は `resolve_data` も `None`、`check_raster_target` に辺長上限。回帰: `engine_svg_data_images_are_never_decoded`、`render_svg_rejects_oversized_targets`。
+5. ✅ Pure Rust `render_math` の 2MP 上限（M-5）。`checked_mul` で検証。
+6. ✅ `web_failed || bench` 時のキュー蓄積防止（M-6）。`schedule_*_renders` の先頭で return。
+7. ✅ インライン数式の配置崩れ（M-7）。`line_right` に `line.maths` を含め、背の高い数式は行を上へ動かさず内容を下へシフト。回帰: `consecutive_inline_math_does_not_overlap`。
+8. ✅ WebView2 の `user_data_directory`（M-8）。`WebContext::new(Some(%LOCALAPPDATA%/qmdv/webview2))`（非 Windows は temp_dir）。
+
+**Minor（すべて ✅ 対応）**
+1. ✅ sequence lifeline を破線描画（`draw_layout`）。
+2. ✅ `Note over B,A` を min/max、`Note left of` の X クランプ、未閉じグループを `while let` で全閉じ。回帰: `sequence_notes_do_not_escape_the_canvas`、`unbalanced_sequence_groups_are_all_closed`。
+3. ✅ `draw_line` / `draw_dashed_line` の `is_finite` とステップ / ダッシュ上限。
+4. ✅ math IPC の `font_px` / `max_width` 有限ガード、KaTeX 測定 host の `textContent=''`、CSS の `]]>` 非含有検証。
+5. ✅ `DecodedImage::new` の `checked_mul`（32bit 対策）。
+6. ✅ `web_math_key` に font_px（0.1px 量子化）を含める、`decode_katex_png` の `ImageFormat::Png` 明示、`layout_graph` の冗長 `.contains` 削除。
+
+**実機確認（Windows / WebView2）**
+- CSP + `NavigationGate` 有効のまま `fixtures/sample5.md` を 7〜10 秒起動: KaTeX PNG **16 枚**到着、プロセス生存、stderr 0 行、WS 37.22MB。
+- `fixtures/sample6.md` を 7〜10 秒起動: mermaid.js SVG ラスタ **2 枚**（可視分）到着、生存、stderr 0 行、WS 38.84MB。
+- （デバッグ用の一時出力は削除済み。`QMDV_DEBUG_WEB` 等の環境変数分岐は残していない。）

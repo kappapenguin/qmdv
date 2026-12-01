@@ -33,6 +33,9 @@ pub const MAX_KATEX_RASTER: u32 = 4096;
 /// still fits the shared 10 MB media LRU).
 pub const MAX_KATEX_PIXELS: u32 = 2_000_000;
 
+/// Largest pixel count accepted for one Pure Rust formula raster (2 MP).
+pub const MAX_MATH_PIXELS: u64 = 2_000_000;
+
 /// Largest base64 payload accepted from the WebView (defence against a
 /// runaway render; a 2 MP PNG is well below this).
 pub const MAX_KATEX_BASE64: usize = 12 * 1024 * 1024;
@@ -48,9 +51,26 @@ pub const MATH_PAD: f32 = 1.0;
 /// entry up before the WebView has reported the HiDPI canvas size. The hash is
 /// domain-separated from [`render_math`]'s key, so the two engines never
 /// collide in the shared 10 MB LRU.
-pub fn web_math_key(tex: &str, display: bool, width: u32, height: u32, dark: bool) -> MathKey {
+pub fn web_math_key(
+    tex: &str,
+    display: bool,
+    font_px: f32,
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> MathKey {
+    let font_tenths = if font_px.is_finite() {
+        (font_px.clamp(0.1, 4096.0) * 10.0).round() as u32
+    } else {
+        0
+    };
     MathKey {
-        source_hash: content_hash(&[tex.as_bytes(), &[u8::from(display)], b"qmdv-katex-v1"]),
+        source_hash: content_hash(&[
+            tex.as_bytes(),
+            &[u8::from(display)],
+            &font_tenths.to_le_bytes(),
+            b"qmdv-katex-v1",
+        ]),
         width,
         height,
         dark,
@@ -146,30 +166,32 @@ pub fn check_katex_raster(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// PNG magic bytes (`\x89PNG\r\n\x1a\n`).
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
 /// Decode one KaTeX PNG (base64 from the WebView IPC) into straight RGBA.
 ///
 /// The dimensions are validated from the PNG header *before* the pixel buffer
-/// is allocated, so a runaway formula cannot blow the memory budget.
+/// is allocated, so a runaway formula cannot blow the memory budget. The format
+/// is pinned to PNG so a crafted payload cannot smuggle another decoder in.
 pub fn decode_katex_png(base64: &str) -> Result<Arc<DecodedImage>, String> {
     if base64.len() > MAX_KATEX_BASE64 {
         return Err("KaTeX PNG が大きすぎます".to_owned());
     }
     let bytes = decode_base64(base64)?;
-    if bytes.is_empty() {
-        return Err("KaTeX PNG が空です".to_owned());
+    if bytes.len() < PNG_SIGNATURE.len() || &bytes[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return Err("KaTeX のペイロードが PNG ではありません".to_owned());
     }
-    let mut probe = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|error| error.to_string())?;
+    let mut probe =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
     probe.limits(katex_limits());
     let decoder = probe.into_decoder().map_err(|error| error.to_string())?;
     let (width, height) = decoder.dimensions();
     drop(decoder);
     check_katex_raster(width, height)?;
 
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .map_err(|error| error.to_string())?;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
     reader.limits(katex_limits());
     let decoded = reader
         .decode()
@@ -275,20 +297,15 @@ fn math_attrs(style: MathStyle) -> Attrs<'static> {
     attrs
 }
 
-/// Parse, lay out and rasterize one formula.
-///
-/// `images` enables the shared LRU: cache hits skip both the layout and the
-/// rasterization. Errors are returned as strings so the caller can fall back to
-/// showing the raw TeX (never panic).
-pub fn render_math(
+/// Parse and lay out one formula and compute its reserved raster size without
+/// rasterizing it. Used by the layout to check the KaTeX LRU *before* paying
+/// for the Pure Rust raster (avoids double-occupying the 10 MB cache).
+fn prepare_math(
     fonts: &mut Fonts,
-    images: Option<&SharedImages>,
     tex: &str,
     display: bool,
-    dark: bool,
     base_px: f32,
-    color: Color,
-) -> Result<MathRender, String> {
+) -> Result<(MathBox, u32, u32), String> {
     let expr = qmdv_math::parse(tex).map_err(|error| error.to_string())?;
     let style = if display {
         LayoutStyle::Display
@@ -320,7 +337,60 @@ pub fn render_math(
     {
         return Err("数式が大きすぎます".to_owned());
     }
+    let Some(pixels) = u64::from(raster_width).checked_mul(u64::from(raster_height)) else {
+        return Err("数式が大きすぎます".to_owned());
+    };
+    if pixels > MAX_MATH_PIXELS {
+        return Err("数式が大きすぎます".to_owned());
+    }
+    Ok((boxed, raster_width, raster_height))
+}
 
+/// Description of an inline formula returned by [`measure_math`]. All values are
+/// logical pixels: `width/height/depth` exclude the raster padding, and
+/// `raster_width/raster_height` are the reserved box.
+#[derive(Debug, Clone, Copy)]
+pub struct MathMeasure {
+    pub width: f32,
+    pub height: f32,
+    pub depth: f32,
+    pub raster_width: u32,
+    pub raster_height: u32,
+}
+
+/// The reserved raster size of a formula in logical pixels (no rasterization).
+/// `Err` means the Pure Rust engine cannot render it at this size.
+pub fn measure_math(
+    fonts: &mut Fonts,
+    tex: &str,
+    display: bool,
+    base_px: f32,
+) -> Result<MathMeasure, String> {
+    let (boxed, raster_width, raster_height) = prepare_math(fonts, tex, display, base_px)?;
+    Ok(MathMeasure {
+        width: boxed.width,
+        height: boxed.height,
+        depth: boxed.depth,
+        raster_width,
+        raster_height,
+    })
+}
+
+/// Parse, lay out and rasterize one formula.
+///
+/// `images` enables the shared LRU: cache hits skip both the layout and the
+/// rasterization. Errors are returned as strings so the caller can fall back to
+/// showing the raw TeX (never panic).
+pub fn render_math(
+    fonts: &mut Fonts,
+    images: Option<&SharedImages>,
+    tex: &str,
+    display: bool,
+    dark: bool,
+    base_px: f32,
+    color: Color,
+) -> Result<MathRender, String> {
+    let (boxed, raster_width, raster_height) = prepare_math(fonts, tex, display, base_px)?;
     let key = MathKey {
         source_hash: content_hash(&[tex.as_bytes(), &[u8::from(display)]]),
         width: raster_width,
@@ -484,9 +554,19 @@ fn draw_line(
     clip: &Clip,
 ) {
     let thickness = thickness.max(1.0);
+    if !(x1.is_finite()
+        && y1.is_finite()
+        && x2.is_finite()
+        && y2.is_finite()
+        && thickness.is_finite())
+    {
+        return;
+    }
     let dx = x2 - x1;
     let dy = y2 - y1;
-    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    // Bound the stamping loop: a hostile / degenerate segment must never
+    // block the render thread.
+    let steps = (dx.abs().max(dy.abs()).ceil() as i64).clamp(1, 16_384) as i32;
     let half = thickness * 0.5;
     for step in 0..=steps {
         let t = step as f32 / steps as f32;
@@ -760,7 +840,7 @@ mod tests {
     #[test]
     fn web_math_keys_are_distinct_from_the_pure_rust_key() {
         let tex = r"\frac{a}{b}";
-        let web = web_math_key(tex, true, 40, 20, false);
+        let web = web_math_key(tex, true, 16.0, 40, 20, false);
         let rust = MathKey {
             source_hash: content_hash(&[tex.as_bytes(), &[u8::from(true)]]),
             width: 40,
@@ -768,8 +848,14 @@ mod tests {
             dark: false,
         };
         assert_ne!(web, rust);
-        assert_ne!(web, web_math_key(tex, false, 40, 20, false));
-        assert_ne!(web, web_math_key(tex, true, 40, 20, true));
-        assert_eq!(web, web_math_key(tex, true, 40, 20, false));
+        assert_ne!(web, web_math_key(tex, false, 16.0, 40, 20, false));
+        assert_ne!(web, web_math_key(tex, true, 16.0, 40, 20, true));
+        assert_ne!(web, web_math_key(tex, true, 17.0, 40, 20, false));
+        // 0.1 px quantization: sub-tenth differences collide on purpose.
+        assert_eq!(
+            web_math_key(tex, true, 16.04, 40, 20, false),
+            web_math_key(tex, true, 16.0, 40, 20, false)
+        );
+        assert_eq!(web, web_math_key(tex, true, 16.0, 40, 20, false));
     }
 }

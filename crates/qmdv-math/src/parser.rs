@@ -24,6 +24,16 @@ impl MathError {
             position,
         }
     }
+
+    /// Nested groups/commands exceeded [`MAX_DEPTH`].
+    pub fn too_deep(position: usize) -> Self {
+        Self::new("expression nesting is too deep", position)
+    }
+
+    /// Whether this error is the recursion-depth guard.
+    pub fn is_too_deep(&self) -> bool {
+        self.message == "expression nesting is too deep"
+    }
 }
 
 impl fmt::Display for MathError {
@@ -54,9 +64,14 @@ enum Stop {
     Matrix,
 }
 
+/// Maximum recursion depth of the parser (and, consequently, of the AST).
+/// Deeply nested input is rejected instead of overflowing the stack.
+pub const MAX_DEPTH: usize = 64;
+
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -64,7 +79,23 @@ impl Parser {
         Self {
             chars: input.chars().collect(),
             pos: 0,
+            depth: 0,
         }
+    }
+
+    /// Enter one recursion level, or fail once [`MAX_DEPTH`] is exceeded.
+    fn enter(&mut self) -> Result<(), MathError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            Err(MathError::too_deep(self.pos))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn at_end(&self) -> bool {
@@ -150,6 +181,13 @@ impl Parser {
     }
 
     fn parse_list(&mut self, stop: Stop) -> Result<Expr, MathError> {
+        self.enter()?;
+        let result = self.parse_list_inner(stop);
+        self.leave();
+        result
+    }
+
+    fn parse_list_inner(&mut self, stop: Stop) -> Result<Expr, MathError> {
         let mut items: Vec<Expr> = Vec::new();
         loop {
             self.skip_whitespace();
@@ -215,6 +253,13 @@ impl Parser {
     }
 
     fn parse_atom(&mut self) -> Result<Expr, MathError> {
+        self.enter()?;
+        let result = self.parse_atom_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_atom_inner(&mut self) -> Result<Expr, MathError> {
         self.skip_whitespace();
         let position = self.pos;
         let Some(ch) = self.bump() else {
@@ -265,6 +310,13 @@ impl Parser {
     }
 
     fn parse_command(&mut self) -> Result<Expr, MathError> {
+        self.enter()?;
+        let result = self.parse_command_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_command_inner(&mut self) -> Result<Expr, MathError> {
         let start = self.pos;
         let name = self.read_command_name();
         let command = name.as_str();
@@ -477,6 +529,13 @@ impl Parser {
     }
 
     fn parse_environment(&mut self, env: String) -> Result<Expr, MathError> {
+        self.enter()?;
+        let result = self.parse_environment_inner(env);
+        self.leave();
+        result
+    }
+
+    fn parse_environment_inner(&mut self, env: String) -> Result<Expr, MathError> {
         let mut rows: Vec<Vec<Vec<Expr>>> = Vec::new();
         let mut row: Vec<Vec<Expr>> = Vec::new();
         loop {
@@ -831,5 +890,32 @@ mod tests {
             panic!("expected script");
         };
         assert!(matches!(*sup, Expr::Script { .. }));
+    }
+
+    #[test]
+    fn deeply_nested_input_is_rejected_instead_of_overflowing_the_stack() {
+        let braces = format!("{}x{}", "{".repeat(2_000), "}".repeat(2_000));
+        let error = parse(&braces).expect_err("2000 nested braces must be rejected");
+        assert!(error.is_too_deep(), "unexpected error: {error}");
+
+        let mut frac = String::new();
+        for _ in 0..200 {
+            frac.push_str("\\frac{");
+        }
+        frac.push('x');
+        for _ in 0..200 {
+            frac.push_str("}{y}");
+        }
+        assert!(parse(&frac).is_err(), "200-deep \\frac must be rejected");
+
+        let mut scripts = String::from("x");
+        for _ in 0..200 {
+            scripts.push_str("^{x");
+        }
+        scripts.push_str(&"}".repeat(200));
+        assert!(
+            parse(&scripts).is_err(),
+            "200-deep scripts must be rejected"
+        );
     }
 }

@@ -1655,6 +1655,9 @@ impl App {
     /// Hand Mermaid render jobs to the shared WebView, creating it lazily on
     /// the next event-loop tick. The Pure Rust raster is already visible.
     fn schedule_mermaid_renders(&mut self, window_id: WindowId) {
+        if self.web_failed || self.bench {
+            return;
+        }
         let requests = self
             .windows
             .get_mut(&window_id)
@@ -1691,6 +1694,9 @@ impl App {
     /// Pure Rust raster until the PNG arrives; duplicates are dropped here and
     /// again by the WebView's request book (no retry storms / LRU loops).
     fn schedule_math_renders(&mut self, window_id: WindowId) {
+        if self.web_failed || self.bench {
+            return;
+        }
         let requests = self
             .windows
             .get_mut(&window_id)
@@ -1725,6 +1731,9 @@ impl App {
 
     /// Create the shared Mermaid/KaTeX WebView and drain the queued requests.
     fn ensure_web(&mut self, event_loop: &ActiveEventLoop) {
+        if self.windows.is_empty() || self.bench {
+            return;
+        }
         if !self.web_wanted || self.web.is_some() || self.web_failed {
             return;
         }
@@ -1750,6 +1759,7 @@ impl App {
                 self.web_failed = true;
                 self.web_mermaid_queue.clear();
                 self.web_math_queue.clear();
+                self.images.mark_web_unavailable();
             }
         }
     }
@@ -1772,30 +1782,53 @@ impl App {
             } => {
                 if let Some(error) = error {
                     eprintln!("qmdv: mermaid.js render failed: {error}");
+                    self.images.mark_mermaid_web_failed(key);
                     return;
                 }
                 match qmdv_render::render_svg(&svg, width, height) {
                     Ok(image) => {
-                        self.images.insert_mermaid(key, image);
-                        self.request_redraw_all();
+                        if self.images.insert_mermaid(key, image) {
+                            self.request_redraw_all();
+                        } else {
+                            // Raster larger than the whole LRU: never retry.
+                            self.images.mark_mermaid_web_failed(key);
+                            if let Some(web) = self.web.as_mut() {
+                                web.note_mermaid_failed(key);
+                            }
+                        }
                     }
                     Err(error) => {
                         eprintln!("qmdv: mermaid SVG rasterization failed: {error}");
+                        self.images.mark_mermaid_web_failed(key);
+                        if let Some(web) = self.web.as_mut() {
+                            web.note_mermaid_failed(key);
+                        }
                     }
                 }
             }
             web_engine::WebIpc::Math { key, error, png } => {
                 if let Some(error) = error {
                     eprintln!("qmdv: KaTeX render failed: {error}");
+                    self.images.mark_math_web_failed(key);
                     return;
                 }
                 match qmdv_render::decode_katex_png(&png) {
                     Ok(image) => {
-                        self.images.insert_math(key, image);
-                        self.request_redraw_all();
+                        if self.images.insert_math(key, image) {
+                            self.request_redraw_all();
+                        } else {
+                            self.images.mark_math_web_failed(key);
+                            if let Some(web) = self.web.as_mut() {
+                                web.note_math_failed(key);
+                            }
+                        }
                     }
                     Err(error) => {
                         eprintln!("qmdv: KaTeX PNG rejected: {error}");
+                        self.images.mark_math_web_failed(key);
+                        if let Some(web) = self.web.as_mut() {
+                            web.note_math_failed(key);
+                        }
                     }
                 }
             }
@@ -1886,6 +1919,12 @@ impl App {
         }
         self.sync_watches();
         if self.windows.is_empty() {
+            // Last visible window: release the shared WebView explicitly so the
+            // child HWND is destroyed before the app exits (no shutdown crash).
+            self.web = None;
+            self.web_wanted = false;
+            self.web_mermaid_queue.clear();
+            self.web_math_queue.clear();
             event_loop.exit();
         }
     }
@@ -2787,6 +2826,13 @@ impl ApplicationHandler<UserEvent> for App {
         if self.create_window(event_loop, tabs, self.bench).is_none() && self.windows.is_empty() {
             event_loop.exit();
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Drop the WebView while the event loop is still alive.
+        self.web = None;
+        self.web_mermaid_queue.clear();
+        self.web_math_queue.clear();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

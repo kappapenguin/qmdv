@@ -217,7 +217,18 @@ fn draw_line(
         if let Some(image) = &placement.image {
             let x0 = view.origin_x + placement.x;
             let y0 = top + placement.y;
-            blit_image(pixmap, image, x0, y0, placement.w, placement.h, clip);
+            // KaTeX PNGs are a HiDPI raster with (usually) the same aspect as
+            // the reserved box. Fit them with `contain` so they are never
+            // stretched/distorted, and centre the result in the reserved box.
+            let (ix, iy, iw, ih) = contain_rect(
+                x0,
+                y0,
+                placement.w,
+                placement.h,
+                image.width() as f32,
+                image.height() as f32,
+            );
+            blit_image(pixmap, image, ix, iy, iw, ih, clip);
         }
     }
 }
@@ -468,8 +479,36 @@ fn draw_placement_image(
     blit_image(pixmap, image, x0, y0, placement.w, placement.h, clip);
 }
 
-/// Blit a decoded RGBA raster into a rectangle (nearest-neighbour when the
-/// cached entry size differs from the target, which normally cannot happen).
+/// Aspect-preserving rectangle that fits `src_w × src_h` into
+/// `box_w × box_h` (centred). Degenerate inputs fall back to the box itself.
+#[allow(clippy::too_many_arguments)]
+fn contain_rect(
+    x0: f32,
+    y0: f32,
+    box_w: f32,
+    box_h: f32,
+    src_w: f32,
+    src_h: f32,
+) -> (f32, f32, f32, f32) {
+    if !(box_w.is_finite() && box_h.is_finite() && box_w > 0.0 && box_h > 0.0) {
+        return (x0, y0, box_w.max(1.0), box_h.max(1.0));
+    }
+    if !(src_w.is_finite() && src_h.is_finite() && src_w > 0.0 && src_h > 0.0) {
+        return (x0, y0, box_w, box_h);
+    }
+    let scale = (box_w / src_w).min(box_h / src_h);
+    if !scale.is_finite() || scale <= 0.0 {
+        return (x0, y0, box_w, box_h);
+    }
+    let w = src_w * scale;
+    let h = src_h * scale;
+    (x0 + (box_w - w) * 0.5, y0 + (box_h - h) * 0.5, w, h)
+}
+
+/// Blit a decoded RGBA raster into a rectangle.
+///
+/// Downscaling uses bilinear filtering instead of nearest-neighbour so 2x HiDPI
+/// KaTeX rasters keep their fraction bars / thin strokes.
 fn blit_image(
     pixmap: &mut Pixmap,
     image: &DecodedImage,
@@ -479,7 +518,12 @@ fn blit_image(
     height: f32,
     clip: &Clip,
 ) {
-    if image.width() == 0 || image.height() == 0 || width <= 0.0 || height <= 0.0 {
+    if image.width() == 0
+        || image.height() == 0
+        || !(width.is_finite() && height.is_finite())
+        || width <= 0.0
+        || height <= 0.0
+    {
         return;
     }
     let left = (x0.floor() as i32).max(clip.x0);
@@ -492,22 +536,49 @@ fn blit_image(
     let pixels = image.pixels();
     let source_width = image.width() as usize;
     let source_height = image.height() as usize;
+    let max_u = (source_width - 1) as f32;
+    let max_v = (source_height - 1) as f32;
     for py in top..bottom {
-        let v = (((py as f32 + 0.5 - y0) / height) * source_height as f32)
-            .floor()
-            .clamp(0.0, (source_height - 1) as f32) as usize;
+        let v = (((py as f32 + 0.5 - y0) / height) * source_height as f32 - 0.5).clamp(0.0, max_v);
+        let v0 = v.floor();
+        let v1 = (v0 + 1.0).min(max_v);
+        let fv = v - v0;
         for px in left..right {
-            let u = (((px as f32 + 0.5 - x0) / width) * source_width as f32)
-                .floor()
-                .clamp(0.0, (source_width - 1) as f32) as usize;
-            let index = (v * source_width + u) * 4;
-            let color = Color::rgba(
-                pixels[index],
-                pixels[index + 1],
-                pixels[index + 2],
-                pixels[index + 3],
+            let u =
+                (((px as f32 + 0.5 - x0) / width) * source_width as f32 - 0.5).clamp(0.0, max_u);
+            let u0 = u.floor();
+            let u1 = (u0 + 1.0).min(max_u);
+            let fu = u - u0;
+            let sample = |su: f32, sv: f32| -> [u8; 4] {
+                let index = (sv as usize * source_width + su as usize) * 4;
+                [
+                    pixels[index],
+                    pixels[index + 1],
+                    pixels[index + 2],
+                    pixels[index + 3],
+                ]
+            };
+            let (u0i, v0i, u1i, v1i) = (u0 as usize, v0 as usize, u1 as usize, v1 as usize);
+            let p00 = sample(u0i as f32, v0i as f32);
+            let p10 = sample(u1i as f32, v0i as f32);
+            let p01 = sample(u0i as f32, v1i as f32);
+            let p11 = sample(u1i as f32, v1i as f32);
+            let mut color = [0u8; 4];
+            for channel in 0..4 {
+                let top_value = p00[channel] as f32 * (1.0 - fu) + p10[channel] as f32 * fu;
+                let bottom_value = p01[channel] as f32 * (1.0 - fu) + p11[channel] as f32 * fu;
+                color[channel] = (top_value * (1.0 - fv) + bottom_value * fv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            blend_pixel(
+                pixmap,
+                px,
+                py,
+                clip,
+                Color::rgba(color[0], color[1], color[2], color[3]),
+                255,
             );
-            blend_pixel(pixmap, px, py, clip, color, 255);
         }
     }
 }

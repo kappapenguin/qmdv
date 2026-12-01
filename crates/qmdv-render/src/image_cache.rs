@@ -89,7 +89,11 @@ pub struct DecodedImage {
 
 impl DecodedImage {
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
-        let expected = width as usize * height as usize * 4;
+        // 32-bit `usize` overflow guard: `width * height * 4` must be computed
+        // checked before comparing with the actual buffer length.
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
         (width > 0 && height > 0 && pixels.len() == expected).then_some(Self {
             width,
             height,

@@ -907,50 +907,43 @@ fn layout_display_math(
     out: &mut Vec<Line>,
 ) -> f32 {
     let base = ctx.theme.base_font_size;
-    let rendered = match math::render_math(
-        ctx.fonts,
-        ctx.media.as_ref().map(|media| &media.images),
-        tex,
-        true,
-        ctx.theme.dark,
-        base,
-        ctx.theme.text,
-    ) {
-        Ok(rendered) => rendered,
+    let (raster_w, raster_h, image) = match math::measure_math(ctx.fonts, tex, true, base) {
+        Ok(measured) => {
+            let (rw, rh) = (measured.raster_width, measured.raster_height);
+            match web_math_image(ctx, tex, true, base, rw, rh, area.width, ctx.theme.text) {
+                Some(image) => (rw, rh, image),
+                None => match math::render_math(
+                    ctx.fonts,
+                    ctx.media.as_ref().map(|media| &media.images),
+                    tex,
+                    true,
+                    ctx.theme.dark,
+                    base,
+                    ctx.theme.text,
+                ) {
+                    Ok(rendered) => (
+                        rendered.raster_width().round().max(1.0) as u32,
+                        rendered.raster_height().round().max(1.0) as u32,
+                        rendered.image,
+                    ),
+                    Err(_) => return math_text_fallback(ctx, tex, area, out, base),
+                },
+            }
+        }
         Err(_) => {
-            // Fall back to the raw TeX in a code-like style.
-            let runs = vec![Run {
-                text: format!("${tex}$"),
-                style: TextStyle {
-                    code: true,
-                    ..TextStyle::default()
-                },
-                link: None,
-            }];
-            return shape_runs(
-                ctx,
-                &runs,
-                area,
-                TextSpec {
-                    font_size: base,
-                    color: ctx.theme.text,
-                },
-                out,
-            );
+            // M-2: the Pure Rust parser cannot handle this TeX. While the
+            // WebView is available, still ask KaTeX for a raster using a
+            // text-width estimate; only fall back to raw TeX when KaTeX is
+            // unavailable or has already failed for this key.
+            let (rw, rh) = estimate_math_raster(tex, base, area.width, true);
+            match web_math_image(ctx, tex, true, base, rw, rh, area.width, ctx.theme.text) {
+                Some(image) => (rw, rh, image),
+                None => return math_text_fallback(ctx, tex, area, out, base),
+            }
         }
     };
-    let width = rendered.raster_width();
-    let height = rendered.raster_height();
-    let image = web_math_image(
-        ctx,
-        rendered.image,
-        tex,
-        true,
-        base,
-        width,
-        height,
-        ctx.theme.text,
-    );
+    let width = raster_w as f32;
+    let height = raster_h as f32;
     let remaining = (area.width - width).max(0.0);
     let offset = match align {
         Align::Right => remaining,
@@ -976,44 +969,109 @@ fn layout_display_math(
     height
 }
 
+/// Raw-TeX fallback shown when neither engine can render a formula.
+fn math_text_fallback(ctx: &mut Ctx, tex: &str, area: Area, out: &mut Vec<Line>, base: f32) -> f32 {
+    let runs = vec![Run {
+        text: format!("${tex}$"),
+        style: TextStyle {
+            code: true,
+            ..TextStyle::default()
+        },
+        link: None,
+    }];
+    shape_runs(
+        ctx,
+        &runs,
+        area,
+        TextSpec {
+            font_size: base,
+            color: ctx.theme.text,
+        },
+        out,
+    )
+}
+
+/// Rough reserved box for a formula the Pure Rust parser rejects. The exact
+/// value only needs to be stable per `(tex, font size, width)` so the KaTeX
+/// cache key and the layout box agree across frames.
+fn estimate_math_raster(tex: &str, base: f32, area_width: f32, display: bool) -> (u32, u32) {
+    let count = tex.chars().count().min(4096) as f32;
+    let per_char = if display { 0.62 } else { 0.56 };
+    let max_width = if area_width.is_finite() {
+        area_width.max(base * 4.0).min(4096.0)
+    } else {
+        (base * 40.0).min(4096.0)
+    };
+    let width = (count * base * per_char)
+        .clamp(base * 2.0, max_width)
+        .ceil()
+        .max(1.0);
+    let height = (base * if display { 2.4 } else { 1.8 })
+        .ceil()
+        .clamp(1.0, 4096.0);
+    (width as u32, height as u32)
+}
+
 /// Prefer the raster produced by the bundled KaTeX engine inside the shared
 /// WebView, queueing a render request when it is not cached yet.
 ///
-/// The Pure Rust raster stays visible until the KaTeX PNG arrives and always
-/// defines the reserved box, so the document height (and scroll position) never
-/// changes when the pixels are swapped in.
+/// Returns the cached KaTeX raster when the LRU already holds it. In that case
+/// the caller must *not* rasterize the Pure Rust fallback (the 10 MB LRU would
+/// otherwise hold both copies and evict itself). `None` means "no WebView
+/// raster yet": use the Pure Rust render, unless the request was not even
+/// queued (web unavailable / previously failed) — the caller still falls back
+/// safely.
 #[allow(clippy::too_many_arguments)]
 fn web_math_image(
     ctx: &mut Ctx,
-    pure: Arc<DecodedImage>,
     tex: &str,
     display: bool,
     font_px: f32,
-    width: f32,
-    height: f32,
+    reserved_w: u32,
+    reserved_h: u32,
+    max_width: f32,
     color: Color,
-) -> Arc<DecodedImage> {
-    let Some(shared) = ctx.media.as_ref().map(|media| &media.images) else {
-        return pure;
-    };
-    let reserved_w = width.round().max(1.0) as u32;
-    let reserved_h = height.round().max(1.0) as u32;
-    let key = math::web_math_key(tex, display, reserved_w, reserved_h, ctx.theme.dark);
-    if let Some(image) = shared.cached_math(&key) {
-        return image;
+) -> Option<Arc<DecodedImage>> {
+    let shared = ctx.media.as_ref().map(|media| &media.images)?;
+    if shared.web_unavailable() {
+        return None;
     }
+    let key = math::web_math_key(
+        tex,
+        display,
+        font_px,
+        reserved_w,
+        reserved_h,
+        ctx.theme.dark,
+    );
+    if let Some(image) = shared.cached_math(&key) {
+        return Some(image);
+    }
+    if shared.math_web_failed(&key) {
+        return None;
+    }
+    let max_width = if max_width.is_finite() {
+        max_width.max(1.0)
+    } else {
+        1.0
+    };
+    let font_px = if font_px.is_finite() {
+        font_px.clamp(1.0, 512.0)
+    } else {
+        1.0
+    };
     ctx.math_requests.push(MathRequest {
         key,
         tex: tex.to_owned(),
         display,
-        font_px: font_px.max(1.0),
-        max_width: width.max(1.0),
+        font_px,
+        max_width,
         width: reserved_w,
         height: reserved_h,
         color,
         dark: ctx.theme.dark,
     });
-    pure
+    None
 }
 
 /// Layout a Mermaid diagram as a centred, standalone block.
@@ -1032,53 +1090,68 @@ fn layout_mermaid(
 ) -> f32 {
     let base = ctx.theme.base_font_size;
     let shared = ctx.media.as_ref().map(|media| &media.images);
-    let rendered =
-        match mermaid::render_mermaid(ctx.fonts, shared, source, ctx.theme, base, area.width) {
-            Ok(rendered) => rendered,
-            Err(reason) => {
-                // Pure Rust fallback also failed: show the source as a code block
-                // plus the reason (the app never panics on bad diagrams).
-                let height = layout_code_block(ctx, block_id, source, "mermaid", area, out);
-                let runs = vec![Run {
-                    text: format!("Mermaid: {reason}"),
-                    style: TextStyle::default(),
-                    link: None,
-                }];
-                let error_height = shape_runs(
-                    ctx,
-                    &runs,
-                    Area {
-                        x: area.x,
-                        y: area.y + height,
-                        width: area.width,
-                    },
-                    TextSpec {
-                        font_size: (base * 0.9).max(8.0),
-                        color: ctx.theme.alert_caution,
-                    },
-                    out,
-                );
-                return height + error_height;
+    let mut image = None;
+    let (width, height) = match mermaid::measure_mermaid(ctx.fonts, source, base, area.width) {
+        Ok(measured) => {
+            let raster_width = measured.raster_width;
+            let raster_height = measured.raster_height;
+            let key = mermaid::svg_mermaid_key(source, raster_width, raster_height, ctx.theme.dark);
+            if let Some(cached) = shared.and_then(|images| images.cached_mermaid(&key)) {
+                // C-5: the mermaid.js raster wins; skip the Pure Rust raster
+                // (and its LRU insertion) entirely.
+                image = Some(cached);
+            } else {
+                match mermaid::render_mermaid(
+                    ctx.fonts, shared, source, ctx.theme, base, area.width,
+                ) {
+                    Ok(rendered) => {
+                        image = Some(rendered.image);
+                        if let Some(images) = shared {
+                            if !images.web_unavailable() && !images.mermaid_web_failed(&key) {
+                                ctx.mermaid_requests.push(MermaidRequest {
+                                    key,
+                                    source: source.to_owned(),
+                                    width: raster_width,
+                                    height: raster_height,
+                                    dark: ctx.theme.dark,
+                                });
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        return mermaid_code_fallback(ctx, block_id, source, area, out, &reason)
+                    }
+                }
             }
-        };
-
-    let width = rendered.width.max(1.0);
-    let height = rendered.height.max(1.0);
-    let raster_width = width.round().max(1.0) as u32;
-    let raster_height = height.round().max(1.0) as u32;
-    let svg_key = mermaid::svg_mermaid_key(source, raster_width, raster_height, ctx.theme.dark);
-    let svg_image = shared.and_then(|images| images.cached_mermaid(&svg_key));
-    let image = match svg_image {
-        Some(image) => image,
-        None => {
-            ctx.mermaid_requests.push(MermaidRequest {
-                key: svg_key,
-                source: source.to_owned(),
-                width: raster_width,
-                height: raster_height,
-                dark: ctx.theme.dark,
-            });
-            rendered.image.clone()
+            (raster_width as f32, raster_height as f32)
+        }
+        Err(reason) => {
+            // M-2: the Pure Rust engine does not understand this diagram
+            // (`gitGraph`, `mindmap`, …). While the WebView is available, ask
+            // mermaid.js for it using a default reserved box instead of falling
+            // back to a code block immediately.
+            let default_width = area.width.clamp(160.0, 640.0).ceil().max(1.0);
+            let default_height = 260.0f32;
+            let raster_width = default_width as u32;
+            let raster_height = default_height as u32;
+            let key = mermaid::svg_mermaid_key(source, raster_width, raster_height, ctx.theme.dark);
+            let Some(images) = shared else {
+                return mermaid_code_fallback(ctx, block_id, source, area, out, &reason);
+            };
+            if let Some(cached) = images.cached_mermaid(&key) {
+                image = Some(cached);
+            } else if images.web_unavailable() || images.mermaid_web_failed(&key) {
+                return mermaid_code_fallback(ctx, block_id, source, area, out, &reason);
+            } else {
+                ctx.mermaid_requests.push(MermaidRequest {
+                    key,
+                    source: source.to_owned(),
+                    width: raster_width,
+                    height: raster_height,
+                    dark: ctx.theme.dark,
+                });
+            }
+            (default_width, default_height)
         }
     };
 
@@ -1100,7 +1173,7 @@ fn layout_mermaid(
             y: 0.0,
             w: width,
             h: height,
-            image: Some(image),
+            image,
             alt: String::new(),
             state: ImageState::Ready,
         }),
@@ -1110,6 +1183,40 @@ fn layout_mermaid(
     };
     push_line(out, line, &ctx.y_range);
     height
+}
+
+/// Highlighted `mermaid` code block + one reason line, used when neither engine
+/// can draw a diagram.
+fn mermaid_code_fallback(
+    ctx: &mut Ctx,
+    block_id: usize,
+    source: &str,
+    area: Area,
+    out: &mut Vec<Line>,
+    reason: &str,
+) -> f32 {
+    let base = ctx.theme.base_font_size;
+    let height = layout_code_block(ctx, block_id, source, "mermaid", area, out);
+    let runs = vec![Run {
+        text: format!("Mermaid: {reason}"),
+        style: TextStyle::default(),
+        link: None,
+    }];
+    let error_height = shape_runs(
+        ctx,
+        &runs,
+        Area {
+            x: area.x,
+            y: area.y + height,
+            width: area.width,
+        },
+        TextSpec {
+            font_size: (base * 0.9).max(8.0),
+            color: ctx.theme.alert_caution,
+        },
+        out,
+    );
+    height + error_height
 }
 
 /// Place an inline formula. Returns how much extra vertical space was used
@@ -1123,41 +1230,83 @@ fn layout_inline_math(
     allow_attach: bool,
     out: &mut Vec<Line>,
 ) -> (f32, usize) {
-    let rendered = match math::render_math(
-        ctx.fonts,
-        ctx.media.as_ref().map(|media| &media.images),
-        tex,
-        false,
-        ctx.theme.dark,
-        spec.font_size,
-        spec.color,
-    ) {
-        Ok(rendered) => rendered,
-        Err(_) => {
-            let runs = vec![Run {
-                text: format!("${tex}$"),
-                style: TextStyle {
-                    code: true,
-                    ..TextStyle::default()
-                },
-                link: None,
-            }];
-            return (shape_runs(ctx, &runs, area, spec, out), 0);
-        }
-    };
-    let pad = rendered.pad;
-    let width = rendered.raster_width();
-    let height = rendered.raster_height();
-    let image = web_math_image(
-        ctx,
-        rendered.image,
-        tex,
-        false,
-        spec.font_size,
-        width,
-        height,
-        spec.color,
-    );
+    let pad = math::MATH_PAD;
+    let (raster_w, raster_h, above, below, image) =
+        match math::measure_math(ctx.fonts, tex, false, spec.font_size) {
+            Ok(measured) => {
+                let (rw, rh) = (measured.raster_width, measured.raster_height);
+                match web_math_image(
+                    ctx,
+                    tex,
+                    false,
+                    spec.font_size,
+                    rw,
+                    rh,
+                    area.width,
+                    spec.color,
+                ) {
+                    Some(image) => (rw, rh, measured.height, measured.depth, image),
+                    None => match math::render_math(
+                        ctx.fonts,
+                        ctx.media.as_ref().map(|media| &media.images),
+                        tex,
+                        false,
+                        ctx.theme.dark,
+                        spec.font_size,
+                        spec.color,
+                    ) {
+                        Ok(rendered) => (
+                            rendered.raster_width().round().max(1.0) as u32,
+                            rendered.raster_height().round().max(1.0) as u32,
+                            rendered.height,
+                            rendered.depth,
+                            rendered.image,
+                        ),
+                        Err(_) => {
+                            let runs = vec![Run {
+                                text: format!("${tex}$"),
+                                style: TextStyle {
+                                    code: true,
+                                    ..TextStyle::default()
+                                },
+                                link: None,
+                            }];
+                            return (shape_runs(ctx, &runs, area, spec, out), 0);
+                        }
+                    },
+                }
+            }
+            Err(_) => {
+                // M-2: unsupported by the Pure Rust parser; try KaTeX with an
+                // estimated box and only show raw TeX if that fails too.
+                let (rw, rh) = estimate_math_raster(tex, spec.font_size, area.width, false);
+                match web_math_image(
+                    ctx,
+                    tex,
+                    false,
+                    spec.font_size,
+                    rw,
+                    rh,
+                    area.width,
+                    spec.color,
+                ) {
+                    Some(image) => (rw, rh, spec.font_size * 0.8, spec.font_size * 0.3, image),
+                    None => {
+                        let runs = vec![Run {
+                            text: format!("${tex}$"),
+                            style: TextStyle {
+                                code: true,
+                                ..TextStyle::default()
+                            },
+                            link: None,
+                        }];
+                        return (shape_runs(ctx, &runs, area, spec, out), 0);
+                    }
+                }
+            }
+        };
+    let width = raster_w as f32;
+    let height = raster_h as f32;
     let gap = spec.font_size * 0.25;
 
     let mut placed = false;
@@ -1173,25 +1322,41 @@ fn layout_inline_math(
                 && line.image.is_none()
                 && (line.y + line.height - area.y).abs() < 1.0
             {
-                let line_right = line
+                let glyph_right = line
                     .fragments
                     .iter()
                     .flat_map(|fragment| fragment.glyphs.iter())
                     .map(|glyph| glyph.x as f32 + glyph.w)
                     .fold(line.x, f32::max);
+                // M-7: consecutive formulas (`$a$$b$`) must not overlap; the
+                // right edge has to include any formula already on the line.
+                let math_right = line
+                    .maths
+                    .iter()
+                    .map(|placement| placement.x + placement.w)
+                    .fold(line.x, f32::max);
+                let line_right = glyph_right.max(math_right);
                 let line_baseline = line.y + line.height * 0.78;
                 if line_right + gap + width <= area.x + area.width {
                     let math_x = line_right + gap;
-                    let top = line_baseline - rendered.height - pad;
-                    let old_bottom = line.y + line.height;
-                    let new_top = line.y.min(top);
-                    let new_bottom = old_bottom.max(line_baseline + rendered.depth + pad);
+                    let top = line_baseline - above - pad;
+                    // M-7: a tall formula must grow the line downwards, not
+                    // move its top into the previous line. Shift the existing
+                    // content down so the formula's top starts at `line.y`.
+                    let shift = (line.y - top).max(0.0);
+                    let effective_baseline = line_baseline + shift;
+                    let old_bottom = line.y + line.height + shift;
+                    let new_bottom = old_bottom
+                        .max(effective_baseline + below + pad)
+                        .max(top + shift + height);
                     let line = &mut out[index];
-                    line.y = new_top;
-                    line.height = new_bottom - new_top;
+                    if shift > 0.0 {
+                        shift_line(line, 0.0, shift);
+                    }
+                    line.height = new_bottom - line.y;
                     line.maths.push(MathPlacement {
                         x: math_x,
-                        y: top - new_top,
+                        y: top + shift - line.y,
                         w: width,
                         h: height,
                         image: Some(image.clone()),
@@ -1200,7 +1365,7 @@ fn layout_inline_math(
                     });
                     placed = true;
                     line_index = index;
-                    baseline = line_baseline;
+                    baseline = effective_baseline;
                     right = math_x + width;
                     bottom = new_bottom;
                 }
@@ -1230,7 +1395,7 @@ fn layout_inline_math(
             placed = true;
             line_index = out.len() - 1;
         }
-        baseline = area.y + pad + rendered.height;
+        baseline = area.y + pad + above;
         right = area.x + width;
         bottom = area.y + height;
     }
@@ -1294,6 +1459,17 @@ fn shift_line(line: &mut Line, dx: f32, dy: f32) {
     for decoration in &mut line.decorations {
         decoration.x += dx as f32;
         decoration.y += dy as f32;
+    }
+    for placement in &mut line.maths {
+        placement.x += dx as f32;
+        placement.y += dy as f32;
+    }
+    if let Some(marker) = &mut line.marker {
+        marker.x += dx as f32;
+        for glyph in &mut marker.glyphs {
+            glyph.x += dx;
+            glyph.y += dy;
+        }
     }
 }
 

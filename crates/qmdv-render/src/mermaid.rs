@@ -106,18 +106,20 @@ impl TextMeasurer for CosmicMeasurer<'_> {
     }
 }
 
-/// Parse, lay out and rasterize one Mermaid diagram.
-///
-/// `max_width` is the available content width: wider diagrams are re-laid out
-/// with a proportionally smaller base font so they fit the viewport.
-pub fn render_mermaid(
+/// Reserved raster size of a diagram without rasterizing it (used by layout to
+/// check the mermaid.js LRU before paying for the Pure Rust raster).
+#[derive(Debug, Clone, Copy)]
+pub struct MermaidMeasure {
+    pub raster_width: u32,
+    pub raster_height: u32,
+}
+
+fn prepare_mermaid(
     fonts: &mut Fonts,
-    images: Option<&SharedImages>,
     source: &str,
-    theme: &Theme,
     base_px: f32,
     max_width: f32,
-) -> Result<MermaidRender, String> {
+) -> Result<(DiagramLayout, u32, u32, f32), String> {
     let diagram = qmdv_mermaid::parse(source).map_err(|error| error.to_string())?;
     let base_px = base_px.clamp(8.0, 64.0);
     let mut layout = {
@@ -145,6 +147,37 @@ pub fn render_mermaid(
     {
         return Err("図が大きすぎるため表示できません".to_owned());
     }
+    Ok((layout, raster_width, raster_height, base_px))
+}
+
+/// Lay out a diagram and report its reserved raster size (no rasterization).
+pub fn measure_mermaid(
+    fonts: &mut Fonts,
+    source: &str,
+    base_px: f32,
+    max_width: f32,
+) -> Result<MermaidMeasure, String> {
+    let (_, raster_width, raster_height, _) = prepare_mermaid(fonts, source, base_px, max_width)?;
+    Ok(MermaidMeasure {
+        raster_width,
+        raster_height,
+    })
+}
+
+/// Parse, lay out and rasterize one Mermaid diagram.
+///
+/// `max_width` is the available content width: wider diagrams are re-laid out
+/// with a proportionally smaller base font so they fit the viewport.
+pub fn render_mermaid(
+    fonts: &mut Fonts,
+    images: Option<&SharedImages>,
+    source: &str,
+    theme: &Theme,
+    base_px: f32,
+    max_width: f32,
+) -> Result<MermaidRender, String> {
+    let (layout, raster_width, raster_height, base_px) =
+        prepare_mermaid(fonts, source, base_px, max_width)?;
 
     let key = MermaidKey {
         source_hash: content_hash(&[
@@ -295,6 +328,20 @@ fn draw_layout(
     // Guides (gantt grid, class separators, sequence else lines).
     for guide in &layout.guides {
         draw_polyline(pixmap, guide, ox, oy, theme.mermaid_grid, clip);
+    }
+
+    // Sequence-diagram lifelines are dashed (they are not guides in Mermaid).
+    for lifeline in &layout.lifelines {
+        if lifeline.bottom > lifeline.top {
+            draw_dashed_line(
+                pixmap,
+                (ox + lifeline.x, oy + lifeline.top),
+                (ox + lifeline.x, oy + lifeline.bottom),
+                theme.mermaid_grid,
+                1.2,
+                clip,
+            );
+        }
     }
 
     // Edges under the node boxes.
@@ -542,9 +589,18 @@ fn draw_line(
     clip: &Clip,
 ) {
     let thickness = thickness.max(1.0);
+    if !(start.0.is_finite()
+        && start.1.is_finite()
+        && end.0.is_finite()
+        && end.1.is_finite()
+        && thickness.is_finite())
+    {
+        return;
+    }
     let dx = end.0 - start.0;
     let dy = end.1 - start.1;
-    let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    // Cap the stamping loop so a degenerate segment can never hang the render.
+    let steps = (dx.abs().max(dy.abs()).ceil() as i64).clamp(1, 16_384) as i32;
     let half = thickness * 0.5;
     for step in 0..=steps {
         let t = step as f32 / steps as f32;
@@ -566,13 +622,19 @@ fn draw_dashed_line(
     let dx = end.0 - start.0;
     let dy = end.1 - start.1;
     let length = (dx * dx + dy * dy).sqrt();
-    if length < 0.5 {
+    if !length.is_finite() || !thickness.is_finite() || length < 0.5 {
         return;
     }
     let dash = 5.0f32;
     let gap = 4.0f32;
     let mut travelled = 0.0f32;
+    // Bound the dash loop even for a pathological (huge) segment.
+    let mut dashes = 0;
     while travelled < length {
+        if dashes >= 100_000 {
+            break;
+        }
+        dashes += 1;
         let dash_end = (travelled + dash).min(length);
         let t0 = travelled / length;
         let t1 = dash_end / length;

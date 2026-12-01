@@ -481,6 +481,9 @@ fn layout_graph(
 
     // --- barycenter ordering within layers ------------------------------
     let mut layer_pos = vec![0usize; count];
+    // Indexing is intentional: the barycenter pass reads earlier layers while
+    // mutating the current one (`split_at_mut` would only obscure the code).
+    #[allow(clippy::needless_range_loop)]
     for layer in 0..layer_count {
         if layer > 0 {
             let mut keys = vec![0.0f32; count];
@@ -488,11 +491,7 @@ fn layout_graph(
                 let mut sum = 0.0f32;
                 let mut weight = 0usize;
                 for edge in edges {
-                    if edge.to == node
-                        && edge.from < count
-                        && rank[edge.from] < layer
-                        && layers[rank[edge.from]].contains(&edge.from)
-                    {
+                    if edge.to == node && edge.from < count && rank[edge.from] < layer {
                         sum += layer_pos[edge.from] as f32;
                         weight += 1;
                     }
@@ -934,13 +933,21 @@ fn layout_sequence(chart: &SequenceDiagram, m: &dyn TextMeasurer, font: f32) -> 
                 };
                 let to = centers.get(note.to).copied().unwrap_or(from);
                 let (left, right) = match note.position {
-                    NotePosition::Over => (
-                        from - widths[note.from] * 0.5,
-                        to + widths[note.to.min(widths.len() - 1)] * 0.5,
-                    ),
+                    NotePosition::Over => {
+                        let last = widths.len() - 1;
+                        let from_index = note.from.min(last);
+                        let to_index = note.to.min(last);
+                        (
+                            (from - widths[from_index] * 0.5).min(to - widths[to_index] * 0.5),
+                            (from + widths[from_index] * 0.5).max(to + widths[to_index] * 0.5),
+                        )
+                    }
                     NotePosition::Left => {
                         let width = 170.0;
-                        (from - 12.0 - width, from - 12.0)
+                        // The first participant can sit near x = 0; clamp so a
+                        // left note never starts off-canvas.
+                        let left = (from - 12.0 - width).max(PAD);
+                        (left, left + width)
                     }
                     NotePosition::Right => (from + 12.0, from + 12.0 + 170.0),
                 };
@@ -1028,9 +1035,11 @@ fn layout_sequence(chart: &SequenceDiagram, m: &dyn TextMeasurer, font: f32) -> 
         }
         used_bottom = y;
     }
-    // Close any unbalanced group so a missing `end` does not hide its frame.
-    if let Some((kind, label, start, _)) = frames.pop() {
+    // Close any unbalanced groups so a missing `end` does not hide their
+    // frames (nested groups can all be unbalanced at once).
+    while let Some((kind, label, start, _)) = frames.pop() {
         let _ = (kind, label);
+        group_depth = group_depth.saturating_sub(1);
         layout.groups.push(LayoutGroup {
             rect: RectF::new(
                 frame_left,
@@ -1482,6 +1491,10 @@ fn border_point(rect: RectF, dx: f32, dy: f32) -> PointF {
 // Gantt chart
 // ---------------------------------------------------------------------------
 
+/// Absolute upper bound on the gantt time axis (100 years). Keeps the guide
+/// loop and bar geometry finite no matter what durations the source contains.
+const MAX_GANTT_DAYS: f32 = 36_500.0;
+
 fn layout_gantt(chart: &GanttChart, m: &dyn TextMeasurer, font: f32) -> DiagramLayout {
     let mut layout = DiagramLayout::default();
     let title_size = font * 1.1;
@@ -1526,11 +1539,26 @@ fn layout_gantt(chart: &GanttChart, m: &dyn TextMeasurer, font: f32) -> DiagramL
         .map(|task| task.start_day + task.duration_days)
         .fold(0.0f32, f32::max)
         .max(1.0);
+    // Never let a hostile duration/date blow up the axis (100 years max), and
+    // keep the guide loop bounded even if a value is not finite.
+    let total_days = if total_days.is_finite() {
+        total_days.min(MAX_GANTT_DAYS)
+    } else {
+        MAX_GANTT_DAYS
+    };
     let row_height = 24.0f32;
     let section_height = 27.0f32;
     let mut y = title_height + PAD;
     let top = y;
     let mut current_section: Option<usize> = None;
+    // At most ~500 guides: widen the step instead of drawing thousands of
+    // lines (weekly guides are kept for normal charts).
+    let guide_step = (total_days / 500.0).ceil().max(7.0);
+    let guide_step = if guide_step.is_finite() {
+        guide_step
+    } else {
+        7.0
+    };
 
     for (row_index, task) in chart.tasks.iter().enumerate() {
         if task.section != current_section {
@@ -1560,8 +1588,18 @@ fn layout_gantt(chart: &GanttChart, m: &dyn TextMeasurer, font: f32) -> DiagramL
             }
             current_section = task.section;
         }
-        let bar_x = PAD + label_width + 12.0 + task.start_day * day_width;
-        let bar_w = (task.duration_days * day_width).max(6.0);
+        let start_day = if task.start_day.is_finite() {
+            task.start_day.clamp(0.0, MAX_GANTT_DAYS)
+        } else {
+            0.0
+        };
+        let duration = if task.duration_days.is_finite() {
+            task.duration_days.clamp(0.1, MAX_GANTT_DAYS)
+        } else {
+            MAX_GANTT_DAYS
+        };
+        let bar_x = PAD + label_width + 12.0 + start_day * day_width;
+        let bar_w = (duration * day_width).max(6.0);
         layout.bars.push(GanttBar {
             rect: RectF::new(bar_x, y + 5.0, bar_w, 14.0),
             color: row_index,
@@ -1577,10 +1615,11 @@ fn layout_gantt(chart: &GanttChart, m: &dyn TextMeasurer, font: f32) -> DiagramL
         y += row_height;
     }
 
-    // Weekly guides across the chart area.
+    // Weekly (or wider) guides across the chart area, hard-capped.
     let grid_right = PAD + label_width + 12.0 + total_days * day_width;
     let mut day = 0.0f32;
-    while day <= total_days {
+    let mut guides = 0usize;
+    while day <= total_days && guides < 500 {
         let x = PAD + label_width + 12.0 + day * day_width;
         layout.guides.push(LayoutEdge {
             points: vec![PointF::new(x, top), PointF::new(x, y)],
@@ -1588,7 +1627,8 @@ fn layout_gantt(chart: &GanttChart, m: &dyn TextMeasurer, font: f32) -> DiagramL
             thick: false,
             arrow: false,
         });
-        day += 7.0;
+        day += guide_step;
+        guides += 1;
     }
     layout.width = grid_right + PAD;
     layout.height = y + PAD;
@@ -1799,6 +1839,44 @@ mod tests {
         assert!(layout.width >= 0.0 && layout.height >= 0.0);
         let layout = laid("gantt\ntitle タイトル\n");
         assert!(layout.texts.iter().any(|text| text.text == "タイトル"));
+    }
+
+    #[test]
+    fn huge_gantt_durations_and_dates_are_bounded() {
+        // A huge duration and an out-of-range date must not panic, hang or
+        // allocate an unbounded number of guides.
+        let layout = laid("gantt\n task :a, 2024-01-01, 999999999999d\n");
+        assert!(layout.width.is_finite() && layout.height.is_finite());
+        assert!(layout.guides.len() <= 500, "{} guides", layout.guides.len());
+        assert!(layout.width < 2_000_000.0);
+
+        // 1e30d is not a duration this parser understands: it is skipped.
+        let layout = laid("gantt\n task :a, 2024-01-01, 1e30d\n");
+        assert!(layout.bars.is_empty());
+        assert!(layout.width.is_finite() && layout.height.is_finite());
+
+        // Year 999999999 is outside the supported range.
+        let layout = laid("gantt\n task :a, 999999999-01-01, 5d\n");
+        assert!(layout.width.is_finite() && layout.height.is_finite());
+    }
+
+    #[test]
+    fn sequence_notes_do_not_escape_the_canvas() {
+        let layout = laid(
+            "sequenceDiagram\nparticipant A\nparticipant B\nNote over B,A: both\nNote left of A: left\n",
+        );
+        for group in &layout.groups {
+            assert!(group.rect.x >= 0.0, "note starts off-canvas");
+            assert!(group.rect.w > 0.0);
+        }
+        assert!(layout.width.is_finite() && layout.height.is_finite());
+    }
+
+    #[test]
+    fn unbalanced_sequence_groups_are_all_closed() {
+        let layout = laid("sequenceDiagram\nparticipant A\nloop one\nloop two\nA->>A: x\n");
+        // Two `loop` frames were opened and never closed: both are closed now.
+        assert_eq!(layout.groups.len(), 2);
     }
 
     #[test]
