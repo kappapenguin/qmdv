@@ -8,23 +8,23 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use qmdv_core::lines::LineSource;
 use qmdv_core::links::{classify_link, LinkTarget};
 use qmdv_core::search::{text_index, SearchState, TextIndex};
 use qmdv_core::tabs::{TabId, TabKind, TabSet};
-use qmdv_core::tree::TreeState;
+use qmdv_core::tree::{path_key as normalize_path_key, TreeState};
 use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_FULL_FILE_BYTES};
 use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
 use qmdv_render::sidebar::{draw_outline, draw_sidebar, outline_row_at, OutlineRow, SidebarStyle};
 use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
 use qmdv_render::{
-    fill_area, CodeFrame, DecodedImage, Fonts, Frame, Highlights, ImageKey, MediaContext, Rect,
-    Renderer, Selection, SharedImages, Theme, TAB_WIDTH,
+    fill_area, CodeFrame, DecodeScheduler, DecodedImage, Fonts, Frame, Highlights, ImageKey,
+    ImageRequest, MediaContext, Rect, Renderer, Selection, SharedImages, Theme, TAB_WIDTH,
 };
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
@@ -151,7 +151,7 @@ fn main() {
 
 fn read_text(path: &Path) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
-    Ok(LineSource::from_bytes_owned(bytes).into_text())
+    Ok(qmdv_core::lines::decode_utf8(bytes))
 }
 
 fn canonical_path(path: &Path) -> PathBuf {
@@ -166,32 +166,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => normalize_path_key(&a) == normalize_path_key(&b),
         _ => false,
     }
-}
-
-/// Filesystem-independent path identity key.
-///
-/// On Windows this strips the `\\?\` / `\\?\UNC\` verbatim prefixes, unifies
-/// separators to `\` and lowercases ASCII so a canonical tab path and a
-/// `notify` event path compare equal without any `canonicalize` syscall.
-#[cfg(windows)]
-fn normalize_path_key(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let rest = raw
-        .strip_prefix(r"\\?\UNC\")
-        .map(|rest| format!(r"\\{rest}"))
-        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
-        .unwrap_or_else(|| raw.into_owned());
-    let mut key = String::with_capacity(rest.len());
-    for ch in rest.chars() {
-        key.push(if ch == '/' { '\\' } else { ch });
-    }
-    key.make_ascii_lowercase();
-    key
-}
-
-#[cfg(not(windows))]
-fn normalize_path_key(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
 }
 
 /// Convert a vertical wheel delta into a sidebar scroll amount.
@@ -349,8 +323,13 @@ impl SearchUi {
         let line = block_text.get(line_start..line_end)?;
         let start = relative - line_start;
         let end = (start + (range.end - range.start)).min(line.len());
+        let line_index = block_text[..line_start]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count();
         Some(qmdv_render::CurrentMatch {
             block,
+            line_index: Some(line_index),
             line,
             range: start..end,
         })
@@ -736,9 +715,10 @@ impl WindowState {
             return false;
         }
         if let Some(renderer) = self.renderers.get_mut(&id) {
-            // Open/closed changes the block height; drop measurements so the
-            // scroll extent is recomputed exactly.
-            renderer.reset();
+            // Open/closed changes the block heights; drop the measurements and
+            // snapshot, but keep the code-block highlight cache (token colors
+            // do not depend on the disclosure state).
+            renderer.clear_layout();
         }
         self.clear_selection();
         self.clamp_scroll();
@@ -747,6 +727,9 @@ impl WindowState {
 
     /// Point every tab's renderer at its document directory and the shared
     /// image cache. Called when a window is created or a tab is (re)loaded.
+    ///
+    /// `Renderer::set_media` is a no-op when the context is unchanged, so this
+    /// never discards the other tabs' measured heights or snapshots.
     fn sync_media(&mut self, images: &SharedImages) {
         for tab in self.tabs.tabs() {
             let Some(renderer) = self.renderers.get_mut(&tab.id) else {
@@ -799,15 +782,18 @@ impl WindowState {
         self.clamp_scroll();
     }
 
-    /// Drop the per-line layout snapshot of tabs that are not visible. The
-    /// measured height cache is kept, so re-activating a tab is still cheap.
+    /// Drop the per-line layout snapshot *and* the code-block highlight cache
+    /// of tabs that are not visible. The measured height cache is kept, so
+    /// re-activating a tab is still cheap; its code highlighter is rebuilt on
+    /// the next activation.
     fn release_inactive_snapshots(&mut self) {
         let active = self.tabs.active_id();
         for (id, renderer) in self.renderers.iter_mut() {
             if Some(*id) != active {
-                renderer.clear_snapshot();
+                renderer.release_inactive();
             }
         }
+        self.code_highlights.retain(|tab, _| Some(*tab) == active);
     }
 
     fn total_height_current(&mut self) -> f32 {
@@ -1020,16 +1006,22 @@ impl WindowState {
             .tab(tab_id)
             .is_some_and(|tab| tab.kind == TabKind::Code);
         let top = if is_code {
-            // Code search offsets map directly to logical lines.
-            let line = self
-                .tabs
-                .tab(tab_id)
-                .and_then(|tab| tab.code.as_ref())
-                .map(|code| code.line_of_offset(range.start).saturating_sub(1))
-                .unwrap_or(0);
-            self.renderers
-                .get(&tab_id)
-                .and_then(|renderer| renderer.code_line_top(line))
+            // Code search offsets map directly to logical lines. The code
+            // metrics may not be prepared yet (first search before a frame),
+            // so prepare them from the current width first.
+            let code = self.tabs.tab(tab_id).and_then(|tab| tab.code.clone());
+            let wrap = self.tabs.tab(tab_id).map(|tab| tab.wrap).unwrap_or(true);
+            let width = self.content_size().0;
+            match code {
+                Some(code) => {
+                    let line = code.line_of_offset(range.start).saturating_sub(1);
+                    self.renderers.get_mut(&tab_id).and_then(|renderer| {
+                        renderer.code_total_height(&code, width, &self.theme, wrap);
+                        renderer.code_line_top(line)
+                    })
+                }
+                None => None,
+            }
         } else {
             let Some(block_index) = self
                 .search
@@ -1484,6 +1476,10 @@ struct App {
     pending_highlights: HashSet<(WindowId, TabId, u64, bool)>,
     /// Process-wide decoded-image cache (10 MB LRU) shared by all windows.
     images: SharedImages,
+    /// One queue per image-decode worker (bounded concurrency).
+    image_senders: Vec<mpsc::Sender<ImageRequest>>,
+    /// Round-robin assignment of decode jobs to the worker lanes.
+    image_scheduler: DecodeScheduler,
 }
 
 impl App {
@@ -1493,6 +1489,7 @@ impl App {
         started: Instant,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
+        let image_senders = Self::spawn_image_workers(&proxy);
         Self {
             windows: HashMap::new(),
             fonts: Fonts::new(),
@@ -1512,6 +1509,8 @@ impl App {
             highlight_ready: false,
             pending_highlights: HashSet::new(),
             images: SharedImages::default(),
+            image_senders,
+            image_scheduler: DecodeScheduler::default(),
         }
     }
 
@@ -1582,7 +1581,36 @@ impl App {
         });
     }
 
-    /// Spawn worker decodes for images discovered by the last render pass.
+    /// Spawn the bounded image-decode workers (at most
+    /// [`qmdv_render::MAX_DECODE_CONCURRENCY`] decodes run at a time).
+    ///
+    /// Each worker owns its queue; the UI thread round-robins requests to them.
+    /// The threads exit when the senders are dropped with the `App`.
+    fn spawn_image_workers(proxy: &EventLoopProxy<UserEvent>) -> Vec<mpsc::Sender<ImageRequest>> {
+        let lanes = qmdv_render::MAX_DECODE_CONCURRENCY.max(1);
+        let mut senders = Vec::with_capacity(lanes);
+        for _ in 0..lanes {
+            let (sender, receiver) = mpsc::channel::<ImageRequest>();
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    let result = qmdv_render::decode_image(&request);
+                    let _ = proxy.send_event(UserEvent::ImageReady {
+                        key: request.key,
+                        result,
+                    });
+                }
+            });
+            senders.push(sender);
+        }
+        senders
+    }
+
+    /// Queue worker decodes for images discovered by the last render pass.
+    ///
+    /// Jobs are distributed across the fixed worker lanes instead of spawning
+    /// one unbounded thread per image, so a document with hundreds of images
+    /// can never start hundreds of simultaneous decodes.
     fn schedule_image_decodes(&mut self, window_id: WindowId) {
         let requests = self
             .windows
@@ -1596,14 +1624,10 @@ impl App {
             })
             .unwrap_or_default();
         for request in requests {
-            let proxy = self.proxy.clone();
-            std::thread::spawn(move || {
-                let result = qmdv_render::decode_image(&request);
-                let _ = proxy.send_event(UserEvent::ImageReady {
-                    key: request.key,
-                    result,
-                });
-            });
+            let lane = self.image_scheduler.lane();
+            if let Some(sender) = self.image_senders.get(lane) {
+                let _ = sender.send(request);
+            }
         }
     }
 
@@ -1624,6 +1648,11 @@ impl App {
             || tab.path != ready.path
             || state.dark != dark
         {
+            return;
+        }
+        // Inactive tabs keep no highlight assets: drop the finished job and let
+        // activation schedule a fresh one (see `release_inactive_snapshots`).
+        if state.tabs.active_id() != Some(ready.tab) {
             return;
         }
         state.code_highlights.insert(ready.tab, ready.job);

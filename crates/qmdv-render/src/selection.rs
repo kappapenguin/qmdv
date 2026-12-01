@@ -53,10 +53,14 @@ impl Selection {
 ///
 /// `line` is the projected text line (inside the top-level block) that contains
 /// the match and `range` is the match's byte range within `line`. Layout lines
-/// carry their top-level block index so only the matching block is considered.
+/// carry their top-level block index so only the matching block is considered;
+/// code rows additionally carry their logical row (`line_index`) so the same
+/// text on another row is never highlighted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentMatch<'a> {
     pub block: usize,
+    /// 0-based index of `line` inside the block's projected text.
+    pub line_index: Option<usize>,
     pub line: &'a str,
     pub range: Range<usize>,
 }
@@ -74,20 +78,55 @@ pub struct Highlights<'a> {
     pub current: Option<CurrentMatch<'a>>,
 }
 
+/// Index of the line under document-space `(x, y)`.
+///
+/// Tables place one `Line` per cell at the same Y band, so the Y axis alone is
+/// not enough: when a line carries an [`Line::x_range`] (a table cell box), the
+/// point must fall inside it. Otherwise the closest cell horizontally wins, then
+/// the first line in the band, then the usual vertical clamp.
+fn line_at(lines: &[Line], x: f32, y: f32) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut fallback: Option<usize> = None;
+    let mut nearest: Option<(usize, f32)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if y < line.y || y >= line.y + line.height {
+            continue;
+        }
+        fallback.get_or_insert(index);
+        let Some((left, right)) = line.x_range else {
+            continue;
+        };
+        if x >= left && x < right {
+            return Some(index);
+        }
+        let distance = if x < left { left - x } else { x - right };
+        if nearest.map_or(true, |(_, best)| distance < best) {
+            nearest = Some((index, distance));
+        }
+    }
+    if let Some((index, _)) = nearest {
+        return Some(index);
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+    // Points past the end clamp to the last line.
+    Some(
+        lines
+            .iter()
+            .position(|line| y < line.y + line.height)
+            .unwrap_or(lines.len() - 1),
+    )
+}
+
 /// Find the caret position closest to document-space `(x, y)`.
 ///
 /// `lines` are in document coordinates; callers translate device coordinates
 /// with the renderer snapshot origin and scroll offset.
 pub fn hit_test(lines: &[Line], x: f32, y: f32) -> Option<TextPos> {
-    if lines.is_empty() {
-        return None;
-    }
-    // Lines are ordered by `y`; pick the first one whose bottom is below the
-    // pointer. Points past the end clamp to the last line.
-    let line_index = lines
-        .iter()
-        .position(|line| y < line.y + line.height)
-        .unwrap_or(lines.len() - 1);
+    let line_index = line_at(lines, x, y)?;
     let line = &lines[line_index];
     if line.fragments.is_empty() {
         return Some(TextPos {
@@ -150,13 +189,7 @@ fn snap_boundary(text: &str, mut byte: usize) -> usize {
 
 /// Destination URL of the link fragment under document-space `(x, y)`.
 pub fn link_at(lines: &[Line], x: f32, y: f32) -> Option<&str> {
-    if lines.is_empty() {
-        return None;
-    }
-    let line_index = lines
-        .iter()
-        .position(|line| y < line.y + line.height)
-        .unwrap_or(lines.len() - 1);
+    let line_index = line_at(lines, x, y)?;
     let line = &lines[line_index];
     for fragment in &line.fragments {
         let Some(url) = fragment.link.as_deref() else {
@@ -416,5 +449,79 @@ mod tests {
     #[test]
     fn hit_test_outside_lines_returns_none() {
         assert!(hit_test(&[], 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn selecting_a_second_table_column_uses_the_cell_box() {
+        let Some((_fonts, lines)) = lines_for("| a | b |\n| - | - |\n| left | right |\n") else {
+            return;
+        };
+        let cell_line = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text == "right"))
+            .expect("second-column cell");
+        let line = &lines[cell_line];
+        // The right column's hit box must contain the point even though the
+        // first column's line shares the same Y band.
+        let (left, right) = line.x_range.expect("table cell box");
+        assert!(right > left);
+        let x = (left + right) * 0.5;
+        let pos = hit_test(&lines, x, line.y + 2.0).expect("hit");
+        assert_eq!(pos.line, cell_line, "hit test picked another column");
+        let fragment = &line.fragments[0];
+        let selection = Selection::new(
+            TextPos {
+                line: cell_line,
+                frag: 0,
+                byte: 0,
+            },
+            TextPos {
+                line: cell_line,
+                frag: 0,
+                byte: fragment.text.len(),
+            },
+        );
+        assert_eq!(text_for(&lines, &selection), "right");
+
+        // A point inside the first column still selects that column.
+        let first = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text == "left"))
+            .expect("first-column cell");
+        let (first_left, first_right) = lines[first].x_range.expect("box");
+        let pos = hit_test(
+            &lines,
+            (first_left + first_right) * 0.5,
+            lines[first].y + 2.0,
+        )
+        .expect("hit");
+        assert_eq!(pos.line, first);
+    }
+
+    #[test]
+    fn links_in_the_second_table_column_resolve() {
+        let Some((_fonts, lines)) =
+            lines_for("| a | b |\n| - | - |\n| plain | [second](https://example.com/second) |\n")
+        else {
+            return;
+        };
+        let cell_line = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.link.is_some()))
+            .expect("link cell");
+        let line = &lines[cell_line];
+        let fragment = line
+            .fragments
+            .iter()
+            .find(|f| f.link.is_some())
+            .expect("link fragment");
+        let glyph = fragment.glyphs.first().expect("glyph");
+        assert_eq!(
+            link_at(&lines, glyph.x as f32 + 1.0, line.y + 2.0),
+            Some("https://example.com/second")
+        );
+        // A point in the first column (same Y band) is not the link.
+        let (left, _) = line.x_range.expect("box");
+        assert_eq!(link_at(&lines, left - 30.0, line.y + 2.0), None);
     }
 }

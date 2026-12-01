@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 3.5a（Phase 3 レビュー Critical 5 件の修正）完了 → Phase 3.5b（Major: メモリ・テーブル・検索ハイライト）待ち**
+- 現在フェーズ: **Phase 3.5b（Phase 3 レビュー Major 4 件 + 関連 Minor の修正）完了 → Phase 4（LaTeX 数式 + Mermaid 図）待ち**
 
 ## 全体進捗チェックリスト
 
@@ -21,7 +21,7 @@
 - [x] Phase 3b-1: GFM フル対応（テーブル整列・タスクリスト・脚注・GitHub Alerts・見出しアンカー/リンク遷移・TOC アウトライン・インラインコード背景）
 - [x] Phase 3b-2: HTML タグ表示の GitHub 互換化 + 画像の非同期デコード（共通 LRU 10MB）
 - [x] Phase 3.5a: Phase 3 レビュー Critical 5 件の修正（details 整合・危険スキーム拒否・syntect 改行・HTML 深さ/void・ハイライトキー衝突）
-- [ ] Phase 3.5b: Phase 3 レビュー Major（メモリ・テーブル・検索ハイライト）
+- [x] Phase 3.5b: Phase 3 レビュー Major（メモリ・テーブル・検索ハイライト）
 - [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
@@ -113,11 +113,20 @@
   - C-5: Markdown コードブロックのハイライトキャッシュキーをトップレベル番号から `block.id` に変更し、`text_len` に加えて内容ハッシュ（`DefaultHasher`）で照合。同一リスト/引用内の同言語・同長ブロックが混線しない回帰テストを追加。
   - テスト **194 件 → 206 件**（core 107 / render 78 / highlight 12 / app 7 / 他 2）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 55.4〜67.9ms / 26.5MB、sample3.md 47.1〜54.6ms / 26.9MB、sample4.md 47.1〜68.3ms / 25.2MB。`qmdv fixtures/sample4.md` の 3 秒生存を確認。
 
+- 2026-12-01: **Phase 3.5b 完了（Phase 3 レビュー Major 4 件 + 関連 Minor の修正）**。詳細は「レビュー指摘事項」参照。
+  - M-1（メモリ）: `MAX_FULL_FILE_BYTES` 2MiB→**512KiB**、Markdown コードブロックの全行 span 上限 256KiB→**128KiB**・ハイライト対象上限 2MiB→**512KiB**（チェックポイント方式は 16MiB まで維持）。非アクティブタブ切替時に `Renderer::release_inactive()` で snapshot + `code_styles` を解放し、`code_highlights` もアクティブ以外を破棄（再表示時に再構築）。画像デコードは **2 ワーカーレーン固定**（`DecodeScheduler` でラウンドロビン、`std::thread::spawn` の無制限生成を廃止）。`image::Limits`（max_alloc 128MB / 幅高 20000）＋ヘッダ probe での画素数・ピーク割当検証（24MP RGB は 96MB 未満、16bit RGBA 24MP は事前拒否）。RGB は **リサイズ後に RGBA 変換**して二重保持を回避。SVG は外部 `<image href>` を一切解決しない `usvg::Options` に変更、ラスタ上限と BOM 除去、un-premultiply を `pixmap.take()` でインプレース化。`SharedImages` は pending/cache/failure/dimensions を単一 Mutex に統合し、寸法・失敗キャッシュを 256 件上限、メタデータ照会を 1 秒 TTL でキャッシュ。`ImageCache` のキーを **`MediaKey { Image, Math, Mermaid }`** に汎用化（Phase 4 用 API 形状のみ）。
+  - M-2（テーブル）: `Line::x_range`（セル矩形）を追加し、`hit_test` / `link_at` が同一 Y 帯の複数 Line から x を含むセルを選択。下罫線は行ごとに `row_bottom` で必ず 1 回描画し、全セル空の行も空 Line キャリアで背景・グリッド・罫線を描く。2 列目選択/リンク、折り返し混在行の罫線、空セル行の回帰テストを追加。
+  - M-3（コード検索）: `draw_highlights` を **行単位の連結テキスト**で検索し、一致範囲を Fragment へ分配（`fn main` のトークン跨ぎを検出）。`Line::source_row` と `CurrentMatch::line_index` で現在一致を一意な行に限定し、同一テキストの別行への重複描画を解消。Markdown コードブロックも同様。
+  - M-4（HTML）: `close_leaf` で未閉じインライン HTML を自動クローズし、ブロックを越境させない。`html::matching_close`（深さカウント、自己閉じ/void 考慮）を追加し、`details_start` / `Wrapper` / `Heading` が対応する閉じタグを採用。summary の範囲検証（`token.start >= details.end`、閉じタグが content_end 以内）を追加。
+  - Minor: `<details>` マーカー色を先頭行の先頭 Fragment のみに限定 / コードビューの `GUTTER_GAP` を snapshot origin と描画原点の両方へ反映 / 画像の `<p align>`・`<center>` を `layout_image` へ反映 / `toggle_details` は `clear_layout()`（heights+snapshot のみ）/ `sync_media` は同一コンテキストなら no-op / `<sup>`・`<sub>` ネスト時の両フラグ復元 / `decode_entities` の `;` 探索を 16 バイト上限 / コード読込の `LineSource` 構築を 1 回に（`qmdv_core::lines::decode_utf8`）/ `normalize_path_key` を `tree::path_key` に統一 / `scroll_to_match` で `code_metrics` を事前準備 / `spans_for_range` のクランプ確認。外部リンクは C-2 の `open::that_detached` を維持。
+  - テスト **206 件 → 230 件**（core 113 / render 94 / highlight 14 / app 7 / 他 2）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 78.3〜85.9ms / 26.5MB、sample3.md 73.6〜80.7ms / 26.9MB、sample4.md 59.5〜71.3ms / 25.2MB。`fixtures/sample4.md` は起動 4 秒後（画像デコード後）WS 27.3MB・5 秒生存を確認。442KiB のコード（全行 span の上限近傍）で WS 39.0MB、1.05MB のコード（チェックポイント）で WS 35.6MB。
+
 ## 次に着手すべきタスク（優先順）
 
 1. **Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）**（担当: `general` + Flash）
-   - 数式・Mermaid のラスタ結果は **Phase 3b-2 の `SharedImages` と同じ LRU を共有**すること（`ImageCache` は汎用のバイト数 LRU。キーだけ画像用なので、Phase 4 で `MathKey` / `MermaidKey` を追加するか別 `ImageCache` を同じ上限で共有する設計にする）。10MB は画像 + 数式 + Mermaid の合算上限とする。
-   - 数式・Mermaid も非同期デコード + プレースホルダ高 = 最終表示高のパターンを踏襲する。
+   - 数式・Mermaid のラスタ結果は `SharedImages` の単一 10MB LRU を共有する。`qmdv_render::image_cache` のキーは **`MediaKey::Image | Math | Mermaid`** に汎用化済み（`MathKey` / `MermaidKey` は `source_hash` + 表示サイズ + `dark`）。`ImageCache::insert/get` を直接使い、画像用は `insert_image/get_image`。10MB は画像 + 数式 + Mermaid の合算上限。
+   - `SharedImages` の pending / failure / dimensions（256 件上限、メタデータ 1 秒 TTL）と同じ管理に数式/Mermaid を載せる場合は、キーを `MediaKey` へ広げる（現状は画像専用 API。Phase 4 で `MediaKey` 対応の pending に拡張する）。
+   - 数式・Mermaid も非同期デコード + プレースホルダ高 = 最終表示高のパターンを踏襲し、デコード並列は既存の 2 ワーカーレーンを共有する。
    - `Inline::RawHtml` / `BlockKind::RawHtml` とインライン HTML の扱い（Phase 3b-2）を再利用できる。
 2. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
@@ -163,8 +172,14 @@
 | 2026-12-01 | 48.55 / 28.90 / 35.55 | 93.24 / 55.36 / 67.92 | 26.49〜26.55 | fixtures/sample.md | Phase 3.5a ビルド直後 3 回（1 回目はコールド参考値） |
 | 2026-12-01 | 33.33 / 31.45 / 23.26 | 61.65 / 54.62 / 47.06 | 26.82〜26.93 | fixtures/sample3.md | Phase 3.5a 直後 3 回 |
 | 2026-12-01 | 38.64 / 41.83 / 25.46 | 75.63 / 68.26 / 47.07 | 25.15〜25.20 | fixtures/sample4.md | Phase 3.5a 直後 3 回（画像/HTML 含む） |
+| 2026-12-01 | 45.18 / 37.55 / 43.67 | 85.91 / 78.25 / 85.02 | 26.51〜26.54 | fixtures/sample.md | Phase 3.5b ビルド直後 3 回 |
+| 2026-12-01 | 41.92 / 37.34 / 47.75 | 78.65 / 73.61 / 80.72 | 26.82〜26.91 | fixtures/sample3.md | Phase 3.5b 直後 3 回 |
+| 2026-12-01 | 45.67 / 36.13 / 35.44 | 71.25 / 63.36 / 59.51 | 25.18〜25.20 | fixtures/sample4.md | Phase 3.5b 直後 3 回（画像/HTML 含む） |
+| 2026-12-01 | — | — | 27.30 (WS) / 10.93 (Private) | fixtures/sample4.md | Phase 3.5b 起動 4 秒後（画像デコード後）。5 秒生存も確認 |
+| 2026-12-01 | — | — | 39.0 (WS) / 23.4 (Private) | 442KiB / 6,000 行（一時生成） | 全行 span モードの上限近傍。起動 4 秒後 |
+| 2026-12-01 | — | — | 35.6 (WS) / 19.9 (Private) | 1.05MB / 16,000 行（一時生成） | チェックポイントモード。起動 4 秒後 |
 
-- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3.5a: sample.md 55.4〜93.2ms / 26.5MB、sample3.md 47.1〜61.7ms / 26.9MB、sample4.md 47.1〜75.6ms / 25.2MB。ビルド直後の 1 回目のみコールド参考値）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動してハイライトをロードした定常状態でも WS 38.6〜40.0MB（コード）/ 27.8MB（sample3.md）/ 27.1MB（sample4.md・画像デコード後）、上限 50MB 内。release ビルド直後のコールド実行ではフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因。3b-2 ビルド直後は sample.md で最大 123.8ms を観測、数回のウォーム後は 50〜80ms）。
+- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3.5b: sample.md 78.3〜85.9ms / 26.5MB、sample3.md 73.6〜80.7ms / 26.9MB、sample4.md 59.5〜71.3ms / 25.2MB。sample4 起動 4 秒後の WS 27.3MB）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動ではコード 442KiB 全行 span で WS 39.0MB、1.05MB チェックポイントで 35.6MB。release ビルド直後の 1 回目はフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
 
 ## 設計上の決定事項
@@ -176,23 +191,24 @@
 - 自動リロード: `notify::RecommendedWatcher` を 1 本だけ生成し、開いているファイルの親ディレクトリ（非再帰）を監視。イベントは `EventLoopProxy<UserEvent>` で UI スレッドへ送り、同一パスのイベントを 80ms デバウンスしてから再読込。ハッシュ比較で無変更を無視し、編集ソフトの一時ファイルリネーム対策として 250ms 間隔で最大 2 回リトライ。`ControlFlow::WaitUntil` は再読込待ちにのみ使用。読み込み成功時はアクティブファイルの親ディレクトリを再走査してツリーへ反映する。
 - タブバー UI: 幾何計算・ヒットテストは `qmdv-render::tabs`（フォント不要）、描画は `draw_tab_bar` が文書と同じグリフキャッシュを使用。本文は `Renderer::render_in(origin, clip)` でタブバー下に描画し、背景は描画側で全ピクセルを塗ってからタブバーを上書きする。
 - ディレクトリツリー: 論理状態は `qmdv-core::tree::TreeState`（遅延 `read_dir`・展開集合・選択・フラット行列）。描画は `qmdv-render::sidebar`。サイドバー幅は `WindowState` が保持し、150px〜ウィンドウ幅 60% にクランプ。スプリッタは 4px のドラッグ領域。
-- 検索: `qmdv-core::search` の `TextIndex`（表示テキスト投影＋トップレベルブロック span）と `SearchState` をウィンドウごとに保持するが、`TextIndex` は検索バーが開いている間 / `F3` 実行時のみ構築し、閉じた時・タブ切替時・リロード時には解放する（`Option<TextIndex>`）。検索バーは本文下部オーバーレイで、開いている間は本文の高さを減らす。一致ハイライトは各 `Fragment.text` を再検索して描画し、現在の一致だけ `Line.block` と投影行テキストから特定して別色で描く。次/前移動は一致オフセット→トップレベルブロック→`Renderer::block_top` でスクロール。IME は検索バー開閉時のみ有効。
+- 検索: `qmdv-core::search` の `TextIndex`（表示テキスト投影＋トップレベルブロック span）と `SearchState` をウィンドウごとに保持するが、`TextIndex` は検索バーが開いている間 / `F3` 実行時のみ構築し、閉じた時・タブ切替時・リロード時には解放する（`Option<TextIndex>`）。検索バーは本文下部オーバーレイで、開いている間は本文の高さを減らす。一致ハイライトは可視 Line の Fragment を連結した行テキストを再検索して描画（トークン跨ぎ対応）。現在の一致は `Line.block` と `CurrentMatch::line_index`（コード行は `Line.source_row`）で一意な行に限定して別色で描く。次/前移動は一致オフセット→トップレベルブロック→`Renderer::block_top` でスクロール。IME は検索バー開閉時のみ有効。
 - 選択: 選択位置は「表示行 index / fragment index / byte」。`Renderer` が直近レイアウトの `LayoutSnapshot` を保持し、`Glyph.byte` / `byte_end` と `Fragment.byte_range` からヒットテスト・テキスト抽出を行う。選択・検索ハイライトは `render_in_marked` でグリフ下にアルファブレンド。コピーは `arboard`（X11/Wayland の所有権維持のため `App` がハンドルを保持）。
 - テーマ / ズーム: 各 `WindowState` が `Theme`・`dark`・`manual_theme`・`zoom` を保持。初回は `Window::theme()`、以後 `WindowEvent::ThemeChanged` に追従（手動切替後は追従停止）。テーマ/ズーム変更時は全 Renderer を reset し、ズームは `theme.base_font_size` に掛けて `LayoutKey` 経由で高さキャッシュを自動無効化。スクロールは文書中央の比率でアンカー補正。
-- シンタックスハイライト（Phase 3a）: `qmdv-highlight` が `syntect` の SyntaxSet/ThemeSet を `OnceLock` で遅延ロード。起動パスには載せず、最初のテキストフレーム後にワーカースレッドでウォームアップする。コードタブのジョブは (WindowId, TabId, content_hash, path) で照合し、古い結果は破棄。RAM 上限: 2MiB 以下は全行 span、2MiB 超は 100 行ごとの ParseState/HighlightState チェックポイントのみ保持して可視範囲をオンデマンド計算、16MiB 超はプレーン表示。Markdown コードブロックは 256KiB 以下なら全行 span、2MiB 以下ならチェックポイント、超はプレーン。
+- シンタックスハイライト（Phase 3a / 3.5b）: `qmdv-highlight` が `syntect` の SyntaxSet/ThemeSet を `OnceLock` で遅延ロード。起動パスには載せず、最初のテキストフレーム後にワーカースレッドでウォームアップする。コードタブのジョブは (WindowId, TabId, content_hash, path) で照合し、古い結果は破棄（非アクティブタブの結果は破棄して再構築）。RAM 上限: **512KiB 以下は全行 span**、16MiB 以下は 100 行ごとの ParseState/HighlightState チェックポイントのみ保持して可視範囲をオンデマンド計算、16MiB 超はプレーン表示。Markdown コードブロックは **128KiB 以下なら全行 span**、512KiB 以下ならチェックポイント、超はプレーン。非アクティブタブ切替時に snapshot / `code_styles` / `code_highlights` を解放する。
 - コードビュー（Phase 3a）: `qmdv-render::code` が `LineSource` の可視行だけを `cosmic-text` でシェイプする。行高は幅・折り返し・フォントごとに `CodeMetrics` へキャッシュし、20000 行でも可視 80 行未満のシェイプで済む。行番号ガターは本文と別描画で固定（水平スクロールの影響を受けない）。`Fragment.text` / `Glyph.byte` はタブ展開後の論理行ローカル座標に統一し、選択・検索・コピーを既存基盤で処理する（タブはスペースとしてコピーされる）。折り返しは `Wrap::Glyph`、オフ時は `Wrap::None` + タブ別の水平オフセット。
 - GFM 拡張（Phase 3b-1）: テーブルはセルごとに `Line` を持たせ、`Fragment`/`Glyph` のバイト位置をセル内テキストとして既存の選択・検索基盤にそのまま載せる。背景・罫線・角丸は `Line.decorations`（document X、line 相対 Y）としてレイアウトが生成し、draw がグリフより先に塗る。列幅は「実測自然幅 + 列ごと最小幅」の純関数で決め、収まらなければ比例縮小 → セル内折り返し。脚注は AST で参照番号を参照順に確定し、定義を文書末尾の番号付きリストとして自動挿入する（レイアウト・検索・選択の特別扱いを不要にするため）。Alerts は背景 + 左バー + タイトル行で表現し、本文色は変えない。リンクは `Fragment.link` に URL を伝播し、`qmdv-core::links::classify_link` がアンカー / 相対ファイル / 外部 URL を純粋に分類、app がスクロール・タブオープン・`open` クレートへ振り分ける。
-- HTML / 画像（Phase 3b-2）: HTML は `qmdv-core::html` の手書きトークナイザで許可タグのみ解釈し、`<details>` はパース時に `BlockKind::Details` へ、開閉状態はタブの `Document` 内の `open` フィールドに保持する（クリック時は `toggle_details(id)` → `Renderer::reset()`）。details 本文はパース時に Markdown として再帰パース（深さ上限 3、ID は外側文書へ再採番）。画像はパス（文書ディレクトリ基準）→ ヘッダ probe で自然サイズ決定 → `SharedImages` の LRU を確認 → 未取得ならワーカースレッドでデコードし `EventLoopProxy` で再描画。キャッシュキーは `(path, mtime, 表示幅, 表示高)`。リモート URL は取得せず、`data:` URI は未対応プレースホルダ。`--bench-startup` は従来どおりテキスト初回フレームで終了するため、画像デコード後 RAM は通常起動の 4 秒後定常値で計測する。
+- HTML / 画像（Phase 3b-2 / 3.5b）: HTML は `qmdv-core::html` の手書きトークナイザで許可タグのみ解釈し、`<details>` はパース時に `BlockKind::Details` へ、開閉状態はタブの `Document` 内の `open` フィールドに保持する（クリック時は `toggle_details(id)` → `Renderer::clear_layout()`）。HTML ブロックの対応閉じタグはタグ深さで求める。details 本文はパース時に Markdown として再帰パース（深さ上限 3、ID は外側文書へ再採番）。画像はパス（文書ディレクトリ基準）→ ヘッダ probe で自然サイズ決定 → `SharedImages` の LRU を確認 → 未取得なら **2 ワーカーレーン**でデコードし `EventLoopProxy` で再描画。キャッシュキーは `MediaKey::Image((path, mtime, 表示幅, 表示高))` で、Phase 4 の `Math` / `Mermaid` と 10MB を共有する。デコードは `image::Limits` とヘッダ検証で 24MP / 128MB ピークを上限化し、SVG は外部リソースを読まない。リモート URL は取得せず、`data:` URI は未対応プレースホルダ。`--bench-startup` は従来どおりテキスト初回フレームで終了するため、画像デコード後 RAM は通常起動の 4 秒後定常値で計測する。
 
 ## 既知の課題・ブロッカー
 
-- **Phase 4 への引継ぎ**: 画像キャッシュは `qmdv-render::image_cache::ImageCache`（バイト数 LRU）として汎用化済みだが、`SharedImages` のキーは画像用 `ImageKey`。数式 / Mermaid を同じ 10MB 予算に含めるには、`ImageCache` を共有しつつキー型を共通化するか、同一上限を分割して別インスタンスにする設計判断が必要（`SharedImages` の pending/failed 管理も同様に共通化候補）。
+- **Phase 4 への引継ぎ**: `qmdv-render::image_cache::ImageCache` はバイト数 LRU のまま、キーを `MediaKey { Image(ImageKey), Math(MathKey), Mermaid(MermaidKey) }` に汎用化済み。`insert` / `get` は `MediaKey`、画像専用は `insert_image` / `get_image`。`MathKey` / `MermaidKey` は `source_hash` + `width` + `height` + `dark`。Phase 4 はこの LRU をそのまま共有し、`SharedImages` の pending/failure 管理を `MediaKey` へ広げるか、数式/Mermaid 用の小さな pending セットを追加する（`SharedImages` は現状 `ImageKey` 専用）。10MB は画像 + 数式 + Mermaid の合算上限。
 - **Phase 3b-2 の既知 TODO**:
   - `data:` URI 画像は未対応（プレースホルダ表示）。リモート画像は仕様どおり取得せずプレースホルダ（`http(s)` 以外のスキームも Remote 扱い）。
   - GIF は image クレートの先頭フレーム静止表示。アニメーション再生は未対応。
   - SVG は resvg の既定オプション（システムフォント未登録）でラスタライズするため、SVG 内テキストはフォントによっては描画されない。パーセント幅の SVG は viewBox からサイズを決める。
   - 画像は段落内のトップレベル `Inline::Image` のみブロック配置する（強調・リンク内にネストした画像は alt テキスト表示）。画像はズームに追従せず、ウィンドウ幅（コンテンツ幅）に応じて再デコードされる。
-  - 画像デコードは 1 リクエスト 1 スレッド。同時に多数の画像がある場合はスレッド数・キュー制限を Phase 5 で検討。巨大画像は 24MP 超 / LRU 上限（10MB）超でエラープレースホルダ。
+  - 画像デコードは Phase 3.5b で **2 ワーカーレーン固定**（`DecodeScheduler` のラウンドロビン、`MAX_DECODE_CONCURRENCY = 2`）。数百枚の画像でも同時デコードは 2 件まで。巨大画像はヘッダ段階で 24MP / 20000px / ピーク 128MB を超えると拒否し、LRU 上限（10MB）超もエラープレースホルダ。
+  - SVG の外部 `<image href>`（`file://` / UNC / URL / 相対パス）は Phase 3.5b で**一切読み込まない**（`usvg` の文字列リゾルバを拒否に置換）。`data:` URI の埋め込み画像は従来どおり usvg の既定デコーダで処理する。SVG のラスタライズ出力は 24MP を上限とする。
   - 画像の alt 断片は選択・検索対象として残るが、デコード完了後は描画しない（コピーすると alt が取れる）。
   - `<details>` 本文の深さ上限は 3。それより深いネストは本文が空になる（安全側）。details のアニメーション・ホバー強調はなし。
   - 未知の HTML ブロックタグ（`<table>` 等）は従来どおり生テキスト表示。`<p align>` 内の複数段落は最初の段落のみ summary/インライン化の対象（details summary も同様）。
@@ -297,7 +313,7 @@
 - `SwashCache` はフレーム数ベースのクリアのみ。エントリ/バイト上限付き LRU は Phase 5。
 - ツリーのファイル追加/削除は「アクティブファイルの親ディレクトリ再走査」のみ。全ツリーの自動監視は Phase 5。
 
-### Phase 3 レビュー（2026-12-01）→ **Phase 3.5a で Critical 5 件対応済み**
+### Phase 3 レビュー（2026-12-01）→ **Phase 3.5a で Critical 5 件 / Phase 3.5b で Major 4 件 + Minor 対応済み**
 
 **Critical（すべて ✅ 対応）**
 1. ✅ 未閉じ `<details>` / 迷子 `</details>` によるパニック（C-1）。`DetailsClose` はスタックトップが `Frame::Details` のときのみ pop。Quote/List/Item/Table/FootnoteDefinition の `TagEnd` 前に `close_unclosed_details()` を実行し、EOF では `flush_unclosed_frames()` で残フレームをブロック化。`expect`/`unreachable!` は `pop_frame()` + `debug_assert!` + 安全側早期 return に置換。回帰: `stray_details_close_tags_do_not_break_containers`（`> </details>` / `- </details>` / 引用・リスト内の迷子）、`unclosed_details_inside_containers_is_closed_safely`（引用・リスト・脚注内の未閉じ details。本文と details ブロックが残る）。
@@ -306,6 +322,24 @@
 4. ✅ HTML 再パース深さ制限バイパスと hidden インラインタグによる文書消失（C-4）。`Wrapper` 再帰を `depth + 1` に。`feed_inline_html` は void / 自己閉じタグで非表示にせず、hidden タグの閉じタグを同一トークン列内で走査して閉じ後を表示。ブロック側は `hidden_block_remainder()` で `</script>` 後のテキストを表示。回帰: `deeply_nested_div_wrappers_stop_at_the_depth_limit`（100 段 + 後続段落が残る）、`void_hidden_tags_do_not_hide_the_rest_of_the_paragraph`（meta/link/base/embed/自己閉じ script）、`hidden_tags_resume_text_after_their_close_tag`（`<script>x</script>y` の `y`）、`unclosed_hidden_tag_safely_hides_the_rest`、`hidden_block_remainder_keeps_text_after_the_close_tag`。
 5. ✅ Markdown コードブロックのハイライトキャッシュキー衝突（C-5）。キャッシュキーを `block.id` にし、`text_len` + 内容ハッシュ（`DefaultHasher`）で照合。回帰: `code_blocks_in_the_same_container_keep_distinct_highlight_sources`（引用内の同言語・同長ブロック 2 つを 2 フレーム描画し、両方の `Fragment.text` が正しいこと）。
 
-**Phase 3.5b へ（未対応・スコープ外）**
-- Phase 3 レビューの Major（メモリ・テーブル・検索ハイライト）は Phase 3.5b で対応する。本フェーズでは Critical 5 件のみ。
-- 深さ上限（`MAX_HTML_DEPTH=3`）を超える HTML ネストは仕様どおり安全側で空になる（後続の通常 Markdown は失われない）。
+**Phase 3 レビュー Major（Phase 3.5b で ✅ 対応）**
+1. ✅ 50MB RAM 超過リスク群（M-1）。`MAX_FULL_FILE_BYTES` 512KiB / Markdown コードブロック全行 span 128KiB・対象 512KiB。非アクティブタブは snapshot + `code_styles` + `code_highlights` を解放。画像デコードは 2 レーン固定（`DecodeScheduler`）。`image::Limits` + ヘッダ probe + ピーク割当検証、RGB はリサイズ後 RGBA 変換。SVG は外部リソース非解決・ラスタ上限・BOM 除去・`pixmap.take()` でインプレース un-premultiply。`SharedImages` は単一 Mutex + pending/cache 統合 + 256 件上限 + メタデータ 1 秒 TTL。`MediaKey` で LRU を汎用化。回帰: `oversized_headers_are_rejected_before_decoding`, `a_24mp_rgb_decode_peaks_below_the_memory_budget`, `decode_scheduler_never_uses_more_lanes_than_the_limit`, `dimension_and_failure_caches_are_bounded`, `svg_external_image_references_are_ignored`, `svg_raster_targets_are_bounded`, `duplicate_decode_requests_are_merged_while_pending`, `math_and_mermaid_rasters_share_the_same_budget`, `full_file_span_limit_stays_within_the_memory_budget`。
+2. ✅ テーブル 2 列目以降の選択/リンク不可・下罫線欠落（M-2）。`Line::x_range`（セル矩形）を追加し `hit_test`/`link_at` が x を含むセルを選ぶ。下罫線は `row_bottom` で行ごとに 1 回、全セル空行は空 Line キャリアで描画。回帰: `selecting_a_second_table_column_uses_the_cell_box`, `links_in_the_second_table_column_resolve`, `every_table_row_draws_its_bottom_border`, `fully_empty_table_rows_keep_their_band_and_separator`。
+3. ✅ コード検索のクロストークン不一致・現在一致の重複（M-3）。`draw_highlights` を行単位の連結テキスト検索に変更し Fragment へ分配。`Line::source_row` / `CurrentMatch::line_index` で現在一致を 1 行に限定。回帰: `query_matches_span_syntect_token_boundaries`, `current_match_highlights_only_the_matching_code_row`。
+4. ✅ 未閉じインライン HTML のブロック越境・ネスト details/div の誤対応（M-4）。`close_leaf` でインラインを自動クローズ。`html::matching_close` で深さ対応の閉じタグ検出 + 範囲検証。回帰: `unclosed_inline_html_is_closed_at_the_block_boundary`, `unclosed_inline_html_in_a_table_cell_does_not_escape_the_cell`, `nested_details_and_divs_keep_the_content_after_the_inner_close`, `nested_blocks_match_the_outer_close_tag`。
+
+**Phase 3 レビュー Minor（Phase 3.5b で ✅ 対応）**
+1. ✅ `<details>` マーカー色は先頭行の先頭 Fragment のみ（`layout_details`）。
+2. ✅ コードビューの `GUTTER_GAP` を `code_viewport` と snapshot origin の両方へ反映。
+3. ✅ 画像の `<p align>` / `<center>` を `layout_image` に渡して配置（回帰 `block_images_honour_the_paragraph_alignment`）。
+4. ✅ `toggle_details` は `Renderer::clear_layout()`（heights+snapshot のみ）。`sync_media` は同一コンテキストを no-op にし全タブの高さキャッシュを破棄しない。
+5. ✅ 外部リンクは C-2 の `open::that_detached` を確認・維持。
+6. ✅ `<sup>`/`<sub>` ネスト時のフラグ復元（回帰 `nested_sup_and_sub_restore_both_flags`）。
+7. ✅ `decode_entities` の `;` 探索を最大 16 バイトに制限（回帰 `entities_scan_is_bounded`）。
+8. ✅ コード読込の二重 `LineSource` 構築を解消（`qmdv_core::lines::decode_utf8`）。`normalize_path_key` は `qmdv_core::tree::path_key` を再利用。
+9. ✅ `scroll_to_match` で `code_metrics` を `code_total_height` により事前準備。`spans_for_range` の範囲クランプを確認（回帰 `span_ranges_are_clamped_to_the_source`）。
+10. ✅ 回帰テストを 24 件追加（テスト 206 → 230 件）。
+
+**残 TODO（Phase 4 以降）**
+- `SharedImages` の pending/failure は画像専用キーのまま。数式/Mermaid を同じ管理に載せる際に `MediaKey` へ拡張する。
+- 1 フレームの検索ハイライトで可視行ごとに連結 `String` を確保する。Phase 5 でスクラッチバッファ再利用を検討。

@@ -937,6 +937,13 @@ impl<'a> ParserState<'a> {
     }
 
     fn close_leaf(&mut self, offset: usize) {
+        // Inline HTML/Markdown left open inside a paragraph, heading or table
+        // cell must not swallow the following blocks. Close it here so a
+        // `<b>foo` in one paragraph cannot keep `bar` of the next block inside
+        // the same inline element (the text is kept in both cases).
+        while let Some(builder) = self.inline_stack.pop() {
+            self.finish_builder(builder, offset);
+        }
         let Some(leaf) = self.leaf.take() else {
             return;
         };
@@ -2479,5 +2486,92 @@ mod tests {
         let text = all_text(&doc.blocks);
         assert!(text.contains("before"), "content lost: {text:?}");
         assert!(!text.contains("alert"), "script body leaked: {text:?}");
+    }
+
+    #[test]
+    fn unclosed_inline_html_is_closed_at_the_block_boundary() {
+        // The `<b>` of the first paragraph must not swallow the second one.
+        let doc = parse("<b>foo\n\nbar\n");
+        let text = all_text(&doc.blocks);
+        assert!(text.contains("foo"), "first paragraph lost: {text:?}");
+        assert!(text.contains("bar"), "second paragraph lost: {text:?}");
+        let blocks = &doc.blocks;
+        assert_eq!(blocks.len(), 2, "inline HTML merged two blocks: {text:?}");
+        match &blocks[0].kind {
+            BlockKind::Paragraph { inlines, .. } => match &inlines[0] {
+                Inline::Strong(children) => assert_eq!(flatten_text(children), "foo"),
+                other => panic!("expected bold foo, got {other:?}"),
+            },
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+        match &blocks[1].kind {
+            BlockKind::Paragraph { inlines, .. } => match &inlines[0] {
+                Inline::Text(text) => assert_eq!(text, "bar"),
+                other => panic!("expected plain bar, got {other:?}"),
+            },
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unclosed_inline_html_in_a_table_cell_does_not_escape_the_cell() {
+        let doc = parse("| a | b |\n| - | - |\n| <b>x | y |\n\nafter\n");
+        let text = all_text(&doc.blocks);
+        assert!(text.contains('x'), "cell text lost: {text:?}");
+        assert!(text.contains('y'), "second cell lost: {text:?}");
+        assert!(text.contains("after"), "following paragraph lost: {text:?}");
+        // `after` is a separate paragraph block, not part of the table.
+        assert!(doc.blocks.iter().any(|block| matches!(
+            &block.kind,
+            BlockKind::Paragraph { inlines, .. }
+                if flatten_text(inlines).contains("after")
+        )));
+        // The bold run stops inside its cell: `y` stays plain.
+        let table = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Table { header, rows, .. } => Some((header, rows)),
+                _ => None,
+            })
+            .expect("table");
+        let body = &table.1[0];
+        assert_eq!(flatten_text(&body[0]), "x");
+        assert_eq!(flatten_text(&body[1]), "y");
+        assert!(matches!(body[0][0], Inline::Strong(_)));
+        assert!(matches!(body[1][0], Inline::Text(_)));
+    }
+
+    #[test]
+    fn nested_details_and_divs_keep_the_content_after_the_inner_close() {
+        // Both inner and outer details content must survive.
+        let doc = parse(
+            "<details>\n<summary>outer</summary>\n\n<details>\n<summary>inner</summary>\n\ninner body\n\n</details>\n\nouter tail\n\n</details>\n\nlast\n",
+        );
+        let text = all_text(&doc.blocks);
+        assert!(text.contains("outer"), "outer summary lost: {text:?}");
+        assert!(text.contains("inner body"), "inner body lost: {text:?}");
+        assert!(text.contains("outer tail"), "outer tail lost: {text:?}");
+        assert!(text.contains("last"), "text after details lost: {text:?}");
+        // Still one outer <details> block, and it is not cut at the inner close.
+        let outer = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Details { blocks, .. } => Some(blocks),
+                _ => None,
+            })
+            .expect("outer details");
+        assert!(has_details(outer), "nested details missing: {text:?}");
+
+        // Same for nested divs: the outer `</div>` must be matched by depth.
+        let doc = parse(
+            "<div align=\"center\">\nouter start\n\n<div>\ninner body\n</div>\n\nouter end\n</div>\n\nafter\n",
+        );
+        let text = all_text(&doc.blocks);
+        assert!(text.contains("outer start"), "outer start lost: {text:?}");
+        assert!(text.contains("inner body"), "inner body lost: {text:?}");
+        assert!(text.contains("outer end"), "outer end lost: {text:?}");
+        assert!(text.contains("after"), "following text lost: {text:?}");
     }
 }

@@ -34,8 +34,13 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 /// Number of lines between parse-state checkpoints for on-demand highlighting.
 pub const CHECKPOINT_INTERVAL: usize = 100;
 
-/// Upper bound on files that keep a full per-line span list (2 MiB).
-pub const MAX_FULL_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound on files that keep a full per-line span list (512 KiB).
+///
+/// Every line's spans are retained, so this limit directly bounds the resident
+/// highlight memory (a span list costs several times the source text). 2 MiB
+/// could exceed the whole 50 MB process budget once glyphs and snapshots are
+/// counted; 512 KiB keeps a full-file code tab comfortably under it.
+pub const MAX_FULL_FILE_BYTES: usize = 512 * 1024;
 
 /// Upper bound on files for which checkpoints are prepared (16 MiB). Beyond
 /// this the viewer falls back to plain text; walking hundreds of MB just to
@@ -690,6 +695,34 @@ mod tests {
             let actual = checkpointed.spans_for_range(&source, first, last);
             assert_eq!(actual, expected, "range {first}..{last}");
         }
+    }
+
+    #[test]
+    fn full_file_span_limit_stays_within_the_memory_budget() {
+        // Full per-line spans cost several times the source text; keep the
+        // threshold well below the 50 MB process budget.
+        assert_eq!(MAX_FULL_FILE_BYTES, 512 * 1024);
+        let text = "fn main() {}\n".repeat(MAX_FULL_FILE_BYTES / 14 + 2);
+        let source = LineSource::from_text(&text);
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("rust");
+        let full = highlighter.prepare(&source, syntax, false, true);
+        let checkpointed = highlighter.prepare(&source, syntax, false, false);
+        assert!(full.is_full());
+        assert!(!checkpointed.is_full());
+    }
+
+    #[test]
+    fn span_ranges_are_clamped_to_the_source() {
+        let source = LineSource::from_text("fn a() {}\nfn b() {}\n");
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("rust");
+        let job = highlighter.prepare(&source, syntax, false, true);
+        // Reversed and out-of-range requests clamp instead of panicking.
+        assert!(job.spans_for_range(&source, 5, 2).is_empty());
+        let rows = job.spans_for_range(&source, 1, 99);
+        assert_eq!(rows.len(), 1);
+        assert!(job.spans_for_line(&source, 99).is_empty());
     }
 
     #[test]

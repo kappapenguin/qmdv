@@ -5,8 +5,22 @@
 //! finishes), so headers are probed synchronously while the actual decode is
 //! handed to a worker thread. Remote URLs are never fetched; they render as a
 //! placeholder.
+//!
+//! # Memory and I/O guards
+//!
+//! * Decoding is limited by [`MAX_DECODE_CONCURRENCY`] worker lanes (the app
+//!   owns the threads; [`DecodeScheduler`] distributes requests).
+//! * Raster images are validated from the header before the pixel buffer is
+//!   allocated ([`MAX_SOURCE_PIXELS`], width/height and peak-allocation
+//!   limits). Decoding resizes before converting to RGBA where possible, so a
+//!   24 MP RGB image peaks below 128 MB instead of 168 MB.
+//! * SVG parsing never reads external resources (`<image href="file://…">`,
+//!   UNC paths or URLs are ignored) and the rasterization target is bounded.
+//! * Per-file metadata (`mtime`/size) and header probe results are cached, so
+//!   a redraw does not hit the filesystem once per image per frame.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
@@ -14,11 +28,33 @@ use std::time::UNIX_EPOCH;
 use qmdv_core::links::{classify_link, LinkTarget};
 
 use crate::image_cache::{DecodedImage, ImageCache, ImageKey, DEFAULT_IMAGE_CACHE_BYTES};
+use image::ImageDecoder as _;
 
-/// Largest bitmap we are willing to decode. 24 MP ≈ 96 MB RGBA; the decoded
-/// result is immediately resized to the display size, but this guard keeps a
-/// hostile/huge file from blowing the process memory budget.
-const MAX_SOURCE_PIXELS: u64 = 24_000_000;
+/// Largest bitmap we are willing to decode (24 MP). The decoded result is
+/// resized to the display size, but this guard keeps a hostile/huge file from
+/// blowing the process memory budget.
+pub const MAX_SOURCE_PIXELS: u64 = 24_000_000;
+
+/// Peak allocation budget for one decode (128 MB).
+pub const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Strict width/height limit for image headers.
+pub const MAX_IMAGE_DIMENSION: u32 = 20_000;
+
+/// Upper bound on the entries kept in the dimension/failure caches.
+pub const MAX_CACHE_ENTRIES: usize = 256;
+
+/// Upper bound on cached file identities (`path -> mtime/size`).
+pub const MAX_IDENTITY_ENTRIES: usize = 1024;
+
+/// How many image decodes may run at the same time.
+pub const MAX_DECODE_CONCURRENCY: usize = 2;
+
+/// Largest SVG source file that is parsed (raw bytes kept in memory).
+pub const MAX_SVG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Re-read file metadata at most once per second per path.
+const META_TTL_MS: u64 = 1_000;
 
 /// Where an image comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,11 +94,48 @@ pub fn resolve_source(url: &str, base_dir: &Path) -> ImageSource {
     }
 }
 
-/// One image decode job for the app's worker thread.
+/// One image decode job for the app's worker threads.
 #[derive(Debug, Clone)]
 pub struct ImageRequest {
     pub key: ImageKey,
     pub source: ImageSource,
+}
+
+/// Pure round-robin lane assignment for the bounded decode workers.
+///
+/// The app owns [`MAX_DECODE_CONCURRENCY`] worker threads, each with its own
+/// queue, and uses this to distribute requests. Keeping the policy here makes
+/// the concurrency bound unit-testable without spawning threads.
+#[derive(Debug, Clone)]
+pub struct DecodeScheduler {
+    lanes: usize,
+    next: usize,
+}
+
+impl Default for DecodeScheduler {
+    fn default() -> Self {
+        Self::new(MAX_DECODE_CONCURRENCY)
+    }
+}
+
+impl DecodeScheduler {
+    pub fn new(lanes: usize) -> Self {
+        Self {
+            lanes: lanes.max(1),
+            next: 0,
+        }
+    }
+
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    /// Lane for the next request (round robin, never out of range).
+    pub fn lane(&mut self) -> usize {
+        let lane = self.next % self.lanes;
+        self.next = self.next.wrapping_add(1);
+        lane
+    }
 }
 
 /// Per-tab context for resolving and looking up images.
@@ -78,17 +151,83 @@ impl MediaContext {
     }
 }
 
-struct Inner {
-    cache: Mutex<ImageCache>,
-    dimensions: Mutex<HashMap<(PathBuf, u64), (u32, u32)>>,
-    pending: Mutex<HashSet<ImageKey>>,
-    failed: Mutex<HashMap<ImageKey, String>>,
+/// A small insertion-order-bounded map (least recently used first out).
+#[derive(Debug)]
+struct BoundedMap<K, V> {
+    limit: usize,
+    clock: u64,
+    entries: HashMap<K, (V, u64)>,
 }
 
-/// Process-wide image cache + decode bookkeeping, shared by every window.
+impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = clock;
+        Some(&entry.0)
+    }
+
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|entry| &entry.0)
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.insert(key, (value, clock));
+        while self.entries.len() > self.limit {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+/// Cached identity of a local file (its metadata lookup is rate-limited).
+#[derive(Debug, Clone, Copy)]
+struct LocalId {
+    mtime: u64,
+    size: u64,
+    checked_at: u64,
+}
+
+#[derive(Debug)]
+struct Bookkeeping {
+    cache: ImageCache,
+    pending: HashSet<ImageKey>,
+    /// `(path, mtime, size)` -> natural dimensions.
+    dimensions: BoundedMap<(PathBuf, u64, u64), (u32, u32)>,
+    failures: BoundedMap<ImageKey, String>,
+    identities: BoundedMap<PathBuf, LocalId>,
+}
+
+/// Process-wide media cache + decode bookkeeping, shared by every window.
 #[derive(Clone)]
 pub struct SharedImages {
-    inner: Arc<Inner>,
+    inner: Arc<Mutex<Bookkeeping>>,
 }
 
 impl std::fmt::Debug for SharedImages {
@@ -106,46 +245,88 @@ impl Default for SharedImages {
 impl SharedImages {
     pub fn new(limit: usize) -> Self {
         Self {
-            inner: Arc::new(Inner {
-                cache: Mutex::new(ImageCache::new(limit)),
-                dimensions: Mutex::new(HashMap::new()),
-                pending: Mutex::new(HashSet::new()),
-                failed: Mutex::new(HashMap::new()),
-            }),
+            inner: Arc::new(Mutex::new(Bookkeeping {
+                cache: ImageCache::new(limit),
+                pending: HashSet::new(),
+                dimensions: BoundedMap::new(MAX_CACHE_ENTRIES),
+                failures: BoundedMap::new(MAX_CACHE_ENTRIES),
+                identities: BoundedMap::new(MAX_IDENTITY_ENTRIES),
+            })),
         }
+    }
+
+    /// Whether two handles share the same cache/bookkeeping (used to avoid
+    /// throwing away cached layout when `sync_media` runs again).
+    pub fn is_same_cache(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub fn cache_used_bytes(&self) -> usize {
         self.inner
-            .cache
             .lock()
-            .map(|cache| cache.used_bytes())
+            .map(|book| book.cache.used_bytes())
             .unwrap_or(0)
     }
 
     pub fn cached(&self, key: &ImageKey) -> Option<Arc<DecodedImage>> {
-        self.inner.cache.lock().ok()?.get(key)
+        self.inner.lock().ok()?.cache.get_image(key)
+    }
+
+    fn identity(&self, path: &Path) -> Result<(u64, u64), String> {
+        let now = now_ms();
+        if let Ok(mut book) = self.inner.lock() {
+            if let Some(id) = book.identities.get(&path.to_path_buf()) {
+                if now.saturating_sub(id.checked_at) < META_TTL_MS {
+                    return Ok((id.mtime, id.size));
+                }
+            }
+        }
+        let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+        if !metadata.is_file() {
+            return Err("not a file".to_owned());
+        }
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        let size = metadata.len();
+        if let Ok(mut book) = self.inner.lock() {
+            book.identities.insert(
+                path.to_path_buf(),
+                LocalId {
+                    mtime,
+                    size,
+                    checked_at: now,
+                },
+            );
+        }
+        Ok((mtime, size))
     }
 
     /// Synchronously probe an image's natural pixel size (header only).
     pub fn probe(&self, source: &ImageSource) -> Result<(u32, u32), String> {
-        let (path, mtime) = match source {
-            ImageSource::Local(path) => local_id(path)?,
+        let (path, mtime, size) = match source {
+            ImageSource::Local(path) => {
+                let (mtime, size) = self.identity(path)?;
+                (path.clone(), mtime, size)
+            }
             ImageSource::Remote(_) => return Err("remote".to_owned()),
             ImageSource::Data(_) => return Err("data-uri".to_owned()),
             ImageSource::Invalid => return Err("invalid".to_owned()),
         };
-        let key = (path.clone(), mtime);
-        if let Ok(dimensions) = self.inner.dimensions.lock() {
-            if let Some(size) = dimensions.get(&key) {
-                return Ok(*size);
+        let key = (path.clone(), mtime, size);
+        if let Ok(mut book) = self.inner.lock() {
+            if let Some(dimensions) = book.dimensions.get(&key) {
+                return Ok(*dimensions);
             }
         }
-        let size = probe_file_dimensions(&path)?;
-        if let Ok(mut dimensions) = self.inner.dimensions.lock() {
-            dimensions.insert(key, size);
+        let dimensions = probe_file_dimensions(&path, size)?;
+        if let Ok(mut book) = self.inner.lock() {
+            book.dimensions.insert(key, dimensions);
         }
-        Ok(size)
+        Ok(dimensions)
     }
 
     /// Build the cache key for a source at a display size, reporting why it
@@ -158,7 +339,7 @@ impl SharedImages {
     ) -> Result<ImageKey, String> {
         match source {
             ImageSource::Local(path) => {
-                let (_, mtime) = local_id(path)?;
+                let (mtime, _) = self.identity(path)?;
                 Ok(ImageKey {
                     path: path.clone(),
                     mtime,
@@ -174,6 +355,9 @@ impl SharedImages {
 
     /// Mark an image as being decoded. Returns `None` when another frame (or
     /// an earlier failure) already covers the key.
+    ///
+    /// Cache lookup, pending insertion and failure lookup happen under one
+    /// lock, so two frames can never queue the same decode twice.
     pub fn request_decode(
         &self,
         source: &ImageSource,
@@ -181,20 +365,14 @@ impl SharedImages {
         height: u32,
     ) -> Option<ImageRequest> {
         let key = self.key_for(source, width, height).ok()?;
-        if self.cached(&key).is_some() {
+        let mut book = self.inner.lock().ok()?;
+        if book.cache.get_image(&key).is_some() {
             return None;
         }
-        if self
-            .inner
-            .failed
-            .lock()
-            .map(|failed| failed.contains_key(&key))
-            .unwrap_or(true)
-        {
+        if book.failures.contains_key(&key) {
             return None;
         }
-        let mut pending = self.inner.pending.lock().ok()?;
-        if !pending.insert(key.clone()) {
+        if !book.pending.insert(key.clone()) {
             return None;
         }
         Some(ImageRequest {
@@ -205,48 +383,48 @@ impl SharedImages {
 
     /// Record the outcome of a background decode.
     pub fn finish(&self, key: ImageKey, result: Result<Arc<DecodedImage>, String>) {
-        if let Ok(mut pending) = self.inner.pending.lock() {
-            pending.remove(&key);
-        }
+        let Ok(mut book) = self.inner.lock() else {
+            return;
+        };
+        book.pending.remove(&key);
         match result {
             Ok(image) => {
-                let inserted = self
-                    .inner
-                    .cache
-                    .lock()
-                    .map(|mut cache| cache.insert(key.clone(), image))
-                    .unwrap_or(false);
-                if !inserted {
-                    if let Ok(mut failed) = self.inner.failed.lock() {
-                        failed.insert(key, "画像が大きすぎます".to_owned());
-                    }
+                if !book.cache.insert_image(key.clone(), image) {
+                    book.failures.insert(key, "画像が大きすぎます".to_owned());
                 }
             }
             Err(reason) => {
-                if let Ok(mut failed) = self.inner.failed.lock() {
-                    failed.insert(key, reason);
-                }
+                book.failures.insert(key, reason);
             }
         }
     }
 
     pub fn failure(&self, key: &ImageKey) -> Option<String> {
-        self.inner.failed.lock().ok()?.get(key).cloned()
+        self.inner.lock().ok()?.failures.peek(key).cloned()
+    }
+
+    /// Number of cached header probe results (diagnostics / tests).
+    pub fn cached_dimension_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|book| book.dimensions.len())
+            .unwrap_or(0)
+    }
+
+    /// Number of remembered decode failures (diagnostics / tests).
+    pub fn cached_failure_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|book| book.failures.len())
+            .unwrap_or(0)
     }
 }
 
-fn local_id(path: &Path) -> Result<(PathBuf, u64), String> {
-    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
-        return Err("not a file".to_owned());
-    }
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
-        .unwrap_or(0);
-    Ok((path.to_path_buf(), mtime))
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 fn is_svg_path(path: &Path) -> bool {
@@ -255,20 +433,92 @@ fn is_svg_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
 }
 
-fn probe_file_dimensions(path: &Path) -> Result<(u32, u32), String> {
+fn probe_file_dimensions(path: &Path, size: u64) -> Result<(u32, u32), String> {
     if is_svg_path(path) {
+        if size > MAX_SVG_BYTES {
+            return Err("SVG が大きすぎます".to_owned());
+        }
         let data = std::fs::read(path).map_err(|error| error.to_string())?;
         return svg_dimensions(&data).ok_or_else(|| "SVG のサイズを取得できません".to_owned());
     }
-    let reader = image::ImageReader::open(path)
+    let mut reader = image::ImageReader::open(path)
         .map_err(|error| error.to_string())?
         .with_guessed_format()
         .map_err(|error| error.to_string())?;
+    reader.limits(dimension_limits());
     reader.into_dimensions().map_err(|error| error.to_string())
+}
+
+/// Resource limits applied to every decoder.
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits
+}
+
+/// Header-only limits (no allocation budget needed).
+fn dimension_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = None;
+    limits
+}
+
+/// Approximate bytes one pixel occupies in the decoder's output buffer.
+fn bytes_per_pixel(color: image::ColorType) -> u64 {
+    use image::ColorType;
+    match color {
+        ColorType::L8 => 1,
+        ColorType::La8 => 2,
+        ColorType::Rgb8 => 3,
+        ColorType::Rgba8 => 4,
+        ColorType::L16 => 2,
+        ColorType::La16 => 4,
+        ColorType::Rgb16 => 6,
+        ColorType::Rgba16 => 8,
+        ColorType::Rgb32F => 12,
+        ColorType::Rgba32F => 16,
+        _ => 4,
+    }
+}
+
+/// Peak bytes a decode of `width × height` at `color` needs.
+///
+/// 8-bit RGB/RGBA decodes are resized before conversion, so only one full-size
+/// buffer is needed. Other formats are converted to RGBA first.
+pub fn decode_peak_bytes(width: u32, height: u32, color: image::ColorType) -> u64 {
+    let pixels = u64::from(width) * u64::from(height);
+    let source = pixels * bytes_per_pixel(color);
+    let conversion = match color {
+        image::ColorType::Rgb8 | image::ColorType::Rgba8 => 0,
+        _ => pixels * 4,
+    };
+    source + conversion
+}
+
+/// Reject images whose header alone promises an unsafe decode.
+fn check_source_size(width: u32, height: u32, color: image::ColorType) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("画像サイズが不正です".to_owned());
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err("画像が大きすぎます".to_owned());
+    }
+    if u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
+        return Err("画像が大きすぎます".to_owned());
+    }
+    if decode_peak_bytes(width, height, color) > MAX_DECODE_ALLOC_BYTES {
+        return Err("画像が大きすぎます".to_owned());
+    }
+    Ok(())
 }
 
 /// Natural dimensions of an SVG document from its width/height/viewBox.
 pub fn svg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let data = strip_bom(data);
     let text = String::from_utf8_lossy(data);
     let tokens = qmdv_core::html::tokenize(&text);
     let svg = tokens.iter().find(|token| {
@@ -322,7 +572,13 @@ pub fn decode_image(request: &ImageRequest) -> Result<Arc<DecodedImage>, String>
     let ImageSource::Local(path) = &request.source else {
         return Err("not a local image".to_owned());
     };
-    let (_, mtime) = local_id(path)?;
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
     if mtime != request.key.mtime {
         return Err("変更されたため破棄".to_owned());
     }
@@ -338,25 +594,78 @@ pub fn decode_bytes(data: &[u8], width: u32, height: u32) -> Result<Arc<DecodedI
     if looks_like_svg(data) {
         return decode_svg(data, width, height);
     }
-    if let Some((source_width, source_height)) = raster_dimensions(data) {
-        if u64::from(source_width) * u64::from(source_height) > MAX_SOURCE_PIXELS {
-            return Err("画像が大きすぎます".to_owned());
-        }
-    }
-    let decoded = image::load_from_memory(data).map_err(|error| error.to_string())?;
-    let rgba = decoded.to_rgba8();
-    let pixels = if rgba.width() == width && rgba.height() == height {
-        rgba.into_raw()
-    } else {
-        image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Triangle)
-            .into_raw()
-    };
+    // Header probe first: dimensions and the decoder's native color type are
+    // known before any pixel buffer is allocated.
+    let mut probe = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    probe.limits(dimension_limits());
+    let decoder = probe.into_decoder().map_err(|error| error.to_string())?;
+    let (source_width, source_height) = decoder.dimensions();
+    let color = decoder.color_type();
+    check_source_size(source_width, source_height, color)?;
+    drop(decoder);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    reader.limits(decode_limits());
+    let decoded = reader.decode().map_err(|error| error.to_string())?;
+    let pixels = resize_to_rgba(decoded, width, height)?;
     DecodedImage::new(width, height, pixels)
         .map(Arc::new)
         .ok_or_else(|| "デコード結果のサイズが不正です".to_owned())
 }
 
+/// Resize a decoded image to `width × height` and return straight RGBA bytes.
+///
+/// 8-bit RGB/RGBA images are resized *before* the RGBA conversion so a large
+/// source only ever holds one full-size buffer.
+fn resize_to_rgba(
+    decoded: image::DynamicImage,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    use image::DynamicImage;
+    match decoded {
+        DynamicImage::ImageRgba8(image) => {
+            let fitted = fit_image(image, width, height);
+            Ok(fitted.into_raw())
+        }
+        DynamicImage::ImageRgb8(image) => {
+            let fitted = fit_image(image, width, height);
+            Ok(DynamicImage::ImageRgb8(fitted).into_rgba8().into_raw())
+        }
+        other => {
+            // Low bit-depth / floating point formats are rare; convert first
+            // (the header check already bounded the peak).
+            let rgba = other.into_rgba8();
+            Ok(fit_image(rgba, width, height).into_raw())
+        }
+    }
+}
+
+fn fit_image<P>(
+    image: image::ImageBuffer<P, Vec<u8>>,
+    width: u32,
+    height: u32,
+) -> image::ImageBuffer<P, Vec<u8>>
+where
+    P: image::Pixel<Subpixel = u8> + 'static,
+{
+    if image.width() == width && image.height() == height {
+        image
+    } else {
+        image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
+    }
+}
+
+fn strip_bom(data: &[u8]) -> &[u8] {
+    data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data)
+}
+
 fn looks_like_svg(data: &[u8]) -> bool {
+    let data = strip_bom(data);
     let prefix = &data[..data.len().min(512)];
     let text = String::from_utf8_lossy(prefix);
     let trimmed = text.trim_start();
@@ -366,17 +675,26 @@ fn looks_like_svg(data: &[u8]) -> bool {
         || trimmed.starts_with("<!--")
 }
 
-fn raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(std::io::Cursor::new(data))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
+/// svg options that never touch the filesystem or the network.
+fn svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        // The default string resolver opens relative/absolute paths, including
+        // `file:///…` and UNC paths. A document must not be able to read
+        // arbitrary local files through `<image href>`, so external references
+        // are dropped.
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_href, _options| None),
+        },
+        ..usvg::Options::default()
+    }
 }
 
 fn decode_svg(data: &[u8], width: u32, height: u32) -> Result<Arc<DecodedImage>, String> {
-    let tree = usvg::Tree::from_data(data, &usvg::Options::default())
-        .map_err(|error| format!("SVG: {error}"))?;
+    check_raster_target(width, height)?;
+    let data = strip_bom(data);
+    let tree =
+        usvg::Tree::from_data(data, &svg_options()).map_err(|error| format!("SVG: {error}"))?;
     let size = tree.size();
     let scale_x = width as f32 / size.width().max(1.0);
     let scale_y = height as f32 / size.height().max(1.0);
@@ -388,29 +706,48 @@ fn decode_svg(data: &[u8], width: u32, height: u32) -> Result<Arc<DecodedImage>,
         &mut pixmap.as_mut(),
     );
     // resvg/tiny-skia produce premultiplied RGBA; the renderer blits straight
-    // alpha like the rest of its drawing code.
-    let source = pixmap.data();
-    let mut pixels = Vec::with_capacity(source.len());
-    for chunk in source.chunks_exact(4) {
+    // alpha. Un-premultiply in place (the pixmap's buffer is moved out, never
+    // copied) to keep the peak at the target raster size.
+    let mut pixels = pixmap.take();
+    for chunk in pixels.chunks_exact_mut(4) {
         let alpha = chunk[3] as u32;
         if alpha == 0 {
-            pixels.extend_from_slice(&[0, 0, 0, 0]);
+            chunk[0] = 0;
+            chunk[1] = 0;
+            chunk[2] = 0;
         } else {
-            let channel = |value: u8| {
-                (u32::from(value) * 255)
+            for channel in &mut chunk[..3] {
+                *channel = (u32::from(*channel) * 255)
                     .checked_div(alpha)
                     .unwrap_or(0)
-                    .min(255) as u8
-            };
-            pixels.push(channel(chunk[0]));
-            pixels.push(channel(chunk[1]));
-            pixels.push(channel(chunk[2]));
-            pixels.push(alpha as u8);
+                    .min(255) as u8;
+            }
         }
     }
     DecodedImage::new(width, height, pixels)
         .map(Arc::new)
         .ok_or_else(|| "SVG のデコード結果が不正です".to_owned())
+}
+
+/// Bound the rasterization target of an SVG (defence in depth: layout scales
+/// images down to the viewport, but `decode_bytes` is public).
+fn check_raster_target(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("invalid size".to_owned());
+    }
+    if u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
+        return Err("画像が大きすぎます".to_owned());
+    }
+    Ok(())
+}
+
+/// Stable content hash used for media keys (Phase 4 math/Mermaid).
+pub fn content_hash(parts: &[&[u8]]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for part in parts {
+        part.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -461,19 +798,17 @@ mod tests {
         assert_eq!(svg_dimensions(svg), Some((30, 20)));
         let svg = br#"<svg viewBox="0 0 0 0"></svg>"#;
         assert_eq!(svg_dimensions(svg), Some((300, 150)));
+        // A UTF-8 BOM must not hide the root element.
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(br#"<svg width="64" height="32"></svg>"#);
+        assert_eq!(svg_dimensions(&with_bom), Some((64, 32)));
+        assert!(looks_like_svg(&with_bom));
     }
 
     #[test]
     fn decodes_a_raster_image_to_the_requested_size() {
-        let mut buffer = image::RgbaImage::new(8, 4);
-        for pixel in buffer.pixels_mut() {
-            *pixel = image::Rgba([255, 0, 0, 255]);
-        }
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(buffer)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .expect("encode png");
-        let decoded = decode_bytes(png.get_ref(), 16, 8).expect("decode");
+        let png = red_png(8, 4);
+        let decoded = decode_bytes(&png, 16, 8).expect("decode");
         assert_eq!((decoded.width(), decoded.height()), (16, 8));
         assert_eq!(decoded.pixels().len(), 16 * 8 * 4);
         assert_eq!(&decoded.pixels()[..4], &[255, 0, 0, 255]);
@@ -489,5 +824,174 @@ mod tests {
             decoded.pixels().chunks_exact(4).any(|pixel| pixel[3] > 0),
             "SVG rasterized to a fully transparent image"
         );
+    }
+
+    fn red_png(width: u32, height: u32) -> Vec<u8> {
+        let mut buffer = image::RgbaImage::new(width, height);
+        for pixel in buffer.pixels_mut() {
+            *pixel = image::Rgba([255, 0, 0, 255]);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        png.into_inner()
+    }
+
+    #[test]
+    fn oversized_headers_are_rejected_before_decoding() {
+        // A 1×1 PNG whose IHDR claims 50,000 × 50,000 pixels (2.5 G pixels >
+        // the 24 MP limit). The header alone must reject it, without ever
+        // allocating a pixel buffer.
+        let mut png = red_png(1, 1);
+        // IHDR starts at byte 8: length(4) type(4) width(4) height(4) …
+        png[16..20].copy_from_slice(&50_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&50_000u32.to_be_bytes());
+        let crc = png_crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(
+            decode_bytes(&png, 10, 10).is_err(),
+            "huge header must fail before decoding"
+        );
+        // The same guard applies to the peak-allocation check for 16-bit RGBA.
+        assert!(check_source_size(24_000_000, 1, image::ColorType::Rgba16).is_err());
+        assert!(check_source_size(8_000, 4_000, image::ColorType::Rgb8).is_err());
+        assert!(check_source_size(8_000, 3_000, image::ColorType::Rgb8).is_ok());
+    }
+
+    /// CRC-32/ISO-HDLC (the PNG chunk checksum).
+    fn png_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn a_24mp_rgb_decode_peaks_below_the_memory_budget() {
+        // 6000 × 4000 RGB: one 72 MB source buffer + a display-sized RGBA
+        // conversion — well under the 128 MB decode budget.
+        let peak = decode_peak_bytes(6_000, 4_000, image::ColorType::Rgb8);
+        assert!(peak <= MAX_DECODE_ALLOC_BYTES, "peak {peak}");
+        assert!(peak < 96 * 1024 * 1024);
+        assert!(decode_peak_bytes(6_000, 4_000, image::ColorType::Rgba8) <= MAX_DECODE_ALLOC_BYTES);
+        // 16-bit RGBA at 24 MP needs two full-size buffers; reject it.
+        assert!(decode_peak_bytes(6_000, 4_000, image::ColorType::Rgba16) > MAX_DECODE_ALLOC_BYTES);
+    }
+
+    #[test]
+    fn decode_scheduler_never_uses_more_lanes_than_the_limit() {
+        assert_eq!(MAX_DECODE_CONCURRENCY, 2);
+        let mut scheduler = DecodeScheduler::default();
+        assert_eq!(scheduler.lanes(), 2);
+        let mut counts = [0usize; MAX_DECODE_CONCURRENCY];
+        for _ in 0..5 {
+            let lane = scheduler.lane();
+            assert!(lane < MAX_DECODE_CONCURRENCY);
+            counts[lane] += 1;
+        }
+        assert_eq!(counts, [3, 2], "requests are distributed round robin");
+        // A zero lane count still yields a valid lane.
+        let mut scheduler = DecodeScheduler::new(0);
+        assert_eq!(scheduler.lane(), 0);
+    }
+
+    #[test]
+    fn svg_external_image_references_are_ignored() {
+        // `<image href="file:///…">` must not be read. The renderer still
+        // produces a (transparent where the image would be) raster.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="10">
+            <rect width="20" height="10" fill="#00ff00"/>
+            <image href="file:///C:/Windows/win.ini" x="0" y="0" width="20" height="10"/>
+            <image xlink:href="\\server\share\x.png" x="0" y="0" width="20" height="10"/>
+            <image href="https://example.com/x.png" x="0" y="0" width="20" height="10"/>
+        </svg>"##;
+        let decoded = decode_bytes(svg, 20, 10).expect("decode svg");
+        assert_eq!((decoded.width(), decoded.height()), (20, 10));
+        // The green rectangle is visible; the external images contributed
+        // nothing (and were never opened).
+        let pixel = &decoded.pixels()[..4];
+        assert_eq!(pixel, &[0, 255, 0, 255], "unexpected pixel: {pixel:?}");
+    }
+
+    #[test]
+    fn svg_raster_targets_are_bounded() {
+        let svg = br#"<svg width="10" height="10"></svg>"#;
+        assert!(decode_bytes(svg, 20_000, 20_000).is_err());
+        assert!(decode_bytes(svg, 0, 10).is_err());
+    }
+
+    #[test]
+    fn duplicate_decode_requests_are_merged_while_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "qmdv-shared-images-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("tiny.png");
+        std::fs::write(&path, red_png(2, 2)).expect("write png");
+        let shared = SharedImages::new(1024 * 1024);
+        let source = ImageSource::Local(path.clone());
+        let (width, height) = shared.probe(&source).expect("probe");
+        assert_eq!((width, height), (2, 2));
+        let first = shared
+            .request_decode(&source, 2, 2)
+            .expect("first request is queued");
+        assert!(
+            shared.request_decode(&source, 2, 2).is_none(),
+            "a pending decode was queued twice"
+        );
+        let image = decode_image(&first).expect("decode");
+        shared.finish(first.key.clone(), Ok(image));
+        assert!(shared.cached(&first.key).is_some());
+        assert!(
+            shared.request_decode(&source, 2, 2).is_none(),
+            "a cached image was requested again"
+        );
+        // Failure entries are remembered, so a broken image is not retried on
+        // every frame.
+        let failed_key = shared.key_for(&source, 3, 3).expect("key");
+        shared.finish(failed_key.clone(), Err("broken".to_owned()));
+        assert_eq!(shared.failure(&failed_key).as_deref(), Some("broken"));
+        assert!(
+            shared.request_decode(&source, 3, 3).is_none(),
+            "a failed decode was requested again"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dimension_and_failure_caches_are_bounded() {
+        let shared = SharedImages::new(1024);
+        // Directly exercise the bounded maps through the handle's internals.
+        {
+            let mut book = shared.inner.lock().expect("lock");
+            for index in 0..(MAX_CACHE_ENTRIES + 40) {
+                book.dimensions.insert(
+                    (PathBuf::from(format!("p{index}")), 1, 1),
+                    (index as u32, 1),
+                );
+                book.failures.insert(
+                    ImageKey {
+                        path: PathBuf::from(format!("f{index}")),
+                        mtime: 1,
+                        width: 1,
+                        height: 1,
+                    },
+                    "x".to_owned(),
+                );
+            }
+        }
+        assert_eq!(shared.cached_dimension_count(), MAX_CACHE_ENTRIES);
+        assert_eq!(shared.cached_failure_count(), MAX_CACHE_ENTRIES);
     }
 }

@@ -24,12 +24,17 @@ mod ui;
 pub use crate::code::{CodeView, TAB_WIDTH};
 pub use crate::draw::{draw, Rect, Viewport};
 pub use crate::fonts::Fonts;
-pub use crate::image_cache::{DecodedImage, ImageCache, ImageKey, DEFAULT_IMAGE_CACHE_BYTES};
+pub use crate::image_cache::{
+    DecodedImage, ImageCache, ImageKey, MathKey, MediaKey, MermaidKey, DEFAULT_IMAGE_CACHE_BYTES,
+};
 pub use crate::layout::{
     content_height, layout_lines, table_column_widths, CodeBlockStyles, Decoration, Fragment,
     Glyph, HeightCache, ImagePlacement, ImageState, LayoutKey, LeftBar, Line, Marker, TextStyle,
 };
-pub use crate::media::{decode_image, ImageRequest, ImageSource, MediaContext, SharedImages};
+pub use crate::media::{
+    decode_image, DecodeScheduler, ImageRequest, ImageSource, MediaContext, SharedImages,
+    MAX_DECODE_CONCURRENCY,
+};
 pub use crate::selection::{CurrentMatch, Highlights, Selection, TextPos};
 pub use crate::theme::{Color, Theme};
 
@@ -126,7 +131,21 @@ impl Renderer {
     }
 
     /// Set the image base directory + shared cache for this tab.
+    ///
+    /// Re-applying the same context (every `sync_media` call) is a no-op: the
+    /// measured heights and snapshot stay valid, so adding or reloading one
+    /// tab does not throw away every other tab's layout caches.
     pub fn set_media(&mut self, media: Option<MediaContext>) {
+        let unchanged = match (&self.media, &media) {
+            (Some(current), Some(next)) => {
+                current.base_dir == next.base_dir && current.images.is_same_cache(&next.images)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
         self.media = media;
         self.image_requests.clear();
         self.heights.clear();
@@ -172,6 +191,24 @@ impl Renderer {
     /// per-line text of inactive tabs; the next activation re-lays them out.
     pub fn clear_snapshot(&mut self) {
         self.snapshot = None;
+    }
+
+    /// Release every per-tab asset that can be rebuilt from the document:
+    /// the laid-out snapshot *and* the cached code-block highlights (token
+    /// span vectors, which can be several times the source text). Measured
+    /// block heights are kept so re-activating a tab stays cheap.
+    pub fn release_inactive(&mut self) {
+        self.snapshot = None;
+        self.code_styles.clear();
+    }
+
+    /// Drop measured layout data (heights + snapshot) but keep the parsed
+    /// document and its code-block highlight cache. Used when a `<details>`
+    /// block is toggled: only heights change, token colors do not.
+    pub fn clear_layout(&mut self) {
+        self.heights.clear();
+        self.snapshot = None;
+        self.image_requests.clear();
     }
 
     /// Lines from the most recent render pass (document coordinates).
@@ -400,7 +437,10 @@ impl Renderer {
 
         self.snapshot = Some(LayoutSnapshot {
             lines: output.lines,
-            origin: (origin.0 + output.gutter_width - h_scroll, origin.1),
+            origin: (
+                code::text_origin_x(origin.0, output.gutter_width) - h_scroll,
+                origin.1,
+            ),
             scroll_y,
             gutter_right: Some(origin.0 + output.gutter_width),
         });
@@ -494,6 +534,12 @@ mod tests {
             .chunks_exact(4)
             .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2] || px[3] != bg[3])
             .count()
+    }
+
+    fn pixel_at(pixmap: &Pixmap, x: u32, y: u32) -> [u8; 3] {
+        let index = ((y * pixmap.width() + x) as usize) * 4;
+        let data = pixmap.data();
+        [data[index], data[index + 1], data[index + 2]]
     }
 
     fn row(pixmap: &Pixmap, y: u32) -> Vec<u8> {
@@ -904,6 +950,90 @@ mod tests {
             "image pixels not drawn: {pixel:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn current_match_highlights_only_the_matching_code_row() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        // Two identical rows: the old text-only matching painted both.
+        let doc = Document::parse("```\nsame text\nsame text\n```\n");
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(300, 200).expect("pixmap");
+        let clip = Rect::new(0.0, 0.0, 300.0, 200.0);
+        renderer.render_in_marked(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 300.0,
+                height: 200.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+            (0.0, 0.0),
+            Some(clip),
+            &Highlights::default(),
+        );
+        let snapshot = renderer.snapshot().cloned().expect("snapshot");
+        let mut rows: Vec<(usize, usize)> = snapshot
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| line.source_row.map(|row| (index, row)))
+            .collect();
+        rows.sort_by_key(|(_, row)| *row);
+        assert_eq!(rows.len(), 2, "expected two code rows");
+        let block = snapshot.lines[rows[1].0].block;
+        let current = CurrentMatch {
+            block,
+            line_index: Some(rows[1].1),
+            line: "same text",
+            range: 0..4,
+        };
+        let highlights = Highlights {
+            selection: None,
+            query: None,
+            current: Some(current),
+        };
+        renderer.render_in_marked(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 300.0,
+                height: 200.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+            (0.0, 0.0),
+            Some(clip),
+            &highlights,
+        );
+
+        let snapshot = renderer.snapshot().expect("snapshot");
+        let sample = |row: usize| {
+            let line = snapshot
+                .lines
+                .iter()
+                .find(|line| line.source_row == Some(row))
+                .expect("row");
+            let glyph = line.fragments[0].glyphs.first().expect("glyph");
+            let x = (glyph.x as f32 + 1.0) as u32;
+            let y = (line.y + line.height - 2.0) as u32;
+            pixel_at(&pixmap, x, y)
+        };
+        let first = sample(0);
+        let second = sample(1);
+        assert_ne!(
+            first, second,
+            "current highlight leaked onto the other identical row"
+        );
+        // The non-current row keeps the plain code background.
+        let code_bg = theme.code_bg.premultiplied();
+        assert_eq!(first, [code_bg[0], code_bg[1], code_bg[2]]);
     }
 
     #[test]

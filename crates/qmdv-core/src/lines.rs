@@ -39,6 +39,21 @@ pub fn expand_tabs(text: &str, tab_width: usize) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Decode an owned byte buffer as UTF-8 text, stripping a leading BOM.
+///
+/// Invalid sequences are replaced lossily. Unlike building a [`LineSource`]
+/// just to call [`LineSource::into_text`], this does not index the lines, so a
+/// caller that only needs the text never pays for a line index it discards.
+pub fn decode_utf8(mut bytes: Vec<u8>) -> String {
+    if bytes.starts_with(BOM_BYTES) {
+        bytes.drain(..BOM_BYTES.len());
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(&err.into_bytes()).into_owned(),
+    }
+}
+
 /// A UTF-8 text blob with a precomputed line index.
 ///
 /// Lines are split on `\n`. A trailing `\r` (from `\r\n` line endings) is
@@ -289,6 +304,14 @@ mod tests {
         let ls = LineSource::from_text("a\tb\nc");
         assert_eq!(ls.display_line(0, 4).as_deref(), Some("a   b"));
         assert_eq!(ls.display_line(1, 4).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn decode_utf8_strips_bom_and_replaces_invalid_sequences() {
+        use super::decode_utf8;
+        assert_eq!(decode_utf8("\u{feff}a\nb".as_bytes().to_vec()), "a\nb");
+        assert_eq!(decode_utf8(b"ok\xff".to_vec()), "ok\u{fffd}");
+        assert_eq!(decode_utf8(Vec::new()), "");
     }
 
     #[test]

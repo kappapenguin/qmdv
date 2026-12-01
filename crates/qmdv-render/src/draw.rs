@@ -244,37 +244,40 @@ fn draw_highlights(
     }
 
     if let Some(query) = highlights.query.filter(|q| !q.is_empty()) {
-        // Only the visible fragment (one visual line) is searched; the folded
-        // query is already available, so no per-frame whole-document pass.
-        for fragment in &line.fragments {
-            let text = &fragment.text[fragment.byte_range.clone()];
-            for range in qmdv_core::search::find_matches_in(text, query) {
-                let from = range.start + fragment.byte_range.start;
-                let to = range.end + fragment.byte_range.start;
-                fill_glyph_range(
-                    pixmap,
-                    fragment,
-                    from,
-                    to,
-                    top,
-                    origin_x,
-                    line.height,
-                    theme.search_highlight,
-                    clip,
-                );
-            }
+        // Match against the visual line's *concatenated* source text, then
+        // distribute the hit across the token fragments. Searching each
+        // fragment in isolation misses matches that span syntect tokens
+        // (`fn main` is two spans on one code row).
+        for (frag_index, from, to) in line_query_spans(line, query) {
+            let fragment = &line.fragments[frag_index];
+            fill_glyph_range(
+                pixmap,
+                fragment,
+                from,
+                to,
+                top,
+                origin_x,
+                line.height,
+                theme.search_highlight,
+                clip,
+            );
         }
     }
 
     // The match the cursor is on gets a stronger color on top of the normal
-    // highlight. Layout lines know their top-level block, so only fragments of
-    // the matching block are considered, and the match is located by finding
-    // the fragment's visual-line text inside the projected line.
+    // highlight. Layout lines know their top-level block, and code rows know
+    // their logical source row, so only the one line holding the match is
+    // considered (identical text on a different row stays normal-colored).
     if let Some(current) = highlights
         .current
         .as_ref()
         .filter(|c| c.block == line.block)
     {
+        if let Some(row) = line.source_row {
+            if current.line_index != Some(row) {
+                return;
+            }
+        }
         for fragment in &line.fragments {
             let text = &fragment.text[fragment.byte_range.clone()];
             if text.is_empty() {
@@ -305,6 +308,41 @@ fn draw_highlights(
             }
         }
     }
+}
+
+/// Distribute query matches over a line's fragments.
+///
+/// The line's fragments are concatenated first, so a match that spans
+/// syntect token boundaries (`fn main`) is found; each hit is then clipped to
+/// the fragments it covers. Returns `(fragment index, from, to)` triples with
+/// fragment-local byte offsets.
+pub(crate) fn line_query_spans(
+    line: &Line,
+    query: &qmdv_core::search::SearchQuery,
+) -> Vec<(usize, usize, usize)> {
+    let mut line_text = String::new();
+    let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(line.fragments.len());
+    for fragment in &line.fragments {
+        let slice = &fragment.text[fragment.byte_range.clone()];
+        let start = line_text.len();
+        line_text.push_str(slice);
+        bounds.push((start, slice.len()));
+    }
+    let mut spans = Vec::new();
+    for range in qmdv_core::search::find_matches_in(&line_text, query) {
+        for (index, (fragment, (start, len))) in
+            line.fragments.iter().zip(bounds.iter()).enumerate()
+        {
+            let end = start + len;
+            if range.start >= end || range.end <= *start {
+                continue;
+            }
+            let from = range.start.max(*start) - start + fragment.byte_range.start;
+            let to = range.end.min(end) - start + fragment.byte_range.start;
+            spans.push((index, from, to));
+        }
+    }
+    spans
 }
 
 /// Fill one rectangle per glyph whose source bytes intersect `[from, to)`.
@@ -599,6 +637,54 @@ mod tests {
         // ~50% white over black (premultiplied output).
         assert!(px[0] > 120 && px[0] < 136, "unexpected blend {px:?}");
         assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn query_matches_span_syntect_token_boundaries() {
+        // `fn` and `main` arrive as separate highlight fragments on one code
+        // row; the match must still be found and distributed to both.
+        let line = Line {
+            y: 0.0,
+            height: 20.0,
+            x: 0.0,
+            block: 0,
+            source_row: Some(0),
+            x_range: None,
+            fragments: vec![
+                Fragment {
+                    text: "fn ".to_owned(),
+                    byte_range: 0..3,
+                    style: Default::default(),
+                    link: None,
+                    glyphs: Vec::new(),
+                },
+                Fragment {
+                    text: "main() {}".to_owned(),
+                    byte_range: 0..9,
+                    style: Default::default(),
+                    link: None,
+                    glyphs: Vec::new(),
+                },
+            ],
+            background: None,
+            left_bars: Vec::new(),
+            rule: false,
+            marker: None,
+            decorations: Vec::new(),
+            details: None,
+            image: None,
+        };
+        let query = qmdv_core::search::SearchQuery::new("fn main");
+        let spans = line_query_spans(&line, &query);
+        assert_eq!(
+            spans.len(),
+            2,
+            "cross-token match not distributed: {spans:?}"
+        );
+        assert_eq!(spans[0], (0, 0, 3));
+        assert_eq!(spans[1], (1, 0, 4));
+        // No query, no spans.
+        assert!(line_query_spans(&line, &qmdv_core::search::SearchQuery::new("")).is_empty());
     }
 
     #[test]

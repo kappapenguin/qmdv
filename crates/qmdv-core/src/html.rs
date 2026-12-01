@@ -343,15 +343,52 @@ pub enum HtmlBlock {
     Raw,
 }
 
+/// Index of the closing tag that matches `tokens[open_index]`.
+///
+/// Counts tag depth, so nested `<details>` / `<div>` elements are not cut at
+/// the first inner close tag. Self-closing and void elements have no content
+/// and return their own index. Comments never appear as tokens (the tokenizer
+/// skips them), so they cannot unbalance the scan.
+pub fn matching_close(tokens: &[Token<'_>], open_index: usize) -> Option<usize> {
+    let token = tokens.get(open_index)?;
+    let TokenKind::Open(name) = token.kind else {
+        return None;
+    };
+    if token.self_closing || is_void_tag(name) {
+        return Some(open_index);
+    }
+    let mut depth = 0usize;
+    for (index, candidate) in tokens.iter().enumerate().skip(open_index) {
+        match candidate.kind {
+            TokenKind::Open(other)
+                if other.eq_ignore_ascii_case(name)
+                    && !candidate.self_closing
+                    && !is_void_tag(other) =>
+            {
+                depth += 1;
+            }
+            TokenKind::Close(other) if other.eq_ignore_ascii_case(name) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Classify a raw HTML block into the subset the renderer can show.
 pub fn classify_block(raw: &str) -> HtmlBlock {
     let tokens = tokenize(raw);
-    let first_tag = tokens
+    let Some(first_index) = tokens
         .iter()
-        .find(|token| !matches!(token.kind, TokenKind::Text) && !token.raw.trim().is_empty());
-    let Some(first) = first_tag else {
+        .position(|token| !matches!(token.kind, TokenKind::Text) && !token.raw.trim().is_empty())
+    else {
         return HtmlBlock::Raw;
     };
+    let first = &tokens[first_index];
 
     if let TokenKind::Close(name) = first.kind {
         if name.eq_ignore_ascii_case("details") {
@@ -363,10 +400,10 @@ pub fn classify_block(raw: &str) -> HtmlBlock {
     }
 
     // `<details>` may be preceded by whitespace only; scan for its opening tag.
-    if let Some(details) = tokens.iter().find(
+    if let Some(index) = tokens.iter().position(
         |token| matches!(token.kind, TokenKind::Open(name) if name.eq_ignore_ascii_case("details")),
     ) {
-        return HtmlBlock::Details(details_start(raw, &tokens, details));
+        return HtmlBlock::Details(details_start(raw, &tokens, index));
     }
 
     if let TokenKind::Open(name) = first.kind {
@@ -377,13 +414,14 @@ pub fn classify_block(raw: &str) -> HtmlBlock {
             return HtmlBlock::Rule;
         }
         if let Some(level) = heading_level(name) {
-            if let Some(close) = tokens.iter().find(|token| {
-                matches!(token.kind, TokenKind::Close(close) if close.eq_ignore_ascii_case(name))
-            }) {
-                return HtmlBlock::Heading {
-                    level,
-                    inner: raw[first.end..close.start].to_owned(),
-                };
+            if let Some(close_index) = matching_close(&tokens, first_index) {
+                let close = &tokens[close_index];
+                if close.start >= first.end {
+                    return HtmlBlock::Heading {
+                        level,
+                        inner: raw[first.end..close.start].to_owned(),
+                    };
+                }
             }
         }
         if name.eq_ignore_ascii_case("center")
@@ -391,17 +429,16 @@ pub fn classify_block(raw: &str) -> HtmlBlock {
             || name.eq_ignore_ascii_case("p")
         {
             let align = align_of(name, first);
-            let close_name = name;
-            let close = tokens.iter().find(|token| {
-                matches!(token.kind, TokenKind::Close(close) if close.eq_ignore_ascii_case(close_name))
-            });
+            let close_index = matching_close(&tokens, first_index);
             return HtmlBlock::Wrapper {
                 align,
-                inner: match close {
-                    Some(close) => raw[first.end..close.start].to_owned(),
-                    None => raw[first.end..].to_owned(),
+                inner: match close_index {
+                    Some(index) if tokens[index].start >= first.end => {
+                        raw[first.end..tokens[index].start].to_owned()
+                    }
+                    _ => raw[first.end..].to_owned(),
                 },
-                complete: close.is_some(),
+                complete: close_index.is_some(),
             };
         }
     }
@@ -409,37 +446,47 @@ pub fn classify_block(raw: &str) -> HtmlBlock {
     HtmlBlock::Raw
 }
 
-fn details_start(raw: &str, tokens: &[Token<'_>], details: &Token<'_>) -> DetailsStart {
+fn details_start(raw: &str, tokens: &[Token<'_>], details_index: usize) -> DetailsStart {
+    let details = &tokens[details_index];
     let open = details.has_attr("open");
-    let details_close = tokens.iter().find(|token| {
-        matches!(token.kind, TokenKind::Close(name) if name.eq_ignore_ascii_case("details"))
-    });
-    let content_end = details_close.map_or(raw.len(), |close| close.start);
-    let summary_open = tokens.iter().find(|token| {
-        matches!(token.kind, TokenKind::Open(name) if name.eq_ignore_ascii_case("summary"))
+    let close_index = matching_close(tokens, details_index);
+    let content_end = close_index.map_or(raw.len(), |index| tokens[index].start.max(details.end));
+    // `<summary>` must follow the opening `<details>` tag (and start before the
+    // matching close tag, so a summary from a following block is never used).
+    let summary_index = tokens.iter().enumerate().position(|(index, token)| {
+        index > details_index
             && token.start >= details.end
+            && token.start < content_end
+            && matches!(token.kind, TokenKind::Open(name) if name.eq_ignore_ascii_case("summary"))
     });
-    let summary_close = summary_open.and_then(|open| {
-        tokens.iter().find(|token| {
-            matches!(token.kind, TokenKind::Close(name) if name.eq_ignore_ascii_case("summary"))
-                && token.start >= open.end
-        })
+    let summary_close = summary_index.and_then(|index| {
+        let close_index = matching_close(tokens, index)?;
+        let close = &tokens[close_index];
+        (close.start >= tokens[index].end && close.start <= content_end).then_some(close_index)
     });
 
-    let (summary, content_start) = match summary_open {
-        Some(open) => {
-            let end = summary_close.map_or(content_end, |close| close.start);
-            let summary = raw.get(open.end..end).unwrap_or("").to_owned();
-            (summary, summary_close.map_or(open.end, |close| close.end))
+    let (summary, content_start) = match summary_index {
+        Some(index) => {
+            let open = &tokens[index];
+            let end = summary_close.map_or(content_end, |close| tokens[close].start);
+            let summary = raw
+                .get(open.end..end.max(open.end))
+                .unwrap_or("")
+                .to_owned();
+            (
+                summary,
+                summary_close.map_or(open.end, |close| tokens[close].end),
+            )
         }
         None => (String::new(), details.end),
     };
+    let content_start = content_start.min(content_end);
     let inner = raw.get(content_start..content_end).unwrap_or("").to_owned();
     DetailsStart {
         open,
         summary,
         remainder: inner.clone(),
-        complete: details_close.is_some(),
+        complete: close_index.is_some(),
         inner,
     }
 }
@@ -484,7 +531,16 @@ pub fn decode_entities(text: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(end) = text[i..].find(';').map(|offset| i + offset) {
+            // Entity names are short (`amp`, `#x1F600`, …). Bounding the scan
+            // keeps a document full of bare `&` characters linear instead of
+            // O(N²) (each `&` would otherwise search to the end of the file).
+            const MAX_ENTITY_BYTES: usize = 16;
+            let limit = (i + 1 + MAX_ENTITY_BYTES).min(bytes.len());
+            let end = bytes[i + 1..limit]
+                .iter()
+                .position(|&byte| byte == b';')
+                .map(|offset| i + 1 + offset);
+            if let Some(end) = end {
                 let entity = &text[i + 1..end];
                 let replacement = match entity {
                     "amp" => Some('&'),
@@ -705,6 +761,53 @@ mod tests {
             other => panic!("expected wrapper, got {other:?}"),
         }
         assert!(matches!(classify_block("<unknown-box>x"), HtmlBlock::Raw));
+    }
+
+    #[test]
+    fn nested_blocks_match_the_outer_close_tag() {
+        // `<div>` wrappers: the inner `</div>` must not cut the outer block.
+        match classify_block("<div><div>inner</div>tail</div>") {
+            HtmlBlock::Wrapper {
+                inner, complete, ..
+            } => {
+                assert!(complete);
+                assert!(inner.contains("inner"), "inner lost: {inner:?}");
+                assert!(inner.contains("tail"), "tail lost: {inner:?}");
+            }
+            other => panic!("expected wrapper, got {other:?}"),
+        }
+
+        // Nested `<details>`: content after the inner close tag stays inside.
+        let raw = "<details><summary>outer</summary><details><summary>inner</summary>in</details>tail</details>";
+        let HtmlBlock::Details(start) = classify_block(raw) else {
+            panic!("expected details");
+        };
+        assert!(start.complete);
+        assert_eq!(start.summary, "outer");
+        assert!(start.inner.contains("tail"), "tail lost: {:?}", start.inner);
+        assert!(
+            start.inner.contains("<details>"),
+            "nested details lost: {:?}",
+            start.inner
+        );
+
+        // A `<summary>` from a later block must not be attached to this one.
+        let raw = "<details><summary>first</summary>body</details>\n<details><summary>second</summary>x</details>";
+        let HtmlBlock::Details(start) = classify_block(raw) else {
+            panic!("expected details");
+        };
+        assert_eq!(start.summary, "first");
+        assert!(start.inner.contains("body"));
+        assert!(!start.inner.contains("second"));
+    }
+
+    #[test]
+    fn entities_scan_is_bounded() {
+        // A very long run of bare `&` characters must stay linear (the `;`
+        // search is capped) and unchanged.
+        let text = "&".repeat(10_000);
+        assert_eq!(decode_entities(&text), text);
+        assert_eq!(decode_entities("&amp;&#x41;&bogus;"), "&A&bogus;");
     }
 
     #[test]

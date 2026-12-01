@@ -36,10 +36,10 @@ const DEFAULT_IMAGE_HEIGHT: f32 = 180.0;
 const MAX_IMAGE_HEIGHT: f32 = 4096.0;
 /// Largest Markdown code block that is prepared for highlighting. Bigger
 /// blocks stay plain rather than walking megabytes on the UI thread.
-const MAX_HIGHLIGHTED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HIGHLIGHTED_BLOCK_BYTES: usize = 512 * 1024;
 /// Code blocks above this size keep only checkpoints and highlight the visible
 /// rows on demand instead of storing every line's spans.
-const MAX_FULL_BLOCK_BYTES: usize = 256 * 1024;
+const MAX_FULL_BLOCK_BYTES: usize = 128 * 1024;
 
 /// Style flags of a text fragment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -191,6 +191,14 @@ pub struct Line {
     /// `Document::blocks`; nested list/quote content shares its outermost
     /// block).
     pub block: usize,
+    /// Logical source row inside the block when the line is one row of code
+    /// (code view or Markdown code block). `None` for prose. Used to keep the
+    /// "current search match" highlight on exactly one row even when the same
+    /// text appears on several rows.
+    pub source_row: Option<usize>,
+    /// Horizontal cell box for table cells (`None` for other lines). Points in
+    /// this range hit this line when several lines share the same Y band.
+    pub x_range: Option<(f32, f32)>,
     pub fragments: Vec<Fragment>,
     /// Full-width background (code blocks).
     pub background: Option<Color>,
@@ -654,6 +662,8 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                     decorations: Vec::new(),
                     details: None,
                     image: None,
+                    source_row: None,
+                    x_range: None,
                 },
                 &ctx.y_range,
             );
@@ -721,6 +731,7 @@ fn layout_paragraph(
             alt,
             *width,
             *height,
+            align,
             Area {
                 x: area.x,
                 y,
@@ -806,15 +817,21 @@ fn layout_details(
         },
     );
     let marker_color = ctx.theme.details_marker;
-    for line in &mut lines {
+    // Only the leading marker glyphs of the first line carry the marker color:
+    // the summary text itself must keep the normal text color even when it
+    // starts with the same text on later wrapped lines.
+    if let Some(line) = lines.first_mut() {
         line.details = Some(block_id);
-        for fragment in &mut line.fragments {
+        if let Some(fragment) = line.fragments.first_mut() {
             for glyph in &mut fragment.glyphs {
                 if glyph.byte < marker_len {
                     glyph.color = marker_color;
                 }
             }
         }
+    }
+    for line in lines.iter_mut().skip(1) {
+        line.details = Some(block_id);
     }
     for line in lines {
         push_line(out, line, &ctx.y_range);
@@ -971,12 +988,14 @@ fn image_metrics(
 }
 
 /// Reserve one visual line for a block-level image (placeholder or pixels).
+#[allow(clippy::too_many_arguments)]
 fn layout_image(
     ctx: &mut Ctx,
     url: &str,
     alt: &str,
     width_attr: Option<u32>,
     height_attr: Option<u32>,
+    align: Align,
     area: Area,
     out: &mut Vec<Line>,
 ) -> f32 {
@@ -984,6 +1003,13 @@ fn layout_image(
     if let Some(request) = metrics.request {
         ctx.image_requests.push(request);
     }
+    // Honour `<p align>` / `<center>` for block images as well.
+    let offset = match align {
+        Align::Center => ((area.width - metrics.width) * 0.5).max(0.0),
+        Align::Right => (area.width - metrics.width).max(0.0),
+        _ => 0.0,
+    };
+    let image_x = area.x + offset;
     let line_height = metrics.height + IMAGE_PAD * 2.0;
     let mut fragments = Vec::new();
     if metrics.image.is_none() {
@@ -998,7 +1024,7 @@ fn layout_image(
                 ctx,
                 &runs,
                 Area {
-                    x: area.x + IMAGE_PAD,
+                    x: image_x + IMAGE_PAD,
                     y: area.y + IMAGE_PAD,
                     width: (metrics.width - IMAGE_PAD * 2.0).max(1.0),
                 },
@@ -1014,14 +1040,14 @@ fn layout_image(
     }
     let border = ctx.theme.image_border;
     let decorations = vec![
-        Decoration::fill(area.x, 0.0, metrics.width, line_height, ctx.theme.image_bg),
-        Decoration::fill(area.x, 0.0, metrics.width, 1.0, border),
-        Decoration::fill(area.x, line_height - 1.0, metrics.width, 1.0, border),
-        Decoration::fill(area.x, 0.0, 1.0, line_height, border),
-        Decoration::fill(area.x + metrics.width - 1.0, 0.0, 1.0, line_height, border),
+        Decoration::fill(image_x, 0.0, metrics.width, line_height, ctx.theme.image_bg),
+        Decoration::fill(image_x, 0.0, metrics.width, 1.0, border),
+        Decoration::fill(image_x, line_height - 1.0, metrics.width, 1.0, border),
+        Decoration::fill(image_x, 0.0, 1.0, line_height, border),
+        Decoration::fill(image_x + metrics.width - 1.0, 0.0, 1.0, line_height, border),
     ];
     let placement = ImagePlacement {
-        x: area.x,
+        x: image_x,
         y: IMAGE_PAD,
         w: metrics.width,
         h: metrics.height,
@@ -1034,7 +1060,7 @@ fn layout_image(
         Line {
             y: area.y,
             height: line_height,
-            x: area.x,
+            x: image_x,
             block: ctx.block,
             fragments,
             background: None,
@@ -1044,6 +1070,8 @@ fn layout_image(
             decorations,
             details: None,
             image: Some(placement),
+            source_row: None,
+            x_range: None,
         },
         &ctx.y_range,
     );
@@ -1373,6 +1401,9 @@ fn layout_table(
                     let target = column_x[column] + pad_x + offset;
                     shift_line_x(line, (target - left).round());
                 }
+                // The cell's box is what hit testing / link clicks use when
+                // several cell lines share the same Y band.
+                line.x_range = Some((column_x[column], column_x[column] + widths[column]));
             }
             content_height = content_height.max(height);
             shaped.push((column, lines));
@@ -1386,16 +1417,38 @@ fn layout_table(
                 push_line(out, line, &ctx.y_range);
             }
         }
+        let row_visible = row_bottom >= ctx.y_range.start && row_start <= ctx.y_range.end;
+        if out.len() == before && row_visible {
+            // Every cell is empty (or none of the shaped rows are visible but
+            // the row itself is): keep a row carrier so the background, grid
+            // and separator are still painted.
+            out.push(Line {
+                y: row_start,
+                height: row_height,
+                x: table_x,
+                block: ctx.block,
+                fragments: Vec::new(),
+                background: None,
+                left_bars: Vec::new(),
+                rule: false,
+                marker: None,
+                decorations: Vec::new(),
+                details: None,
+                image: None,
+                source_row: None,
+                x_range: None,
+            });
+        }
 
         // Cell backgrounds and the grid. The first visible line of a row
-        // carries the full-row band and vertical edges; the bottom separator is
-        // drawn when the row's last visual line is visible.
+        // carries the full-row band, vertical edges and (for the table's
+        // leading edge) the top separator. The bottom separator is drawn
+        // exactly once per row, at the row's real bottom, independent of which
+        // column happened to produce the last visible line.
         let total = out.len();
         let visible = total - before;
         for (offset, line) in out[before..total].iter_mut().enumerate() {
             let row_offset = row_start - line.y;
-            // One opaque header band per row (the first visible line carries
-            // it); per-cell bands would paint over the other cells' text.
             if is_header && offset == 0 {
                 line.decorations.insert(
                     0,
@@ -1420,10 +1473,7 @@ fn layout_table(
                     ));
                 }
             }
-            // Bottom separator, at the row's real bottom (below the padding).
-            let last_line_of_row =
-                offset + 1 == visible && (line.y + line.height + pad_y - row_bottom).abs() < 0.5;
-            if last_line_of_row {
+            if offset + 1 == visible {
                 line.decorations.push(Decoration::fill(
                     table_x,
                     row_bottom - line.y - 1.0,
@@ -1641,6 +1691,7 @@ fn layout_code_block(
                 wrap: false,
                 default_color: ctx.theme.code_text,
                 block: ctx.block,
+                row: Some(row),
                 background: Some(ctx.theme.code_bg),
             },
             out,
@@ -1756,6 +1807,8 @@ fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (V
             decorations,
             details: None,
             image: None,
+            source_row: None,
+            x_range: None,
         });
         total += run.line_height;
     }
@@ -2176,17 +2229,21 @@ fn flatten_inlines(
             }
             Inline::Superscript(children) => {
                 let previous = style.sup;
+                let previous_sub = style.sub;
                 style.sup = true;
                 style.sub = false;
                 flatten_inlines(children, out, style, link);
                 style.sup = previous;
+                style.sub = previous_sub;
             }
             Inline::Subscript(children) => {
                 let previous = style.sub;
+                let previous_sup = style.sup;
                 style.sub = true;
                 style.sup = false;
                 flatten_inlines(children, out, style, link);
                 style.sub = previous;
+                style.sup = previous_sup;
             }
             Inline::Link { url, children, .. } => {
                 let previous = style.link;
@@ -3299,5 +3356,123 @@ mod tests {
             (estimated - layout_total).abs() < theme.block_gap + 1.0,
             "estimate {estimated} vs layout {layout_total}"
         );
+    }
+
+    /// Count the horizontal 1px grid lines (the table's top + per-row bottom
+    /// separators) in a laid-out table.
+    fn horizontal_table_lines(lines: &[Line]) -> Vec<f32> {
+        let mut y: Vec<f32> = lines
+            .iter()
+            .flat_map(|line| {
+                line.decorations
+                    .iter()
+                    .filter(|decoration| decoration.h <= 1.5 && decoration.w > 40.0)
+                    .map(move |decoration| line.y + decoration.y)
+            })
+            .collect();
+        y.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        y.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        y
+    }
+
+    #[test]
+    fn every_table_row_draws_its_bottom_border() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        // A row whose columns wrap differently must still produce one bottom
+        // separator per row: the shortest column no longer ends at row_bottom.
+        let doc = Document::parse(
+            "| a | b |\n| - | - |\n| one | short |\n| this cell has enough words to wrap into several visual lines | x |\n",
+        );
+        let lines = layout_lines(&mut fonts, &doc, 0.0..2000.0, 220.0, &theme);
+        let separators = horizontal_table_lines(&lines);
+        // Top edge + one bottom edge for each of the three rows.
+        assert_eq!(
+            separators.len(),
+            4,
+            "expected 4 horizontal rules, got {separators:?}"
+        );
+    }
+
+    #[test]
+    fn fully_empty_table_rows_keep_their_band_and_separator() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("| a | b |\n| - | - |\n|  |  |\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+        // The empty body row still contributes a line (with the grid/bottom
+        // separator) between the header and the table's bottom edge.
+        let separators = horizontal_table_lines(&lines);
+        assert!(separators.len() >= 3, "empty row dropped: {separators:?}");
+        assert!(
+            lines.iter().any(|line| line.x_range.is_none()
+                && line.fragments.is_empty()
+                && !line.decorations.is_empty()),
+            "empty row carrier missing"
+        );
+    }
+
+    #[test]
+    fn block_images_honour_the_paragraph_alignment() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let left = layout_lines(
+            &mut fonts,
+            &Document::parse("![alt](x.png)\n"),
+            0.0..600.0,
+            600.0,
+            &theme,
+        );
+        let left_x = left
+            .iter()
+            .find_map(|line| line.image.as_ref().map(|p| p.x))
+            .expect("image");
+        assert!((left_x - theme.margin).abs() < 0.5);
+
+        let centered = layout_lines(
+            &mut fonts,
+            &Document::parse("<p align=\"center\">![alt](x.png)</p>\n"),
+            0.0..600.0,
+            600.0,
+            &theme,
+        );
+        let placement = centered
+            .iter()
+            .find_map(|line| line.image.clone())
+            .expect("centered image");
+        assert!(
+            placement.x > left_x + 40.0,
+            "centered image not shifted: {} vs {}",
+            placement.x,
+            left_x
+        );
+        let content_width = 600.0 - theme.margin * 2.0;
+        let expected = theme.margin + (content_width - placement.w) * 0.5;
+        assert!((placement.x - expected).abs() < 1.5);
+    }
+
+    #[test]
+    fn nested_sup_and_sub_restore_both_flags() {
+        let doc = Document::parse("<sup>a<sub>b</sub>c</sup>\n");
+        let BlockKind::Paragraph { inlines, .. } = &doc.blocks[0].kind else {
+            panic!("expected paragraph");
+        };
+        let runs = flatten(inlines);
+        let style_of = |needle: &str| {
+            runs.iter()
+                .find(|run| run.text.contains(needle))
+                .map(|run| run.style)
+                .expect("run")
+        };
+        assert!(style_of("a").sup && !style_of("a").sub);
+        assert!(style_of("b").sub && !style_of("b").sup);
+        // The outer <sup> is restored after the nested <sub> closes.
+        assert!(style_of("c").sup && !style_of("c").sub);
     }
 }

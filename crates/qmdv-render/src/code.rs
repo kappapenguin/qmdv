@@ -246,6 +246,7 @@ pub(crate) fn layout_code(
                     wrap: view.wrap,
                     default_color: theme.code_text,
                     block: 0,
+                    row: Some(index),
                     background: None,
                 },
                 &mut lines,
@@ -291,6 +292,9 @@ pub(crate) struct CodeRowSpec<'a> {
     pub wrap: bool,
     pub default_color: Color,
     pub block: usize,
+    /// Logical source row (0-based) inside the block, for the current-match
+    /// highlight.
+    pub row: Option<usize>,
     pub background: Option<Color>,
 }
 
@@ -539,6 +543,8 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
             decorations: Vec::new(),
             details: None,
             image: None,
+            source_row: spec.row,
+            x_range: None,
         });
     }
 
@@ -557,6 +563,8 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
             decorations: Vec::new(),
             details: None,
             image: None,
+            source_row: spec.row,
+            x_range: None,
         });
         rows = 1;
     }
@@ -633,8 +641,13 @@ pub(crate) fn clip_for_gutter(clip: Rect, gutter_width: f32) -> Rect {
     )
 }
 
+/// X origin of the code text (right of the fixed gutter + gap).
+pub(crate) fn text_origin_x(origin_x: f32, gutter_width: f32) -> f32 {
+    origin_x + gutter_width + GUTTER_GAP
+}
+
 /// The viewport used to draw code text: shifted by the horizontal scroll and
-/// the (fixed) gutter, clipped to the text area.
+/// the (fixed) gutter + gap, clipped to the text area.
 pub(crate) fn code_viewport(
     width: f32,
     height: f32,
@@ -645,7 +658,7 @@ pub(crate) fn code_viewport(
     clip: Rect,
 ) -> Viewport {
     Viewport::new(width, height, scroll_y)
-        .with_origin(origin.0 + gutter_width - h_scroll, origin.1)
+        .with_origin(text_origin_x(origin.0, gutter_width) - h_scroll, origin.1)
         .with_clip(clip)
 }
 
