@@ -89,14 +89,24 @@ fn is_ident_continue(byte: u8) -> bool {
 
 /// Whether the byte at `index` starts a line comment.
 ///
-/// * `//` and `--` may appear anywhere.
+/// * `//` may appear anywhere.
+/// * `--` only starts a comment at the line start or after whitespace, and
+///   only when followed by whitespace or the end of the line. This keeps
+///   command-line flags (`--flag`), operators (`i--`) and `a--b` uncoloured
+///   while still matching SQL (`-- note`) and Lua-style comments.
 /// * `#` only starts a comment at the line start or after whitespace (so
 ///   `$#`, `C#` and `a#b` are not comments).
 /// * `;` only starts a comment as the first non-whitespace character (INI).
 fn starts_comment(bytes: &[u8], index: usize) -> bool {
     match (bytes[index], bytes.get(index + 1)) {
         (b'/', Some(b'/')) => true,
-        (b'-', Some(b'-')) => true,
+        (b'-', Some(b'-')) => {
+            let before = index == 0 || bytes[index - 1].is_ascii_whitespace();
+            let after = !bytes
+                .get(index + 2)
+                .is_some_and(|byte| !byte.is_ascii_whitespace());
+            before && after
+        }
         (b'#', _) => index == 0 || bytes[index - 1].is_ascii_whitespace(),
         (b';', _) => bytes[..index].iter().all(u8::is_ascii_whitespace),
         _ => false,
@@ -257,6 +267,34 @@ mod tests {
         assert!(kinds("x = 1; y = 2")
             .iter()
             .all(|(_, k)| *k != GenericKind::Comment));
+    }
+
+    #[test]
+    fn double_dash_only_comments_when_standalone() {
+        // Real comments: at the line start or after whitespace, followed by a
+        // space or the line end.
+        for line in ["-- sql comment", "  -- indented", "x = 1 -- trailing"] {
+            assert!(
+                kinds(line)
+                    .iter()
+                    .any(|(_, kind)| *kind == GenericKind::Comment),
+                "{line:?} should contain a comment"
+            );
+        }
+        // Command-line flags, decrement operators and dashed identifiers are
+        // not comments.
+        for line in ["--flag", "  --flag value", "i--", "a--b", "x -= 1; i--;"] {
+            assert!(
+                kinds(line)
+                    .iter()
+                    .all(|(_, kind)| *kind != GenericKind::Comment),
+                "{line:?} must not be coloured as a comment"
+            );
+        }
+        // `---` starts with `--` followed by `-`: not a comment either.
+        assert!(kinds("--- horizontal rule")
+            .iter()
+            .all(|(_, kind)| *kind != GenericKind::Comment));
     }
 
     #[test]

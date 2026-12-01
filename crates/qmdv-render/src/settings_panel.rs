@@ -167,8 +167,12 @@ impl SettingsPanel {
         let style = SettingsPanelStyle::from_theme(theme);
         let window_w = window_w.max(1.0);
         let window_h = window_h.max(1.0);
-        let width = style.width.min((window_w - style.margin * 2.0).max(160.0));
-        let height = (window_h - style.margin * 2.0).max(120.0);
+        // A window smaller than the preferred margins must still contain the
+        // whole card: drop below the comfortable 160×120 minimum instead of
+        // letting the panel hang off the edge.
+        let width = style.width.min((window_w - style.margin * 2.0).max(1.0));
+        let width = width.min(window_w);
+        let height = (window_h - style.margin * 2.0).max(1.0).min(window_h);
         let x = ((window_w - width) * 0.5).max(0.0);
         let y = ((window_h - height) * 0.5).max(0.0);
         let rect = Rect::new(x, y, width, height);
@@ -830,6 +834,28 @@ mod tests {
         assert!(panel.rect.y + panel.rect.height <= 400.0 + 0.01);
         // Every item still has a positive size.
         assert!(panel.items.iter().all(|item| item.rect.width > 0.0));
+    }
+
+    #[test]
+    fn tiny_windows_still_contain_the_whole_panel() {
+        // Below the old 160×120 minimum the card must shrink with the window
+        // instead of hanging off the right/bottom edge.
+        for (width, height) in [
+            (159.0, 119.0),
+            (120.0, 90.0),
+            (40.0, 30.0),
+            (1.0, 1.0),
+            (0.0, f32::NAN),
+        ] {
+            let panel =
+                SettingsPanel::compute(width, height, &Theme::light(), &Settings::default(), 0.0);
+            assert!(panel.rect.width > 0.0 && panel.rect.width <= width.max(1.0) + 0.01);
+            assert!(panel.rect.height > 0.0 && panel.rect.height <= height.max(1.0) + 0.01);
+            assert!(panel.rect.x >= 0.0);
+            assert!(panel.rect.y >= 0.0);
+            assert!(panel.rect.x + panel.rect.width <= width.max(1.0) + 0.01);
+            assert!(panel.rect.y + panel.rect.height <= height.max(1.0) + 0.01);
+        }
     }
 
     #[test]

@@ -260,9 +260,9 @@ fn read_dir_sorted(dir: &Path) -> Vec<DirEntryData> {
     };
     for entry in read_dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        // Hidden entries (`.git`, `.env`, …) and build/dependency caches are
-        // never shown; skip them before any metadata syscall.
-        if is_ignored_name(&name) {
+        // Hidden entries (`.git`, `.env`, …) are never shown; skip them before
+        // any metadata syscall.
+        if name.starts_with('.') {
             continue;
         }
         let path = entry.path();
@@ -275,18 +275,45 @@ fn read_dir_sorted(dir: &Path) -> Vec<DirEntryData> {
             Ok(kind) => kind.is_dir(),
             Err(_) => path.is_dir(),
         };
+        // Build/dependency directory names only hide *directories*: a regular
+        // text file called `target` or `node_modules` is still viewable.
+        if is_dir && is_ignored_dir_name(&name) {
+            continue;
+        }
         // Files with a known binary extension are hidden from the tree;
         // everything else (text, unknown extensions, extension-less files) is
         // offered because the code viewer accepts any NUL-free text.
         if !is_dir && !is_viewable_path(&path) {
             continue;
         }
-        entries.push(DirEntryData { name, path, is_dir });
+        if !push_dir_entry(&mut entries, DirEntryData { name, path, is_dir }) {
+            // A pathological directory (tens of thousands of entries) must not
+            // block the UI; the tail is dropped.
+            break;
+        }
     }
     // Directories first, then case-insensitive name order. Compute the sort
     // keys once instead of lowercasing both names on every comparison.
     entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
     entries
+}
+
+/// Maximum number of entries read from one directory.
+///
+/// The sidebar is a browsing aid, not a file manager: reading a directory with
+/// hundreds of thousands of entries (e.g. a package cache) would freeze the UI
+/// before the first frame. 4,000 rows are far more than a sidebar can show.
+pub const MAX_DIR_ENTRIES: usize = 4_000;
+
+/// Append `entry` unless the per-directory limit is reached.
+///
+/// Returns `false` when the limit was hit so the caller can stop reading.
+fn push_dir_entry(entries: &mut Vec<DirEntryData>, entry: DirEntryData) -> bool {
+    if entries.len() >= MAX_DIR_ENTRIES {
+        return false;
+    }
+    entries.push(entry);
+    true
 }
 
 /// Directory names that are always hidden from the sidebar (case-insensitive).
@@ -299,12 +326,12 @@ const IGNORED_DIR_NAMES: &[&str] = &[
     ".vscode",
 ];
 
-/// Whether a file/directory name should be hidden from the tree.
+/// Whether a *directory* name is a build/dependency cache that is hidden.
 ///
-/// Every dot-prefixed name (`.git`, `.env`, …) is hidden along with common
-/// dependency/build directories such as `node_modules` and `target`.
-fn is_ignored_name(name: &str) -> bool {
-    name.starts_with('.') || IGNORED_DIR_NAMES.contains(&name.to_ascii_lowercase().as_str())
+/// This never applies to files: only [`read_dir_sorted`]'s directory branch
+/// calls it, so a text file named `target` or `node_modules` stays visible.
+fn is_ignored_dir_name(name: &str) -> bool {
+    IGNORED_DIR_NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// Filesystem-independent identity key for a path.
@@ -713,5 +740,57 @@ mod tests {
             );
             assert!(is_viewable_path(Path::new(path)));
         }
+    }
+
+    #[test]
+    fn ignored_directory_names_only_hide_directories() {
+        let temp = TempDir::new("ignored-dirs");
+        std::fs::create_dir_all(temp.root.join("target")).expect("create target dir");
+        std::fs::create_dir_all(temp.root.join("node_modules")).expect("create modules dir");
+        std::fs::write(temp.root.join("target_file.txt"), "x\n").expect("write");
+        let state = TreeState::new(&temp.root);
+        let listed = names(&state);
+        assert!(!listed.contains(&"target".to_owned()));
+        assert!(!listed.contains(&"node_modules".to_owned()));
+
+        // Same names as *files* are ordinary text and must stay visible.
+        let files = TempDir::new("ignored-files");
+        std::fs::write(files.root.join("target"), "not a build dir\n").expect("write target");
+        std::fs::write(files.root.join("node_modules"), "text\n").expect("write modules");
+        let state = TreeState::new(&files.root);
+        let listed = names(&state);
+        assert!(listed.contains(&"target".to_owned()));
+        assert!(listed.contains(&"node_modules".to_owned()));
+        assert!(is_ignored_dir_name("Target"));
+        assert!(!is_ignored_dir_name("target_file.txt"));
+    }
+
+    #[test]
+    fn directory_reads_stop_at_the_entry_limit() {
+        assert_eq!(MAX_DIR_ENTRIES, 4_000);
+        let mut entries: Vec<DirEntryData> = (0..MAX_DIR_ENTRIES - 1)
+            .map(|index| DirEntryData {
+                name: format!("file{index}.md"),
+                path: PathBuf::from(format!("file{index}.md")),
+                is_dir: false,
+            })
+            .collect();
+        let last = DirEntryData {
+            name: "last.md".to_owned(),
+            path: PathBuf::from("last.md"),
+            is_dir: false,
+        };
+        assert!(push_dir_entry(&mut entries, last));
+        assert_eq!(entries.len(), MAX_DIR_ENTRIES);
+        let overflow = DirEntryData {
+            name: "overflow.md".to_owned(),
+            path: PathBuf::from("overflow.md"),
+            is_dir: false,
+        };
+        assert!(
+            !push_dir_entry(&mut entries, overflow),
+            "the limit must reject extra rows"
+        );
+        assert_eq!(entries.len(), MAX_DIR_ENTRIES);
     }
 }

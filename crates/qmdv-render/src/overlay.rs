@@ -104,6 +104,28 @@ pub fn draw_autoscroll_indicator(
     radius: f32,
     theme: &Theme,
 ) {
+    draw_autoscroll_indicator_in(
+        pixmap,
+        cx,
+        cy,
+        radius,
+        theme,
+        Rect::new(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32),
+    );
+}
+
+/// Draw the indicator clipped to `clip` (window physical px).
+///
+/// The app passes the document `content_rect` so the disc cannot spill over
+/// the tab bar or the sidebar. The clip is intersected with the pixmap.
+pub fn draw_autoscroll_indicator_in(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    theme: &Theme,
+    clip: Rect,
+) {
     if !cx.is_finite() || !cy.is_finite() {
         return;
     }
@@ -114,7 +136,12 @@ pub fn draw_autoscroll_indicator(
     };
     let accent = theme.link;
     let clip = Clip::from_rect(
-        Rect::new(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32),
+        Rect::new(
+            clip.x.max(0.0),
+            clip.y.max(0.0),
+            clip.width.min(pixmap.width() as f32),
+            clip.height.min(pixmap.height() as f32),
+        ),
         pixmap,
     );
 
@@ -341,5 +368,26 @@ mod tests {
         draw_autoscroll_indicator(&mut pixmap, f32::NAN, 5.0, 18.0, &theme);
         draw_autoscroll_indicator(&mut pixmap, 5.0, f32::INFINITY, 18.0, &theme);
         assert_eq!(pixmap.data(), before.as_slice());
+    }
+
+    #[test]
+    fn drawing_respects_an_explicit_content_clip() {
+        let theme = Theme::light();
+        let mut pixmap = Pixmap::new(80, 80).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        // Only the left half of the surface is the document body.
+        draw_autoscroll_indicator_in(
+            &mut pixmap,
+            40.0,
+            40.0,
+            18.0,
+            &theme,
+            Rect::new(0.0, 0.0, 40.0, 80.0),
+        );
+        assert!(painted(&pixmap, 22, 40), "inside the clip is painted");
+        assert!(
+            !painted(&pixmap, 50, 40),
+            "the right half (tab bar / sidebar area) stays untouched"
+        );
     }
 }

@@ -14,6 +14,9 @@
 //! * Larger files keep only parse-state [checkpoints](HighlightJob) every
 //!   [`CHECKPOINT_INTERVAL`] lines; visible rows are highlighted on demand from
 //!   the nearest checkpoint. This keeps RAM flat while scrolling.
+//! * Generic (plain-text / unknown-language) content is stateless per line, so
+//!   it never walks the file at all: visible rows are tokenized on demand
+//!   regardless of file size.
 //! * The app skips highlighting altogether above
 //!   [`MAX_CHECKPOINT_FILE_BYTES`], where a full parse would cost more than the
 //!   view is worth.
@@ -244,7 +247,9 @@ impl Highlighter {
     ///
     /// `full == true` keeps every line's spans (files up to
     /// [`MAX_FULL_FILE_BYTES`]); `full == false` keeps only parse checkpoints
-    /// and highlights visible ranges on demand.
+    /// and highlights visible ranges on demand. Generic (Plain Text) sources
+    /// ignore `full`: their line-independent spans are always computed on
+    /// demand.
     pub fn prepare(
         &self,
         source: &LineSource,
@@ -256,6 +261,10 @@ impl Highlighter {
     }
 
     /// Like [`Highlighter::prepare`] with an explicit tab width.
+    ///
+    /// Generic (Plain Text) sources are line-independent: no spans and no
+    /// checkpoints are retained, so even a multi-megabyte file is prepared in
+    /// constant time and visible rows are tokenized on demand.
     pub fn prepare_with_tab_width(
         &self,
         source: &LineSource,
@@ -264,6 +273,16 @@ impl Highlighter {
         full: bool,
         tab_width: usize,
     ) -> HighlightJob {
+        if syntax.name == self.plain_text().name {
+            return HighlightJob {
+                highlighter: *self,
+                dark,
+                generic: true,
+                tab_width,
+                full_spans: None,
+                checkpoints: Vec::new(),
+            };
+        }
         let line_count = source.line_count();
         let mut lines = self.line_highlighter(syntax, dark);
         let mut checkpoints = Vec::new();
@@ -287,7 +306,7 @@ impl Highlighter {
         HighlightJob {
             highlighter: *self,
             dark,
-            generic: syntax.name == self.plain_text().name,
+            generic: false,
             tab_width,
             full_spans,
             checkpoints,
@@ -356,18 +375,13 @@ impl<'a> LineHighlighter<'a> {
     /// When the syntax is Plain Text (unknown language / unknown file type),
     /// the generic GitHub-palette tokenizer is used instead of syntect's
     /// single-colour output, so comments / strings / numbers / keywords are
-    /// still visually distinct.
+    /// still visually distinct. Generic tokenizing is line-independent, so the
+    /// (comparatively expensive) parse state is not advanced for it.
     pub fn highlight_line(&mut self, line: &str) -> Vec<StyledSpan> {
-        let parsed = self.parse_state.parse_line(line, self.syntax_set);
         if self.generic {
-            return generic_spans(line)
-                .into_iter()
-                .map(|(range, kind)| StyledSpan {
-                    range,
-                    style: generic::generic_style(kind, self.dark),
-                })
-                .collect();
+            return generic_line_spans(line, self.dark);
         }
+        let parsed = self.parse_state.parse_line(line, self.syntax_set);
         let Ok(ops) = parsed else {
             return if line.is_empty() {
                 Vec::new()
@@ -404,6 +418,17 @@ impl<'a> LineHighlighter<'a> {
     }
 }
 
+/// Style the generic tokens of one line with the GitHub palette.
+fn generic_line_spans(line: &str, dark: bool) -> Vec<StyledSpan> {
+    generic_spans(line)
+        .into_iter()
+        .map(|(range, kind)| StyledSpan {
+            range,
+            style: generic::generic_style(kind, dark),
+        })
+        .collect()
+}
+
 /// Prepared highlighting data for one file (or one Markdown code block).
 #[derive(Debug)]
 pub struct HighlightJob {
@@ -412,9 +437,10 @@ pub struct HighlightJob {
     /// Plain-text job: [`generic_spans`] supplies the token colours.
     generic: bool,
     tab_width: usize,
-    /// Every line's spans for small files; `None` for checkpointed jobs.
+    /// Every line's spans for small non-generic files; `None` for
+    /// checkpointed and generic jobs.
     full_spans: Option<Vec<Vec<StyledSpan>>>,
-    /// Parse-state checkpoints (empty for full jobs).
+    /// Parse-state checkpoints (empty for full and generic jobs).
     checkpoints: Vec<Checkpoint>,
 }
 
@@ -422,6 +448,14 @@ impl HighlightJob {
     /// Whether this job holds every line's spans in memory.
     pub fn is_full(&self) -> bool {
         self.full_spans.is_some()
+    }
+
+    /// Whether this job uses the line-independent generic palette.
+    ///
+    /// Generic jobs never retain spans or checkpoints; every range is
+    /// tokenized directly from the requested rows.
+    pub fn is_generic(&self) -> bool {
+        self.generic
     }
 
     /// The theme polarity this job was prepared for.
@@ -441,6 +475,10 @@ impl HighlightJob {
 
     /// Spans for rows `[first, last)`, computed from the nearest checkpoint for
     /// checkpointed jobs. Never keeps more than the requested range in memory.
+    ///
+    /// Generic jobs skip both the full-span table and the checkpoints: every
+    /// requested row is tokenized directly, so a 10 MB log file costs the same
+    /// as a 10-line one for the visible rows.
     pub fn spans_for_range(
         &self,
         source: &LineSource,
@@ -452,6 +490,16 @@ impl HighlightJob {
         let last = last.min(count).max(first);
         if last == first {
             return Vec::new();
+        }
+        if self.generic {
+            let mut out = Vec::with_capacity(last - first);
+            for index in first..last {
+                let display = source
+                    .display_line(index, self.tab_width)
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
+                out.push(generic_line_spans(&display, self.dark));
+            }
+            return out;
         }
         if let Some(full_spans) = &self.full_spans {
             return full_spans[first..last].to_vec();
@@ -860,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_checkpoints_reproduce_full_highlighting() {
+    fn generic_ranges_match_full_highlighting_without_checkpoints() {
         let mut text = String::new();
         for i in 0..450 {
             text.push_str(&format!("key{i} = \"value\" # note {i}\n"));
@@ -870,7 +918,12 @@ mod tests {
         let syntax = highlighter.syntax_for_token("unknown-ext");
         let full = highlighter.prepare(&source, syntax, false, true);
         let checkpointed = highlighter.prepare(&source, syntax, false, false);
-        assert!(checkpointed.checkpoint_count() >= 4);
+        // Generic tokenizing is line-independent: no preparse, no checkpoints.
+        assert!(full.is_generic());
+        assert!(checkpointed.is_generic());
+        assert!(full.full_spans().is_none());
+        assert_eq!(full.checkpoint_count(), 0);
+        assert_eq!(checkpointed.checkpoint_count(), 0);
         for (first, last) in [(0, 3), (99, 102), (440, 450)] {
             assert_eq!(
                 checkpointed.spans_for_range(&source, first, last),
@@ -878,6 +931,40 @@ mod tests {
                 "generic range {first}..{last}"
             );
         }
+    }
+
+    #[test]
+    fn generic_preparation_does_not_walk_large_sources() {
+        // > 512 KiB (the full-span limit): a generic job must still be
+        // prepared without walking the file and must tokenize only the
+        // requested visible rows.
+        let line = "key = 0x10 # note\n";
+        let repeats = MAX_FULL_FILE_BYTES / line.len() + 2_048;
+        let text = line.repeat(repeats);
+        assert!(text.len() > MAX_FULL_FILE_BYTES);
+        let source = LineSource::from_text(&text);
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("unknown-ext");
+        let job = highlighter.prepare(&source, syntax, false, true);
+
+        assert!(job.is_generic());
+        assert!(job.full_spans().is_none(), "no per-line spans are retained");
+        assert_eq!(job.checkpoint_count(), 0, "no checkpoints are prepared");
+
+        let first = 4_000;
+        let rows = job.spans_for_range(&source, first, first + 2);
+        assert_eq!(rows.len(), 2, "only the requested rows are returned");
+        // The rows carry the same generic colours as a standalone one-line job.
+        let display = source.display_line(first, TAB_WIDTH).unwrap().into_owned();
+        let single = LineSource::from_text(&display);
+        let expected = highlighter
+            .prepare(&single, syntax, false, true)
+            .spans_for_line(&single, 0);
+        assert_eq!(rows[0], expected);
+        // Out-of-range requests still clamp without touching the whole file.
+        assert!(job
+            .spans_for_range(&source, 1_000_000, 1_000_100)
+            .is_empty());
     }
 
     #[test]

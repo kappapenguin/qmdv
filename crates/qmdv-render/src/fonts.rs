@@ -158,6 +158,70 @@ pub fn drop_chinese_fonts(db: &mut fontdb::Database) -> usize {
     removed
 }
 
+/// Known Japanese font families (case-insensitive exact match).
+///
+/// Used as a safety valve for the Chinese-font filter: dropping Chinese faces
+/// is only safe when a Japanese font remains to render Japanese text. If none
+/// of these is installed, [`system_font_database`] keeps every font (tofu is
+/// worse than Chinese glyph shapes).
+const JAPANESE_FAMILIES: &[&str] = &[
+    // Windows
+    "Yu Gothic",
+    "Yu Gothic UI",
+    "Yu Mincho",
+    "Meiryo",
+    "Meiryo UI",
+    "MS Gothic",
+    "MS PGothic",
+    "MS UI Gothic",
+    "MS Mincho",
+    "MS PMincho",
+    "BIZ UDGothic",
+    "BIZ UDMincho",
+    // macOS
+    "Hiragino Sans",
+    "Hiragino Kaku Gothic ProN",
+    "Hiragino Kaku Gothic StdN",
+    "Hiragino Maru Gothic ProN",
+    "Hiragino Mincho ProN",
+    // Open-source / Linux / Android
+    "Noto Sans CJK JP",
+    "Noto Serif CJK JP",
+    "Noto Sans JP",
+    "Noto Serif JP",
+    "Source Han Sans JP",
+    "Source Han Serif JP",
+    // Localized family names
+    "游ゴシック",
+    "游明朝",
+    "メイリオ",
+    "ヒラギノ角ゴシック",
+    "ヒラギノ明朝",
+];
+
+/// Whether `name` is a known Japanese font family.
+pub fn is_japanese_family(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && JAPANESE_FAMILIES
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Whether any face in `families` is a Japanese font.
+fn has_japanese_font<'a>(families: impl Iterator<Item = &'a str>) -> bool {
+    families.into_iter().any(is_japanese_family)
+}
+
+/// Whether `db` contains at least one Japanese font family.
+///
+/// The Chinese-only faces are only removed when this is `true`: otherwise the
+/// viewer would have no Japanese font left and would render tofu.
+pub fn database_has_japanese_font(db: &fontdb::Database) -> bool {
+    db.faces()
+        .any(|face| has_japanese_font(face.families.iter().map(|(name, _)| name.as_str())))
+}
+
 /// Generic `sans-serif` candidates per platform, most preferred first.
 #[cfg(target_os = "windows")]
 const SANS_SERIF_CANDIDATES: &[&str] = &["Yu Gothic UI", "Yu Gothic", "Meiryo", "Segoe UI"];
@@ -211,10 +275,16 @@ fn set_generic_families(db: &mut fontdb::Database) {
 }
 
 /// Build a Japanese-first system font database (`fontdb` + generic families).
+///
+/// Chinese-only faces are dropped **only when a Japanese font remains**: on a
+/// machine without any Japanese font dropping them would leave nothing to
+/// shape CJK with (tofu), so the filter is skipped instead.
 pub fn system_font_database() -> fontdb::Database {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
-    drop_chinese_fonts(&mut db);
+    if database_has_japanese_font(&db) {
+        drop_chinese_fonts(&mut db);
+    }
     set_generic_families(&mut db);
     db
 }
@@ -409,6 +479,43 @@ mod tests {
         ));
         // No family names -> never dropped.
         assert!(!is_chinese_only_face(std::iter::empty::<&str>()));
+    }
+
+    #[test]
+    fn japanese_font_detection_guards_the_chinese_filter() {
+        for name in [
+            "Yu Gothic",
+            "Yu Gothic UI",
+            "Meiryo",
+            "Noto Sans CJK JP",
+            "Noto Sans JP",
+            "Hiragino Sans",
+            "Hiragino Kaku Gothic ProN",
+            "MS Gothic",
+            "游ゴシック",
+            "メイリオ",
+        ] {
+            assert!(is_japanese_family(name), "{name} is a Japanese font");
+            assert!(is_japanese_family(&name.to_ascii_uppercase()));
+        }
+        for name in [
+            "SimSun",
+            "Microsoft YaHei",
+            "Noto Sans CJK SC",
+            "Segoe UI",
+            "",
+            "   ",
+        ] {
+            assert!(!is_japanese_family(name), "{name} is not Japanese");
+        }
+
+        assert!(has_japanese_font(["SimSun", "Meiryo"].into_iter()));
+        assert!(!has_japanese_font(
+            ["SimSun", "Microsoft YaHei"].into_iter()
+        ));
+        assert!(!has_japanese_font(std::iter::empty::<&str>()));
+        // An empty database cannot vouch for Japanese coverage.
+        assert!(!database_has_japanese_font(&fontdb::Database::new()));
     }
 
     #[cfg(windows)]

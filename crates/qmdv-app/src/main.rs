@@ -11,7 +11,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use notify::event::{AccessKind, AccessMode, EventKind};
@@ -28,7 +28,7 @@ use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_F
 use qmdv_render::context_menu::{
     draw_context_menu, ContextMenu, ContextMenuStyle, MenuAction, MenuItem,
 };
-use qmdv_render::overlay::{draw_autoscroll_indicator, AUTOSCROLL_INDICATOR_RADIUS};
+use qmdv_render::overlay::{draw_autoscroll_indicator_in, AUTOSCROLL_INDICATOR_RADIUS};
 use qmdv_render::scrollbar::{
     draw_scrollbar, in_hover_zone_with_margin, ScrollbarGeometry, ScrollbarHit,
     SCROLLBAR_HOVER_MARGIN, SCROLLBAR_WIDTH,
@@ -383,6 +383,9 @@ fn resolve_path(cwd: &Path, path: PathBuf) -> PathBuf {
 }
 
 /// First `README.md` (case-insensitive) directly inside `dir`.
+///
+/// A directory named `readme.md` is not a document: only regular files are
+/// considered, so opening a folder never tries to load a directory as Markdown.
 fn find_readme(dir: &Path) -> Option<PathBuf> {
     let mut matches: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
@@ -394,6 +397,7 @@ fn find_readme(dir: &Path) -> Option<PathBuf> {
                 .eq_ignore_ascii_case("readme.md")
         })
         .map(|entry| entry.path())
+        .filter(|path| path.is_file())
         .collect();
     matches.sort();
     matches.into_iter().next()
@@ -571,7 +575,7 @@ fn main() {
     let proxy = event_loop.create_proxy();
 
     let (settings, settings_warning) = qmdv_core::settings::load_default();
-    if let Some(warning) = settings_warning {
+    if let Some(warning) = &settings_warning {
         eprintln!("qmdv: {warning}");
     }
     let settings_path = qmdv_core::settings::config_path();
@@ -583,6 +587,7 @@ fn main() {
         started,
         proxy,
         settings,
+        settings_warning,
         settings_path,
     );
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -703,11 +708,22 @@ fn scale_with_override(window_scale: f32, forced: Option<f32>) -> f32 {
         .unwrap_or(real)
 }
 
+/// `QMDV_FORCE_SCALE` parsed once per process for the debug override.
+///
+/// Reading the environment on every frame (and every new window) is
+/// unnecessary work and can be slow on some platforms; the value cannot change
+/// meaningfully while the app runs.
+fn forced_scale_override() -> Option<f32> {
+    static FORCED: OnceLock<Option<f32>> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        std::env::var("QMDV_FORCE_SCALE")
+            .ok()
+            .and_then(|value| value.trim().parse::<f32>().ok())
+    })
+}
+
 fn effective_scale(window_scale: f32) -> f32 {
-    let forced = std::env::var("QMDV_FORCE_SCALE")
-        .ok()
-        .and_then(|value| value.trim().parse::<f32>().ok());
-    scale_with_override(window_scale, forced)
+    scale_with_override(window_scale, forced_scale_override())
 }
 
 /// Ratio applied to physical scroll offsets / drawer width on a DPI change.
@@ -889,6 +905,67 @@ fn settings_appearance_differs(a: &Settings, b: &Settings) -> bool {
         || a.custom_theme != b.custom_theme
         || a.font_size != b.font_size
         || a.font_weight != b.font_weight
+}
+
+/// Human-readable warning for a settings file that failed to parse at startup.
+fn settings_load_notice(warning: &str) -> String {
+    format!("設定の読み込みに失敗したため既定値を適用しました: {warning}")
+}
+
+/// Human-readable warning for duplicated shortcut bindings.
+///
+/// Returns `None` when there is no conflict, so the panel can show nothing.
+fn shortcut_conflict_notice(conflicts: &[(String, Vec<String>)]) -> Option<String> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = conflicts
+        .iter()
+        .map(|(key, ids)| {
+            let names: Vec<&str> = ids
+                .iter()
+                .map(|id| {
+                    let label = qmdv_core::settings::command_label(id);
+                    if label.is_empty() {
+                        id.as_str()
+                    } else {
+                        label
+                    }
+                })
+                .collect();
+            format!("{key}（{}）", names.join("・"))
+        })
+        .collect();
+    Some(format!(
+        "ショートカットが重複しています: {}",
+        parts.join(" / ")
+    ))
+}
+
+/// Combine the startup load warning and any current shortcut conflicts into
+/// the settings-panel status line.
+fn settings_notices(
+    load_warning: Option<&str>,
+    conflicts: &[(String, Vec<String>)],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(warning) = load_warning {
+        parts.push(warning.to_owned());
+    }
+    if let Some(conflict) = shortcut_conflict_notice(conflicts) {
+        parts.push(conflict);
+    }
+    (!parts.is_empty()).then(|| parts.join(" / "))
+}
+
+/// Whether the right-click "コピー" item should be enabled for a normal
+/// text selection.
+///
+/// A selection whose anchor and focus coincide, or whose extracted text is
+/// empty (e.g. a drag over whitespace), copies nothing and must be disabled.
+fn copy_is_available(selection: Option<Selection>, extracted_text: Option<&str>) -> bool {
+    selection.is_some_and(|selection| !selection.is_empty())
+        && extracted_text.is_some_and(|text| !text.is_empty())
 }
 
 /// The earlier of two optional deadlines.
@@ -1481,6 +1558,19 @@ impl WindowState {
 
     fn toolbar_layout(&self) -> ToolbarLayout {
         ToolbarLayout::compute(self.ui_width(), self.toolbar_style)
+    }
+
+    /// Toolbar action under a point, ignoring buttons that are disabled for the
+    /// active tab.
+    ///
+    /// The wrap button is drawn disabled for Markdown tabs; hovering it must not
+    /// promise a click with a pointer cursor.
+    fn enabled_toolbar_hit(&self, x: f32, y: f32) -> Option<ToolbarAction> {
+        let action = self.toolbar_layout().hit(x, y)?;
+        if action == ToolbarAction::ToggleWrap && !self.toolbar_state().wrap_available {
+            return None;
+        }
+        Some(action)
     }
 
     fn toolbar_state(&self) -> ToolbarState {
@@ -2481,6 +2571,23 @@ impl WindowState {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Whether the context-menu "コピー" item can do anything.
+    ///
+    /// A click without a real drag leaves an anchor == focus selection, and a
+    /// drag over whitespace extracts an empty string; both must disable copy.
+    fn copy_available(&self) -> bool {
+        if self.whole_document_selected {
+            // `select_all` only succeeds when there is a non-empty document;
+            // building the whole text index just to enable a menu item would
+            // stall on large files.
+            return self
+                .selection
+                .is_some_and(|selection| !selection.is_empty());
+        }
+        let text = self.copy_selection();
+        copy_is_available(self.selection, text.as_deref())
+    }
+
     // ------------------------------------------------------------------
     // Sidebar
     // ------------------------------------------------------------------
@@ -2736,14 +2843,17 @@ impl WindowState {
         }
 
         // Browser-style autoscroll indicator, anchored to the middle click.
+        // Clipped to the document body so the disc cannot spill into the tab
+        // bar or the sidebar.
         if fonts_loaded {
             if let Some(session) = self.autoscroll {
-                draw_autoscroll_indicator(
+                draw_autoscroll_indicator_in(
                     pixmap,
                     session.anchor.0,
                     session.anchor.1,
                     autoscroll_radius,
                     &self.theme,
+                    content_rect,
                 );
             }
         }
@@ -2881,11 +2991,14 @@ struct App {
     settings_reload_at: Option<Instant>,
     /// Status line shown in the settings panel (save errors / warnings).
     settings_status: Option<String>,
+    /// Startup load failure, shown again whenever the panel is opened.
+    settings_load_warning: Option<String>,
     /// Watches the directory containing `settings.json`.
     settings_watcher: Option<RecommendedWatcher>,
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         initial_tabs: TabSet,
         initial_root: Option<PathBuf>,
@@ -2893,10 +3006,16 @@ impl App {
         started: Instant,
         proxy: EventLoopProxy<UserEvent>,
         settings: Settings,
+        settings_load_error: Option<String>,
         settings_path: Option<PathBuf>,
     ) -> Self {
         let image_senders = Self::spawn_image_workers(&proxy);
         let shortcut_index = build_shortcut_index(&settings);
+        let settings_load_warning = settings_load_error.map(|error| settings_load_notice(&error));
+        let settings_status = settings_notices(
+            settings_load_warning.as_deref(),
+            &settings.shortcut_conflicts(),
+        );
         let mut app = Self {
             windows: HashMap::new(),
             fonts: Fonts::new(),
@@ -2930,13 +3049,22 @@ impl App {
             settings_save_at: None,
             settings_saved_at: None,
             settings_reload_at: None,
-            settings_status: None,
+            settings_status,
+            settings_load_warning,
             settings_watcher: None,
         };
         if !bench {
             app.start_settings_watcher();
         }
         app
+    }
+
+    /// Current startup/duplicate warnings for the settings panel footer.
+    fn settings_notice(&self) -> Option<String> {
+        settings_notices(
+            self.settings_load_warning.as_deref(),
+            &self.settings.shortcut_conflicts(),
+        )
     }
 
     /// Watch the directory holding `settings.json` so external edits are
@@ -3024,7 +3152,8 @@ impl App {
                 let appearance = settings_appearance_differs(&self.settings, &settings);
                 self.settings = settings;
                 self.apply_settings(appearance);
-                self.settings_status = None;
+                // Keep startup warnings visible; a fixed conflict disappears.
+                self.settings_status = self.settings_notice();
             }
             Err(error) => {
                 self.settings_status = Some(format!("設定を再読み込みできません: {error}"));
@@ -3177,6 +3306,10 @@ impl App {
             self.request_redraw_all();
             return;
         };
+        // Opening the file is the point where the user expects external edits
+        // to be picked up: make sure the watcher is running even if the config
+        // directory was created by something other than a save.
+        self.start_settings_watcher();
         if !path.exists() {
             if let Err(error) = self.settings.clone().sanitized().save(&path) {
                 self.settings_status = Some(format!("設定を保存できません: {error}"));
@@ -3184,10 +3317,12 @@ impl App {
                 return;
             }
             self.settings_saved_at = Some(Instant::now());
+            // The save created the config directory; watch it now.
+            self.start_settings_watcher();
         }
         match open::that_detached(&path) {
             Ok(()) => {
-                self.settings_status = None;
+                self.settings_status = self.settings_notice();
             }
             Err(error) => {
                 self.settings_status = Some(format!("設定ファイルを開けません: {error}"));
@@ -3196,8 +3331,8 @@ impl App {
         self.request_redraw_all();
     }
 
-    /// Open/close the settings overlay and clear stale status text when it is
-    /// opened again.
+    /// Open/close the settings overlay and refresh the startup warnings when it
+    /// is opened (the panel is where those warnings are surfaced).
     fn toggle_settings_panel(&mut self, window_id: WindowId) {
         let opened = {
             let Some(state) = self.windows.get_mut(&window_id) else {
@@ -3208,7 +3343,7 @@ impl App {
             state.settings_open
         };
         if opened {
-            self.settings_status = None;
+            self.settings_status = self.settings_notice();
         }
     }
 
@@ -3897,6 +4032,10 @@ impl App {
                     "ps1", "html", "css", "yaml", "yml", "ini", "cfg", "log",
                 ],
             )
+            // Extension-less files (`Makefile`, `LICENSE`, `.env`, …) and
+            // unknown extensions must be selectable: the viewer classifies
+            // them by content, not by a filter.
+            .add_filter("すべてのファイル", &["*"])
             .pick_file();
         // The synchronous dialog swallows the key-release events for modifiers
         // held while it opened; reset them so Ctrl/Cmd cannot stick down.
@@ -4104,7 +4243,7 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
-        let has_selection = state.selection.is_some() || state.whole_document_selected;
+        let has_selection = state.copy_available();
         let items = vec![
             MenuItem::new("コピー", MenuAction::Copy, has_selection),
             MenuItem::new(
@@ -5033,6 +5172,13 @@ impl App {
     }
 }
 
+/// Whether a file name is the settings file (case-insensitive: NTFS paths may
+/// change case and other platforms can too).
+fn is_settings_file_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("settings.json"))
+}
+
 /// Watch the directory containing `settings.json` (non-recursively).
 fn build_settings_watcher(
     proxy: EventLoopProxy<UserEvent>,
@@ -5053,7 +5199,9 @@ fn build_settings_watcher(
             return;
         }
         for path in event.paths {
-            if path.file_name().is_some_and(|name| name == "settings.json") {
+            // Windows reports the on-disk spelling, which may differ in case
+            // from the name we saved (and NTFS is case-insensitive).
+            if path.file_name().is_some_and(is_settings_file_name) {
                 let _ = proxy.send_event(UserEvent::SettingsChanged);
             }
         }
@@ -5265,7 +5413,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let mut changed = false;
                     // Toolbar button hover.
                     let toolbar_hover = if state.cursor.1 < state.toolbar_height() {
-                        state.toolbar_layout().hit(state.cursor.0, state.cursor.1)
+                        state.enabled_toolbar_hit(state.cursor.0, state.cursor.1)
                     } else {
                         None
                     };
@@ -6292,5 +6440,86 @@ mod tests {
         assert!(!autoscroll_stops_on_button(MouseButton::Back));
         assert!(!autoscroll_stops_on_button(MouseButton::Forward));
         assert!(!autoscroll_stops_on_button(MouseButton::Other(7)));
+    }
+
+    #[test]
+    fn find_readme_ignores_a_directory_named_readme_md() {
+        let temp = TempDir::new("readme-dir");
+        let directory = temp.path().join("readme.md");
+        std::fs::create_dir_all(&directory).expect("create readme dir");
+        assert_eq!(
+            find_readme(temp.path()),
+            None,
+            "a directory must not be opened as Markdown"
+        );
+
+        // A real file (any casing) is still found.
+        let files = TempDir::new("readme-file");
+        let file = files.path().join("README.MD");
+        std::fs::write(&file, "# real readme\n").expect("write readme");
+        assert_eq!(find_readme(files.path()), Some(file));
+    }
+
+    #[test]
+    fn settings_notices_cover_load_failures_and_conflicts() {
+        assert_eq!(settings_notices(None, &[]), None);
+        assert_eq!(
+            settings_load_notice("設定 JSON が不正です"),
+            "設定の読み込みに失敗したため既定値を適用しました: 設定 JSON が不正です"
+        );
+
+        let conflicts = vec![(
+            "Ctrl+Q".to_owned(),
+            vec!["close_tab".to_owned(), "new_tab".to_owned()],
+        )];
+        let notice = shortcut_conflict_notice(&conflicts).expect("conflict notice");
+        assert!(notice.starts_with("ショートカットが重複しています"));
+        assert!(notice.contains("Ctrl+Q"));
+        assert!(notice.contains("タブを閉じる"));
+        assert!(notice.contains("新規タブ"));
+        assert_eq!(shortcut_conflict_notice(&[]), None);
+
+        let combined = settings_notices(Some("load failed"), &conflicts).expect("combined");
+        assert!(combined.contains("load failed"));
+        assert!(combined.contains("Ctrl+Q"));
+        // The combined line is a single footer message.
+        assert!(!combined.contains('\n'));
+    }
+
+    #[test]
+    fn copy_is_disabled_for_empty_or_collapsed_selections() {
+        use qmdv_render::TextPos;
+        let origin = TextPos {
+            line: 0,
+            frag: 0,
+            byte: 0,
+        };
+        let collapsed = Selection::new(origin, origin);
+        let dragged = Selection {
+            focus: TextPos {
+                line: 0,
+                frag: 0,
+                byte: 3,
+            },
+            ..Selection::new(origin, origin)
+        };
+        // A plain click selects nothing.
+        assert!(!copy_is_available(Some(collapsed), Some("abc")));
+        // A drag over whitespace extracts an empty string.
+        assert!(!copy_is_available(Some(dragged), Some("")));
+        assert!(!copy_is_available(Some(dragged), None));
+        assert!(!copy_is_available(None, Some("abc")));
+        assert!(copy_is_available(Some(dragged), Some("abc")));
+    }
+
+    #[test]
+    fn settings_file_name_matching_ignores_case() {
+        assert!(is_settings_file_name(std::ffi::OsStr::new("settings.json")));
+        assert!(is_settings_file_name(std::ffi::OsStr::new("SETTINGS.JSON")));
+        assert!(is_settings_file_name(std::ffi::OsStr::new("Settings.Json")));
+        assert!(!is_settings_file_name(std::ffi::OsStr::new(
+            "settings.json.tmp"
+        )));
+        assert!(!is_settings_file_name(std::ffi::OsStr::new("readme.md")));
     }
 }

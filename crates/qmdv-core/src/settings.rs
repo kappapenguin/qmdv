@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -707,6 +708,10 @@ impl Settings {
     }
 
     /// Persist the settings as pretty JSON, creating the parent directory.
+    ///
+    /// The write goes to a uniquely named temporary file next to `path` and is
+    /// then renamed, so a crashed or concurrent write can never leave a
+    /// truncated `settings.json`. A failed rename removes the temporary file.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -715,10 +720,37 @@ impl Settings {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, json.as_bytes())?;
-        std::fs::rename(&temporary, path)?;
+        let temporary = temporary_save_path(path);
+        if let Err(error) = std::fs::write(&temporary, json.as_bytes()) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
         Ok(())
+    }
+}
+
+/// Per-process counter that keeps concurrent temporary saves apart.
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Path of a uniquely named temporary file beside `path`.
+///
+/// The name embeds the process id and a monotonically increasing counter
+/// (`settings.json.<pid>.<n>.tmp`), so two saves — in this process or in
+/// another one — never race on the same temporary file.
+pub fn temporary_save_path(path: &Path) -> PathBuf {
+    let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".to_owned());
+    let temporary = format!("{file_name}.{}.{sequence}.tmp", std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temporary),
+        _ => PathBuf::from(temporary),
     }
 }
 
@@ -983,6 +1015,54 @@ mod tests {
         let (loaded, warning) = Settings::load(&path);
         assert!(warning.is_none());
         assert_eq!(loaded, settings);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn temporary_save_paths_are_unique_and_beside_the_target() {
+        let path = Path::new("config/qmdv/settings.json");
+        let first = temporary_save_path(path);
+        let second = temporary_save_path(path);
+        assert_ne!(first, second, "every save needs its own temporary file");
+        assert_eq!(first.parent(), path.parent());
+        let name = first.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("settings.json."), "{name}");
+        assert!(name.ends_with(".tmp"), "{name}");
+        assert!(
+            name.contains(&format!(".{}.", std::process::id())),
+            "the process id keeps concurrent processes apart: {name}"
+        );
+        // A bare relative target has no parent directory component.
+        let bare = temporary_save_path(Path::new("settings.json"));
+        assert_eq!(bare.parent().map(|p| p.as_os_str().is_empty()), Some(true));
+        assert!(bare
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".tmp"));
+    }
+
+    #[test]
+    fn save_leaves_no_temporary_file_behind() {
+        let path = temp_path("no-temp");
+        Settings::default().save(&path).expect("save");
+        assert!(path.exists());
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let leftovers: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+            .expect("read temp dir")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}."))
+            })
+            .map(|entry| entry.path())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files must be renamed away: {leftovers:?}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
