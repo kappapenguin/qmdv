@@ -35,7 +35,9 @@ pub use crate::layout::{
     MathPlacement, TextStyle,
 };
 pub use crate::math::{
-    layout_math_box, render_math, CosmicMeasurer, MathRender, MATH_PAD, MAX_MATH_RASTER,
+    check_katex_raster, decode_base64, decode_katex_png, layout_math_box, render_math,
+    web_math_key, CosmicMeasurer, MathRender, MathRequest, MATH_PAD, MAX_KATEX_PIXELS,
+    MAX_KATEX_RASTER, MAX_MATH_RASTER,
 };
 pub use crate::media::{
     decode_image, render_svg, DecodeScheduler, ImageRequest, ImageSource, MediaContext,
@@ -126,6 +128,8 @@ pub struct Renderer {
     image_requests: Vec<ImageRequest>,
     /// mermaid.js (WebView) render jobs discovered by the last layout pass.
     mermaid_requests: Vec<MermaidRequest>,
+    /// KaTeX (WebView) render jobs discovered by the last layout pass.
+    math_requests: Vec<MathRequest>,
 }
 
 impl Renderer {
@@ -140,6 +144,7 @@ impl Renderer {
             media: None,
             image_requests: Vec::new(),
             mermaid_requests: Vec::new(),
+            math_requests: Vec::new(),
         }
     }
 
@@ -162,6 +167,7 @@ impl Renderer {
         self.media = media;
         self.image_requests.clear();
         self.mermaid_requests.clear();
+        self.math_requests.clear();
         self.heights.clear();
         self.snapshot = None;
     }
@@ -178,6 +184,11 @@ impl Renderer {
     /// Take the mermaid.js (WebView → SVG) render jobs found by the last pass.
     pub fn take_mermaid_requests(&mut self) -> Vec<MermaidRequest> {
         std::mem::take(&mut self.mermaid_requests)
+    }
+
+    /// Take the KaTeX (WebView → PNG) render jobs found by the last pass.
+    pub fn take_math_requests(&mut self) -> Vec<MathRequest> {
+        std::mem::take(&mut self.math_requests)
     }
 
     /// `<details>` block id on the line under a device-space point.
@@ -204,6 +215,7 @@ impl Renderer {
         self.code_max_h_scroll = 0.0;
         self.image_requests.clear();
         self.mermaid_requests.clear();
+        self.math_requests.clear();
     }
 
     /// Drop only the laid-out line snapshot (selection/hit-test data) while
@@ -230,6 +242,7 @@ impl Renderer {
         self.snapshot = None;
         self.image_requests.clear();
         self.mermaid_requests.clear();
+        self.math_requests.clear();
     }
 
     /// Lines from the most recent render pass (document coordinates).
@@ -369,6 +382,7 @@ impl Renderer {
         );
         self.image_requests = output.image_requests;
         self.mermaid_requests = output.mermaid_requests;
+        self.math_requests = output.math_requests;
         let mut view = Viewport::new(width, height, scroll_y).with_origin(origin.0, origin.1);
         if let Some(rect) = clip {
             view = view.with_clip(rect);
@@ -542,6 +556,7 @@ pub fn fill_area(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Col
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn fonts() -> Option<Fonts> {
         let mut fonts = Fonts::new();
@@ -1329,6 +1344,117 @@ mod tests {
                 .any(|f| f.text.contains("thisIsNotADiagram"))),
             "invalid mermaid source should be shown as a code block"
         );
+    }
+
+    #[test]
+    fn katex_requests_are_swapped_for_the_webview_raster() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("$$\n\\binom{n}{k} + \\underbrace{a+b}_{n}\n$$\n");
+        let shared = SharedImages::default();
+        let mut renderer = Renderer::new();
+        renderer.set_media(Some(MediaContext::new(
+            std::env::temp_dir(),
+            shared.clone(),
+        )));
+        let mut pixmap = Pixmap::new(640, 300).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 640.0,
+                height: 300.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let requests = renderer.take_math_requests();
+        assert_eq!(requests.len(), 1, "one KaTeX request expected");
+        let request = requests[0].clone();
+        assert!(request.display);
+        assert!(request.width > 0 && request.height > 0);
+        assert!(request.font_px > 0.0 && request.max_width > 0.0);
+
+        // Simulate the WebView PNG (a 2x HiDPI raster of the same box).
+        let web_width = request.width * 2;
+        let web_height = request.height * 2;
+        let web = Arc::new(
+            DecodedImage::new(
+                web_width,
+                web_height,
+                vec![0x40; (web_width * web_height * 4) as usize],
+            )
+            .expect("web raster"),
+        );
+        assert!(shared.insert_math(request.key, web.clone()));
+        renderer.clear_layout();
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 640.0,
+                height: 300.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        assert!(
+            renderer.take_math_requests().is_empty(),
+            "a cached KaTeX raster was requested again"
+        );
+        let placement = renderer
+            .snapshot()
+            .expect("snapshot")
+            .lines
+            .iter()
+            .find_map(|line| line.maths.first().cloned())
+            .expect("formula placement");
+        // The KaTeX pixels are used while the reserved box (and therefore the
+        // document height) stays exactly the Pure Rust size.
+        assert!(Arc::ptr_eq(placement.image.as_ref().expect("raster"), &web));
+        assert_eq!(
+            (placement.w as u32, placement.h as u32),
+            (request.width, request.height)
+        );
+    }
+
+    #[test]
+    fn math_requests_target_the_visible_formulas_only() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("inline $a+b$\n\n```math\nc+d\n```\n");
+        let shared = SharedImages::default();
+        let mut renderer = Renderer::new();
+        renderer.set_media(Some(MediaContext::new(
+            std::env::temp_dir(),
+            shared.clone(),
+        )));
+        let mut pixmap = Pixmap::new(480, 200).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 480.0,
+                height: 200.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let requests = renderer.take_math_requests();
+        assert_eq!(requests.len(), 2, "inline + display formulas expected");
+        assert!(requests.iter().any(|request| request.display));
+        assert!(requests.iter().any(|request| !request.display));
+        // Inline and display keys never collide for the same TeX.
+        let display = crate::math::web_math_key("a+b", true, 30, 20, false);
+        let inline = crate::math::web_math_key("a+b", false, 30, 20, false);
+        assert_ne!(display, inline);
     }
 
     #[test]

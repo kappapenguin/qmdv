@@ -44,6 +44,31 @@ $$
 f(x) = \begin{cases} x^2 & x \geq 0 \\ -x & x < 0 \end{cases}
 $$
 
+## 本家 KaTeX ならではの表現（Phase 4c）
+
+$$
+\begin{aligned}
+(a+b)^2 &= a^2 + 2ab + b^2 \\
+(a-b)^2 &= a^2 - 2ab + b^2 \\
+a^2 - b^2 &= (a+b)(a-b)
+\end{aligned}
+$$
+
+$$
+\binom{n}{k} = \frac{n!}{k!\,(n-k)!}, \qquad
+\underbrace{a + b + \cdots + z}_{26\ \text{文字}}
+$$
+
+$$
+\operatorname{sinc}(x) = \frac{\sin x}{x}, \qquad
+\sum_{\substack{1 \le i \le n \\ i \ne j}} a_i b_j
+$$
+
+$$
+\overbrace{x + y}^{\text{和}} \quad \text{と} \quad
+\underbrace{u \times v}_{\text{積}} \quad \text{の組み合わせ}
+$$
+
 アクセント: $\hat{x}$, $\bar{y}$, $\vec{v}$, $\tilde{z}$。
 
 ## 数式コードフェンス

@@ -33,6 +33,11 @@ pub struct ImageKey {
 /// The source is identified by a content hash rather than a path, and the
 /// raster depends on the display size and palette. Defined here so Phase 4 can
 /// share one 10 MB LRU with images without changing the cache API again.
+///
+/// For rasters produced by the Pure Rust engine `width`/`height` are the actual
+/// pixel size. For KaTeX rasters from the WebView they are the *reserved box*
+/// in logical pixels (see [`crate::math::web_math_key`]): layout must look the
+/// entry up before the WebView reports its HiDPI canvas size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MathKey {
     pub source_hash: u64,

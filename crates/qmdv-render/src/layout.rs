@@ -19,7 +19,7 @@ use qmdv_highlight::{HighlightJob, Highlighter};
 use crate::code::{shape_code_row, CodeRowSpec, TAB_WIDTH};
 use crate::fonts::Fonts;
 use crate::image_cache::DecodedImage;
-use crate::math;
+use crate::math::{self, MathRequest};
 use crate::media::{resolve_source, ImageRequest, ImageSource, MediaContext};
 use crate::mermaid::{self, MermaidRequest};
 use crate::theme::{Color, Theme};
@@ -468,6 +468,8 @@ struct Ctx<'a> {
     image_requests: &'a mut Vec<ImageRequest>,
     /// mermaid.js (WebView) render jobs discovered during this pass.
     mermaid_requests: &'a mut Vec<MermaidRequest>,
+    /// KaTeX (WebView) render jobs discovered during this pass.
+    math_requests: &'a mut Vec<MathRequest>,
     /// Ordinal (index into `Document::blocks`) of the top-level block, shared
     /// by every nested line (for search highlighting).
     block: usize,
@@ -494,6 +496,7 @@ pub(crate) struct LayoutOutput {
     pub total: f32,
     pub image_requests: Vec<ImageRequest>,
     pub mermaid_requests: Vec<MermaidRequest>,
+    pub math_requests: Vec<MathRequest>,
 }
 
 /// Lay out only the blocks overlapping `y_range` at the given viewport width.
@@ -551,6 +554,7 @@ pub(crate) fn layout_with_heights(
     let mut out = Vec::new();
     let mut image_requests = Vec::new();
     let mut mermaid_requests = Vec::new();
+    let mut math_requests = Vec::new();
     let mut y = 0.0;
     for (top_index, block) in doc.blocks.iter().enumerate() {
         let known = cache.height(block.id);
@@ -575,6 +579,7 @@ pub(crate) fn layout_with_heights(
                 media,
                 image_requests: &mut image_requests,
                 mermaid_requests: &mut mermaid_requests,
+                math_requests: &mut math_requests,
                 block: top_index,
             };
             layout_block(&mut ctx, block, area, &mut out)
@@ -589,6 +594,7 @@ pub(crate) fn layout_with_heights(
         total,
         image_requests,
         mermaid_requests,
+        math_requests,
     }
 }
 
@@ -935,6 +941,16 @@ fn layout_display_math(
     };
     let width = rendered.raster_width();
     let height = rendered.raster_height();
+    let image = web_math_image(
+        ctx,
+        rendered.image,
+        tex,
+        true,
+        base,
+        width,
+        height,
+        ctx.theme.text,
+    );
     let remaining = (area.width - width).max(0.0);
     let offset = match align {
         Align::Right => remaining,
@@ -951,13 +967,53 @@ fn layout_display_math(
             y: 0.0,
             w: width,
             h: height,
-            image: Some(rendered.image),
+            image: Some(image),
             tex: tex.to_owned(),
             display: true,
         },
     );
     push_line(out, line, &ctx.y_range);
     height
+}
+
+/// Prefer the raster produced by the bundled KaTeX engine inside the shared
+/// WebView, queueing a render request when it is not cached yet.
+///
+/// The Pure Rust raster stays visible until the KaTeX PNG arrives and always
+/// defines the reserved box, so the document height (and scroll position) never
+/// changes when the pixels are swapped in.
+#[allow(clippy::too_many_arguments)]
+fn web_math_image(
+    ctx: &mut Ctx,
+    pure: Arc<DecodedImage>,
+    tex: &str,
+    display: bool,
+    font_px: f32,
+    width: f32,
+    height: f32,
+    color: Color,
+) -> Arc<DecodedImage> {
+    let Some(shared) = ctx.media.as_ref().map(|media| &media.images) else {
+        return pure;
+    };
+    let reserved_w = width.round().max(1.0) as u32;
+    let reserved_h = height.round().max(1.0) as u32;
+    let key = math::web_math_key(tex, display, reserved_w, reserved_h, ctx.theme.dark);
+    if let Some(image) = shared.cached_math(&key) {
+        return image;
+    }
+    ctx.math_requests.push(MathRequest {
+        key,
+        tex: tex.to_owned(),
+        display,
+        font_px: font_px.max(1.0),
+        max_width: width.max(1.0),
+        width: reserved_w,
+        height: reserved_h,
+        color,
+        dark: ctx.theme.dark,
+    });
+    pure
 }
 
 /// Layout a Mermaid diagram as a centred, standalone block.
@@ -1092,6 +1148,16 @@ fn layout_inline_math(
     let pad = rendered.pad;
     let width = rendered.raster_width();
     let height = rendered.raster_height();
+    let image = web_math_image(
+        ctx,
+        rendered.image,
+        tex,
+        false,
+        spec.font_size,
+        width,
+        height,
+        spec.color,
+    );
     let gap = spec.font_size * 0.25;
 
     let mut placed = false;
@@ -1128,7 +1194,7 @@ fn layout_inline_math(
                         y: top - new_top,
                         w: width,
                         h: height,
-                        image: Some(rendered.image.clone()),
+                        image: Some(image.clone()),
                         tex: tex.to_owned(),
                         display: false,
                     });
@@ -1154,7 +1220,7 @@ fn layout_inline_math(
                 y: 0.0,
                 w: width,
                 h: height,
-                image: Some(rendered.image),
+                image: Some(image),
                 tex: tex.to_owned(),
                 display: false,
             },

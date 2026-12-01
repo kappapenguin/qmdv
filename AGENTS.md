@@ -14,7 +14,8 @@
 | 起動時間 | テキスト主体で **0.1 秒以内**（画像など重いバイナリの読み込みは初回描画後に非同期で行うため対象外） |
 | RAM | **50MB 以内**（開発目標 45MB 以下） |
 | 対応機能 | GFM 一式 + GitHub 拡張 HTML + 画像 + LaTeX 数式 + Mermaid 図（すべて Pure Rust で実装） |
-| 言語 / 対応OS | Rust / Windows・macOS・Linux |
+| 言語 / 対応OS | Rust / **実機対応: Windows・Android**（macOS・Linux は将来対応しやすい OS 非依存コア構造を維持） |
+| Android 方針 | 初期要求の 0.1s / 50MB 制約は対象外。`qmdv-core` / `qmdv-highlight` を JNI (`crates/qmdv-android`) で共用し、`android/`（Kotlin + Gradle + Android WebView + 同梱 Mermaid/KaTeX）で APK をビルド・検証 |
 
 ## 2. ビルド・テスト・品質チェック手順
 

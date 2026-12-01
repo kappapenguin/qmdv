@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
+use image::ImageDecoder as _;
 use qmdv_math::{
     layout_with_style, Item, LayoutStyle, MathBox, MathStyle, TextMeasurer, TextMetrics,
 };
@@ -25,8 +26,162 @@ use crate::theme::Color;
 /// TeX nesting); larger formulas fall back to plain text.
 pub const MAX_MATH_RASTER: u32 = 4096;
 
+/// Largest side of a KaTeX PNG accepted from the WebView (Phase 4c).
+pub const MAX_KATEX_RASTER: u32 = 4096;
+
+/// Largest pixel count accepted for one KaTeX PNG (2 MP = 8 MB RGBA, which
+/// still fits the shared 10 MB media LRU).
+pub const MAX_KATEX_PIXELS: u32 = 2_000_000;
+
+/// Largest base64 payload accepted from the WebView (defence against a
+/// runaway render; a 2 MP PNG is well below this).
+pub const MAX_KATEX_BASE64: usize = 12 * 1024 * 1024;
+
 /// Padding around the rasterized formula (keeps strokes off the edge).
 pub const MATH_PAD: f32 = 1.0;
+
+/// Cache key of the KaTeX raster produced by the bundled KaTeX engine inside
+/// the OS WebView (`qmdv-app`).
+///
+/// `width`/`height` are the *reserved box* (the Pure Rust layout's raster size
+/// in logical pixels), not the PNG's pixel size: the layout needs to look the
+/// entry up before the WebView has reported the HiDPI canvas size. The hash is
+/// domain-separated from [`render_math`]'s key, so the two engines never
+/// collide in the shared 10 MB LRU.
+pub fn web_math_key(tex: &str, display: bool, width: u32, height: u32, dark: bool) -> MathKey {
+    MathKey {
+        source_hash: content_hash(&[tex.as_bytes(), &[u8::from(display)], b"qmdv-katex-v1"]),
+        width,
+        height,
+        dark,
+    }
+}
+
+/// A request for the app's shared WebView renderer (KaTeX → PNG).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MathRequest {
+    /// Cache key the resulting PNG raster must be stored under.
+    pub key: MathKey,
+    pub tex: String,
+    pub display: bool,
+    /// Font size in logical pixels used for the formula's text.
+    pub font_px: f32,
+    /// Widest the rendered formula may become (the reserved box width).
+    pub max_width: f32,
+    /// Reserved raster box in logical pixels (the Pure Rust layout's size).
+    pub width: u32,
+    pub height: u32,
+    /// Text color the formula must be painted with.
+    pub color: Color,
+    pub dark: bool,
+}
+
+/// Decode a standard (padded) base64 string.
+///
+/// Kept here so the PNG IPC path is testable without a WebView and no extra
+/// dependency is needed. Whitespace is ignored; any other invalid character is
+/// rejected.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits = 0u32;
+    let mut padding = false;
+    for byte in input.bytes() {
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if byte == b'=' {
+            padding = true;
+            continue;
+        }
+        if padding {
+            return Err("base64 のパディング位置が不正です".to_owned());
+        }
+        let value = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a') + 26,
+            b'0'..=b'9' => u32::from(byte - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("base64 に不正な文字があります".to_owned()),
+        };
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1u32 << bits).wrapping_sub(1);
+        }
+    }
+    // A well-formed string leaves at most 4 unused bits (one base64 digit).
+    if bits >= 6 {
+        return Err("base64 の長さが不正です".to_owned());
+    }
+    // Padding is only meaningful when a partial byte is left over.
+    if padding && bits == 0 {
+        return Err("base64 のパディング位置が不正です".to_owned());
+    }
+    Ok(out)
+}
+
+fn katex_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_KATEX_RASTER);
+    limits.max_image_height = Some(MAX_KATEX_RASTER);
+    limits.max_alloc = Some(u64::from(MAX_KATEX_PIXELS) * 4 + 1024 * 1024);
+    limits
+}
+
+/// Validate the KaTeX raster size budget (per side and total pixels).
+pub fn check_katex_raster(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("KaTeX のラスタサイズが不正です".to_owned());
+    }
+    if width > MAX_KATEX_RASTER || height > MAX_KATEX_RASTER {
+        return Err("KaTeX のラスタが大きすぎます".to_owned());
+    }
+    if u64::from(width) * u64::from(height) > u64::from(MAX_KATEX_PIXELS) {
+        return Err("KaTeX のラスタが大きすぎます".to_owned());
+    }
+    Ok(())
+}
+
+/// Decode one KaTeX PNG (base64 from the WebView IPC) into straight RGBA.
+///
+/// The dimensions are validated from the PNG header *before* the pixel buffer
+/// is allocated, so a runaway formula cannot blow the memory budget.
+pub fn decode_katex_png(base64: &str) -> Result<Arc<DecodedImage>, String> {
+    if base64.len() > MAX_KATEX_BASE64 {
+        return Err("KaTeX PNG が大きすぎます".to_owned());
+    }
+    let bytes = decode_base64(base64)?;
+    if bytes.is_empty() {
+        return Err("KaTeX PNG が空です".to_owned());
+    }
+    let mut probe = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    probe.limits(katex_limits());
+    let decoder = probe.into_decoder().map_err(|error| error.to_string())?;
+    let (width, height) = decoder.dimensions();
+    drop(decoder);
+    check_katex_raster(width, height)?;
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    reader.limits(katex_limits());
+    let decoded = reader
+        .decode()
+        .map_err(|error| format!("KaTeX PNG のデコードに失敗しました: {error}"))?
+        .into_rgba8();
+    if decoded.width() != width || decoded.height() != height {
+        return Err("KaTeX PNG のサイズが一致しません".to_owned());
+    }
+    DecodedImage::new(width, height, decoded.into_raw())
+        .map(Arc::new)
+        .ok_or_else(|| "KaTeX PNG の RGBA 変換に失敗しました".to_owned())
+}
 
 /// A rasterized formula plus the metrics needed to place it on a baseline.
 #[derive(Debug, Clone)]
@@ -515,5 +670,106 @@ mod tests {
         assert!(metrics.width > 0.0);
         assert!(metrics.height >= metrics.ascent);
         assert!(metrics.width < 2.0, "unexpected em width {}", metrics.width);
+    }
+
+    /// Minimal standard base64 encoder for tests.
+    fn encode_base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(ALPHABET[(triple >> 18) as usize & 0x3f] as char);
+            out.push(ALPHABET[(triple >> 12) as usize & 0x3f] as char);
+            out.push(if chunk.len() > 1 {
+                ALPHABET[(triple >> 6) as usize & 0x3f] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                ALPHABET[triple as usize & 0x3f] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn png_base64(width: u32, height: u32) -> String {
+        let buffer = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        encode_base64(&png.into_inner())
+    }
+
+    #[test]
+    fn base64_round_trips_and_rejects_garbage() {
+        for payload in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            &[0u8, 255, 17, 200, 3],
+        ] {
+            let encoded = encode_base64(payload);
+            assert_eq!(decode_base64(&encoded).expect("decode"), payload);
+        }
+        // The canonical RFC 4648 vectors.
+        assert_eq!(decode_base64("Zm9vYmFy").expect("decode"), b"foobar");
+        assert_eq!(decode_base64("Zm9vYg==").expect("decode"), b"foob");
+        // Whitespace (WebView line breaks) is ignored.
+        assert_eq!(decode_base64("Zm9v\n YmFy").expect("decode"), b"foobar");
+        assert!(decode_base64("Zm9v$mFy").is_err());
+        assert!(decode_base64("Z").is_err());
+        assert!(decode_base64("Zm9vYmFy=").is_err());
+    }
+
+    #[test]
+    fn katex_png_ipc_payload_is_decoded_into_rgba() {
+        let base64 = png_base64(7, 3);
+        let image = decode_katex_png(&base64).expect("decode katex png");
+        assert_eq!((image.width(), image.height()), (7, 3));
+        assert_eq!(image.pixels().len(), 7 * 3 * 4);
+        assert_eq!(&image.pixels()[..4], &[10, 20, 30, 255]);
+        assert!(decode_katex_png("").is_err());
+        assert!(decode_katex_png("not base64!").is_err());
+    }
+
+    #[test]
+    fn oversized_katex_rasters_are_rejected() {
+        assert!(check_katex_raster(0, 10).is_err());
+        assert!(check_katex_raster(10, 0).is_err());
+        assert!(check_katex_raster(MAX_KATEX_RASTER + 1, 1).is_err());
+        assert!(check_katex_raster(1, MAX_KATEX_RASTER + 1).is_err());
+        // 2 MP is accepted, one pixel more is not.
+        assert!(check_katex_raster(2000, 1000).is_ok());
+        assert!(check_katex_raster(2000, 1001).is_err());
+        // A PNG whose header alone exceeds the per-side limit never decodes.
+        let huge = png_base64(MAX_KATEX_RASTER + 1, 1);
+        assert!(decode_katex_png(&huge).is_err());
+    }
+
+    #[test]
+    fn web_math_keys_are_distinct_from_the_pure_rust_key() {
+        let tex = r"\frac{a}{b}";
+        let web = web_math_key(tex, true, 40, 20, false);
+        let rust = MathKey {
+            source_hash: content_hash(&[tex.as_bytes(), &[u8::from(true)]]),
+            width: 40,
+            height: 20,
+            dark: false,
+        };
+        assert_ne!(web, rust);
+        assert_ne!(web, web_math_key(tex, false, 40, 20, false));
+        assert_ne!(web, web_math_key(tex, true, 40, 20, true));
+        assert_eq!(web, web_math_key(tex, true, 40, 20, false));
     }
 }

@@ -3,7 +3,7 @@
 //! text selection/copy, light/dark themes and zoom.
 
 mod bench;
-mod mermaid_web;
+mod web_engine;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -25,8 +25,8 @@ use qmdv_render::sidebar::{draw_outline, draw_sidebar, outline_row_at, OutlineRo
 use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
 use qmdv_render::{
     fill_area, CodeFrame, DecodeScheduler, DecodedImage, Fonts, Frame, Highlights, ImageKey,
-    ImageRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection, SharedImages, Theme,
-    TAB_WIDTH,
+    ImageRequest, MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection,
+    SharedImages, Theme, TAB_WIDTH,
 };
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
@@ -79,8 +79,8 @@ enum UserEvent {
         key: ImageKey,
         result: Result<Arc<DecodedImage>, String>,
     },
-    /// Raw IPC payload from the lazily created mermaid.js WebView.
-    MermaidIpc {
+    /// Raw IPC payload from the lazily created shared WebView (Mermaid/KaTeX).
+    WebIpc {
         body: String,
     },
 }
@@ -1486,14 +1486,16 @@ struct App {
     image_senders: Vec<mpsc::Sender<ImageRequest>>,
     /// Round-robin assignment of decode jobs to the worker lanes.
     image_scheduler: DecodeScheduler,
-    /// Lazily created shared WebView running the bundled mermaid.js.
-    mermaid: Option<mermaid_web::MermaidWeb>,
-    /// A Mermaid block was seen; create the WebView on the next event-loop tick.
-    mermaid_wanted: bool,
-    /// WebView creation failed; the Pure Rust renderer stays in use.
-    mermaid_failed: bool,
+    /// Lazily created shared WebView running the bundled mermaid.js and KaTeX.
+    web: Option<web_engine::WebEngine>,
+    /// A Mermaid diagram or formula was seen; create the WebView on the next
+    /// event-loop tick.
+    web_wanted: bool,
+    /// WebView creation failed; the Pure Rust renderers stay in use.
+    web_failed: bool,
     /// Requests waiting for the lazily created WebView.
-    mermaid_queue: Vec<MermaidRequest>,
+    web_mermaid_queue: Vec<MermaidRequest>,
+    web_math_queue: Vec<MathRequest>,
 }
 
 impl App {
@@ -1525,10 +1527,11 @@ impl App {
             images: SharedImages::default(),
             image_senders,
             image_scheduler: DecodeScheduler::default(),
-            mermaid: None,
-            mermaid_wanted: false,
-            mermaid_failed: false,
-            mermaid_queue: Vec::new(),
+            web: None,
+            web_wanted: false,
+            web_failed: false,
+            web_mermaid_queue: Vec::new(),
+            web_math_queue: Vec::new(),
         }
     }
 
@@ -1649,8 +1652,8 @@ impl App {
         }
     }
 
-    /// Hand Mermaid render jobs to the WebView, creating it lazily on the next
-    /// event-loop tick. The Pure Rust raster is already visible meanwhile.
+    /// Hand Mermaid render jobs to the shared WebView, creating it lazily on
+    /// the next event-loop tick. The Pure Rust raster is already visible.
     fn schedule_mermaid_renders(&mut self, window_id: WindowId) {
         let requests = self
             .windows
@@ -1666,61 +1669,101 @@ impl App {
         if requests.is_empty() {
             return;
         }
-        if let Some(web) = self.mermaid.as_mut() {
+        if let Some(web) = self.web.as_mut() {
             for request in requests {
-                web.request(request);
+                web.request_mermaid(request);
             }
             return;
         }
-        self.mermaid_wanted = true;
+        self.web_wanted = true;
         for request in requests {
             if !self
-                .mermaid_queue
+                .web_mermaid_queue
                 .iter()
                 .any(|queued| queued.key == request.key)
             {
-                self.mermaid_queue.push(request);
+                self.web_mermaid_queue.push(request);
             }
         }
     }
 
-    /// Create the shared mermaid.js WebView and drain the queued requests.
-    fn ensure_mermaid_web(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.mermaid_wanted || self.mermaid.is_some() || self.mermaid_failed {
+    /// Hand KaTeX render jobs to the shared WebView. Every formula keeps its
+    /// Pure Rust raster until the PNG arrives; duplicates are dropped here and
+    /// again by the WebView's request book (no retry storms / LRU loops).
+    fn schedule_math_renders(&mut self, window_id: WindowId) {
+        let requests = self
+            .windows
+            .get_mut(&window_id)
+            .and_then(|state| {
+                let active = state.tabs.active_id()?;
+                state
+                    .renderers
+                    .get_mut(&active)
+                    .map(Renderer::take_math_requests)
+            })
+            .unwrap_or_default();
+        if requests.is_empty() {
             return;
         }
-        self.mermaid_wanted = false;
+        if let Some(web) = self.web.as_mut() {
+            for request in requests {
+                web.request_math(request);
+            }
+            return;
+        }
+        self.web_wanted = true;
+        for request in requests {
+            if !self
+                .web_math_queue
+                .iter()
+                .any(|queued| queued.key == request.key)
+            {
+                self.web_math_queue.push(request);
+            }
+        }
+    }
+
+    /// Create the shared Mermaid/KaTeX WebView and drain the queued requests.
+    fn ensure_web(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.web_wanted || self.web.is_some() || self.web_failed {
+            return;
+        }
+        self.web_wanted = false;
         let proxy = self.proxy.clone();
-        let result = mermaid_web::MermaidWeb::new(event_loop, move |body| {
-            let _ = proxy.send_event(UserEvent::MermaidIpc { body });
+        let result = web_engine::WebEngine::new(event_loop, move |body| {
+            let _ = proxy.send_event(UserEvent::WebIpc { body });
         });
         match result {
             Ok(mut web) => {
-                for request in self.mermaid_queue.drain(..) {
-                    web.request(request);
+                for request in self.web_mermaid_queue.drain(..) {
+                    web.request_mermaid(request);
                 }
-                self.mermaid = Some(web);
+                for request in self.web_math_queue.drain(..) {
+                    web.request_math(request);
+                }
+                self.web = Some(web);
             }
             Err(error) => {
                 eprintln!(
-                    "qmdv: mermaid.js WebView unavailable ({error}); using the Pure Rust renderer"
+                    "qmdv: shared WebView unavailable ({error}); using the Pure Rust renderers"
                 );
-                self.mermaid_failed = true;
-                self.mermaid_queue.clear();
+                self.web_failed = true;
+                self.web_mermaid_queue.clear();
+                self.web_math_queue.clear();
             }
         }
     }
 
-    fn on_mermaid_ipc(&mut self, body: &str) {
-        let Some(web) = self.mermaid.as_mut() else {
+    fn on_web_ipc(&mut self, body: &str) {
+        let Some(web) = self.web.as_mut() else {
             return;
         };
         let Some(message) = web.handle_ipc(body) else {
             return;
         };
         match message {
-            mermaid_web::MermaidIpc::Ready => {}
-            mermaid_web::MermaidIpc::Svg {
+            web_engine::WebIpc::Ready => {}
+            web_engine::WebIpc::Mermaid {
                 key,
                 width,
                 height,
@@ -1738,6 +1781,21 @@ impl App {
                     }
                     Err(error) => {
                         eprintln!("qmdv: mermaid SVG rasterization failed: {error}");
+                    }
+                }
+            }
+            web_engine::WebIpc::Math { key, error, png } => {
+                if let Some(error) = error {
+                    eprintln!("qmdv: KaTeX render failed: {error}");
+                    return;
+                }
+                match qmdv_render::decode_katex_png(&png) {
+                    Ok(image) => {
+                        self.images.insert_math(key, image);
+                        self.request_redraw_all();
+                    }
+                    Err(error) => {
+                        eprintln!("qmdv: KaTeX PNG rejected: {error}");
                     }
                 }
             }
@@ -1847,6 +1905,7 @@ impl App {
         }
         self.schedule_image_decodes(id);
         self.schedule_mermaid_renders(id);
+        self.schedule_math_renders(id);
 
         if !self.fonts_loaded {
             let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
@@ -2894,12 +2953,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.images.finish(key, result);
                 self.request_redraw_all();
             }
-            UserEvent::MermaidIpc { body } => self.on_mermaid_ipc(&body),
+            UserEvent::WebIpc { body } => self.on_web_ipc(&body),
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.ensure_mermaid_web(event_loop);
+        self.ensure_web(event_loop);
         self.process_pending_reloads();
         if let Some(next) = self.pending_reloads.iter().map(|pending| pending.due).min() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
