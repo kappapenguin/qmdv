@@ -1,190 +1,225 @@
 # qmdv — Quick Markdown Viewer
 
-Markdown とコードの**閲覧に特化した**、Rust 製の軽量マルチプラットフォームビューアです。
-編集機能はあえて持たず、起動の速さと省メモリを最優先にしています。
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android-success.svg)](#platforms)
 
-- **起動 0.1 秒以内**（テキスト主体。画像などの重いバイナリは初回描画後に非同期デコード）
-- **RAM 50MB 以内**（開発目標 45MB 以下。実測はおおむね 25〜40MB）
-- **GitHub 互換 GFM**（テーブル整列・タスクリスト・脚注・GitHub Alerts・見出しアンカー・TOC）
-- **Mermaid 12.4.0 / KaTeX 0.19.1 を完全オフライン同梱**（CDN・ネットワーク不要）
-- **コード閲覧**（行番号・遅延ロード型シンタックスハイライト・折り返し・横スクロール）
-- **マルチウィンドウ / タブ / ディレクトリツリー / アウトライン / 検索 / テーマ / ズーム**
-- **実機対応: Windows・Android**（macOS / Linux は OS 非依存コアを維持し将来対応可能）
+**Markdown とコードの「閲覧」に特化した、Rust 製の高速・軽量ビューア。**
+編集機能はあえて持たず、起動の速さ・省メモリ・GitHub 互換の表示品質を最優先しています。
+Mermaid も数式も完全オフラインで動作します。
 
----
-
-## 1. 特徴
-
-### 表示
-
-| 機能 | 内容 |
-| --- | --- |
-| GFM | 見出し・段落・強調・打ち消し・リンク・画像・リスト・タスクリスト・引用・コード・水平線・テーブル（列揃え）・脚注 |
-| GitHub 拡張 HTML | `<details>/<summary>`、`<kbd>`、`<sup>/<sub>`、`<br>`、`<hr>`、`<p align>`、`<center>`、`<h1>..<h6>`、`<img>`、許可されたインライン装飾 |
-| Alerts | `> [!NOTE]` / `TIP` / `IMPORTANT` / `WARNING` / `CAUTION` |
-| 数式 | インライン `$…$`・ディスプレイ `$$…$$`・`math` フェンス。**KaTeX 0.19.1**（同梱）を OS WebView で PNG 化。失敗時は Pure Rust の `qmdv-math` にフォールバック |
-| Mermaid | `flowchart` / `sequenceDiagram` / `stateDiagram-v2` / `pie` / `classDiagram` / `erDiagram` / `gantt`。**mermaid.js 12.4.0**（同梱）を OS WebView で SVG 化 → `resvg` でラスタライズ。失敗時は Pure Rust の `qmdv-mermaid` にフォールバック |
-| 画像 | PNG / JPEG / WebP / GIF / SVG。初回描画後に**2 ワーカー**で非同期デコード。画像・数式・Mermaid は共通 **10MB LRU** |
-| コード | 行番号ガター、`syntect` による遅延ロード型ハイライト、`Alt+Z` 折り返し、`Shift+ホイール` / `Shift+←→` 横スクロール |
-
-Mermaid と KaTeX はバージョン固定でリポジトリに同梱し（`assets/mermaid`, `assets/katex`）、
-ネットワークへは一切アクセスしません。Windows では WebView2、macOS では WKWebView、
-Linux では WebKitGTK を `wry` 経由で利用します（WebView は図・数式が現れたときだけ遅延初期化）。
-
-### 閲覧 UI
-
-- マルチウィンドウ（`Ctrl+Shift+N`）とタブ（`Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9`）
-- 左サイドバー: ディレクトリツリー（遅延読み込み）と見出しアウトライン（`Ctrl+Shift+O` で切替）
-- 文書内検索（`Ctrl+F`、`F3` / `Shift+F3`、現在一致を強調）
-- テキスト選択とコピー（`Ctrl+A` / `Ctrl+C`）
-- テーマ（GitHub Light / Dark、OS 設定への自動追従、`Ctrl+Shift+P` で手動切替）
-- ズーム（`Ctrl++` / `Ctrl+-` / `Ctrl+0`、0.5〜3.0 倍）
-- ファイル変更の自動リロード（`notify`、80ms デバウンス、非アクティブタブは `●` 表示）
+> A fast, lightweight, read-only Markdown viewer written in Rust.
+> GitHub-flavored rendering, Mermaid and LaTeX support — fully offline.
 
 ---
 
-## 2. Windows: ビルドと実行
+## Highlights
 
-前提: Rust stable（1.80 以上）。Windows では WebView2 ランタイム（Windows 11 は標準搭載）が必要です。
+- ⚡ **起動 0.1 秒以内**（テキスト主体。画像などは初回描画後に非同期デコード）
+- 🪶 **RAM 50MB 以内**（実測 25〜40MB。図・数式の WebView 利用時を除く）
+- 🐙 **GitHub 互換 GFM** — テーブル / タスクリスト / 脚注 / GitHub Alerts / `<details>` / 見出しアンカー
+- 📐 **KaTeX 0.19.1 同梱** — 数式を本家品質で完全オフライン描画
+- 🧜 **mermaid.js 12.4.0 同梱** — flowchart / sequence / state / class / ER / pie / gantt などを本家品質で描画
+- 💻 **コード閲覧** — 行番号・遅延ハイライト・折り返し・横スクロール・巨大ファイル仮想化
+- 🗂 **マルチウィンドウ / タブ / ディレクトリツリー / 目次 / 検索 / テーマ / ズーム**
+- 🖱 **GUI で完結する操作** — ツールバー・ドロワー・スクロールバー・右クリックメニュー・設定パネル
+- 🔒 **完全ローカル** — ネットワークアクセスなし。危険なリンク・URI は拒否
+
+---
+
+## Install
+
+### Windows
+
+前提: Rust stable 1.80+、WebView2 ランタイム（Windows 11 は標準搭載）。
 
 ```powershell
-# 開発ビルド
-cargo build --workspace
-
-# リリースビルド（lto=thin / strip / codegen-units=1）
+git clone https://github.com/kappapenguin/qmdv.git
+cd qmdv
 cargo build --release -p qmdv-app
-
-# 起動（1 ファイルを開く。追加のファイルは起動後に Ctrl+O / ツリー / D&D）
-target\release\qmdv.exe fixtures\sample.md
+.\target\release\qmdv.exe
 ```
 
-### 主なキーボードショートカット
+Windows 版はコンソールを占有せずに起動します（エクスプローラから起動しても黒い窓は出ません）。
+
+### Android
+
+前提: JDK 17 / Android SDK 35 / NDK / `cargo-ndk` / Rust targets（`aarch64-linux-android`）。
+
+```powershell
+.\android\build-android.ps1
+# 生成物: android\app\build\outputs\apk\debug\app-debug.apk
+```
+
+---
+
+## Usage
+
+```powershell
+qmdv                      # カレントディレクトリをツリーに載せて起動（ウェルカム画面）
+qmdv README.md            # ファイルを開く
+qmdv docs                 # ディレクトリをツリーに載せて起動（README.md があれば開く）
+qmdv a.md b.md            # 複数ファイルをタブで開く
+qmdv --bench-startup README.md   # 起動時間と RAM を計測して終了
+```
+
+起動後は GUI から、ファイル・フォルダのオープン、新規タブ/ウィンドウ、検索、テーマ、ズーム、
+ドロワー（ファイル/目次）、設定などをすべて操作できます。
+
+### GUI 操作
+
+| 場所 | 操作 |
+| --- | --- |
+| ツールバー | ファイル/フォルダを開く、新規タブ、新規ウィンドウ、検索、テーマ、ズーム、折り返し、設定、ドロワー開閉 |
+| ドロワー上部 | 「ファイル」⇔「目次」タブ切替 |
+| ドロワー | ディレクトリツリー（遅延展開） / 見出しアウトライン（クリックでジャンプ） |
+| 本文右端 | ホバーで表示されるスクロールバー（クリックでジャンプ、ドラッグで移動） |
+| 本文/タブの右クリック | コピー / このタブ以外を閉じる / すべてのタブを閉じる |
+| タブ | クリックで切替、`×` で閉じる、ファイルのドラッグ＆ドロップでオープン |
+
+### キーボードショートカット（初期値・設定で変更可能）
 
 | キー | 動作 |
 | --- | --- |
 | `Ctrl+O` | ファイルを開く |
-| `Ctrl+T` | 新しいタブ |
-| `Ctrl+W` | アクティブタブを閉じる（最後のタブでウィンドウ終了） |
-| `Ctrl+Shift+N` | 新しいウィンドウ（アクティブファイルを開き直す） |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 次 / 前のタブ |
+| `Ctrl+Shift+K` | フォルダを開く |
+| `Ctrl+T` / `Ctrl+W` | 新しいタブ / タブを閉じる |
+| `Ctrl+Shift+N` | 新しいウィンドウ |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 次のタブ / 前のタブ |
 | `Ctrl+1` … `Ctrl+9` | 番号指定でタブ切替 |
 | `Ctrl+F` | 文書内検索 |
-| `F3` / `Shift+F3` | 次 / 前の一致へ |
-| `Esc` | 検索を閉じる / 選択解除 |
+| `F3` / `Shift+F3` | 次 / 前の一致 |
 | `Ctrl+A` / `Ctrl+C` | 全選択 / コピー |
-| `Ctrl+Shift+P` | ライト / ダークテーマ切替 |
+| `Ctrl+Shift+P` | テーマ切替（システム → ライト → ダーク → カスタム） |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | ズームイン / アウト / リセット |
-| `Ctrl+Shift+O` | サイドバーをツリー ⇔ アウトライン切替 |
-| `Alt+Z` | コードタブの折り返し切替 |
+| `Ctrl+B` | ドロワー開閉 |
+| `Ctrl+Shift+O` | ツリー ⇔ 目次 |
+| `Alt+Z` | コードの折り返し切替 |
+| `Ctrl+,` | 設定パネル |
 | `Shift+ホイール` / `Shift+←→` | コードの横スクロール |
-| `←↑↓→` / `PageUp` / `PageDown` / `Home` / `End` | スクロール |
 
-### 性能計測
+macOS では `Ctrl` の代わりに `Cmd` も受け付けます。
 
-```powershell
-target\release\qmdv.exe --bench-startup fixtures\sample.md
+---
+
+## Settings
+
+設定は JSON で管理されます（GUI 設定パネルからも変更可能・即時保存）。
+
+- Windows: `%APPDATA%\qmdv\settings.json`
+- Unix: `~/.config/qmdv/settings.json`
+
+```json
+{
+  "theme": "dark",
+  "custom_theme": {
+    "base": "dark",
+    "colors": {
+      "background": "#101418",
+      "text": "#e6edf3",
+      "heading": "#ffffff",
+      "link": "#58a6ff",
+      "code_bg": "#161b22",
+      "sidebar_bg": "#0d1117",
+      "tab_bar_bg": "#0d1117"
+    }
+  },
+  "scroll_lines": 3.0,
+  "font_size": 16.0,
+  "font_weight": 400,
+  "shortcuts": {
+    "open_file": "Ctrl+O",
+    "open_folder": "Ctrl+Shift+K",
+    "new_tab": "Ctrl+T",
+    "close_tab": "Ctrl+W",
+    "new_window": "Ctrl+Shift+N",
+    "search": "Ctrl+F",
+    "toggle_theme": "Ctrl+Shift+P",
+    "toggle_sidebar": "Ctrl+B",
+    "toggle_outline": "Ctrl+Shift+O",
+    "toggle_wrap": "Alt+Z",
+    "settings": "Ctrl+,"
+  }
+}
 ```
 
-`startup_frame`（背景のみの初回フレーム）/ `text_frame`（フォントロード＋テキスト初回描画）/
-`RAM` を出力して終了します。計測時は WebView（Mermaid / KaTeX）を初期化しません。
+| キー | 既定値 | 説明 |
+| --- | --- | --- |
+| `theme` | `"system"` | `system` / `light` / `dark` / `custom` |
+| `scroll_lines` | `3.0` | ホイール 1 ノッチあたりの行数（0.5〜15.0） |
+| `font_size` | `16.0` | 基準文字サイズ px（10.0〜32.0） |
+| `font_weight` | `400` | 本文の太さ 100〜900 |
+| `shortcuts` | 上記 | コマンド ID → キー割当 |
+
+`settings.json` を外部エディタで編集して保存すると自動で再読み込みされます。
+設定パネルの「ショートカット」欄では、コマンドをクリックして次のキーを押すだけで再割当できます（`Esc` でキャンセル）。
+
+カスタムテーマの色は `#RRGGBB` 形式で指定し、`base`（`light` / `dark`）にない色は基底テーマから継承されます。
+
+---
+
+## Performance
+
+Windows 11 / Ryzen 環境での実測例（`--bench-startup`、リリースビルド）:
+
+| 対象 | 起動（テキスト初回描画） | RAM |
+| --- | --- | --- |
+| 通常の Markdown | 約 47〜82 ms | 約 27 MB |
+| 数式入り Markdown | 約 48〜54 ms | 約 26 MB |
+| Mermaid 入り Markdown | 約 51〜58 ms | 約 27 MB |
+| ハイライト/WebView 利用時（親プロセス） | — | 約 35〜40 MB |
+
+リリースバイナリは約 **12 MB**（Mermaid 12.4.0 と KaTeX 0.19.1 のアセットを含む）。
+
+---
+
+## Architecture
+
+```text
+crates/
+├── qmdv-core/        # OS非依存: GFM/HTML/数式/Mermaid AST、タブ、ツリー、検索、設定
+├── qmdv-highlight/   # syntect による遅延ハイライト
+├── qmdv-math/        # Pure Rust LaTeX（KaTeX フォールバック）
+├── qmdv-mermaid/     # Pure Rust Mermaid（mermaid.js フォールバック）
+├── qmdv-render/      # 仮想スクロール・レイアウト・描画（tiny-skia + cosmic-text）
+├── qmdv-android/     # Android 用 HTML レンダラ + JNI
+└── qmdv-app/         # デスクトップ本体（winit + softbuffer + wry）
+```
+
+- Mermaid と KaTeX は**バージョン固定で同梱**し（`assets/`）、OS の WebView（WebView2 / WKWebView / WebKitGTK）で
+  SVG・PNG に描画してから既存のレンダラーで表示します。CDN・ネットワークには一切アクセスしません。
+- 画像・数式・Mermaid のキャッシュは共通の **10MB LRU**。
+- 設定・開発メモなど詳細仕様は [`idea.md`](idea.md) を参照してください。
+
+---
+
+## Platforms
+
+| Platform | Status |
+| --- | --- |
+| Windows 10/11 | ✅ 実機検証済み |
+| Android 8.0+ (API 26+) | ✅ APK ビルド検証済み（実機はお使いの端末で確認してください） |
+| macOS / Linux | 🧩 OS 非依存コアにより対応可能（未検証・コミュニティ歓迎） |
+
+---
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
+
+Bundled third-party assets:
+
+- [Mermaid](https://github.com/mermaid-js/mermaid) 12.4.0 — MIT
+- [KaTeX](https://katex.org/) 0.19.1 — MIT
+
+---
+
+## Contributing
+
+Issue / Pull Request を歓迎します。ビルド・テスト手順は [`idea.md`](idea.md) と本 README を参照してください。
 
 ```powershell
-# 品質ゲート
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
-
----
-
-## 3. Android: ビルド
-
-### 前提環境
-
-| 項目 | 既定値（未設定時に自動補完） |
-| --- | --- |
-| JDK 17 | `%LOCALAPPDATA%\Android\jdk-17` |
-| Android SDK | `%LOCALAPPDATA%\Android\Sdk` |
-| Android NDK | `%ANDROID_HOME%\ndk\<最新>`（例: `27.3.13750724`） |
-| cargo-ndk | `cargo install cargo-ndk` 済みであること |
-
-`JAVA_HOME` / `ANDROID_HOME` / `ANDROID_NDK_HOME` が設定済みならそれが優先されます。
-
-```powershell
-# ネイティブ (.so) を arm64-v8a 向けにクロスコンパイルし、debug APK を生成
-.\android\build-android.ps1
-
-# 追加 ABI
-.\android\build-android.ps1 -Target x86_64
-
-# リリース APK / jniLibs のクリーンビルド
-.\android\build-android.ps1 -Release -CleanJni
-```
-
-生成物:
-
-- `android\app\src\main\jniLibs\arm64-v8a\libqmdv_android.so`（git 管理外）
-- `android\app\build\outputs\apk\debug\app-debug.apk`（`-Release` 時は `...\release\app-release.apk`、git 管理外）
-
-APK には `assets/mermaid/mermaid.min.js`、`assets/katex/katex.min.js`・`katex.min.css`・
-`fonts/*.woff2`（20 個）が Gradle の `syncQmdvAssets`（`Sync` タスク）で同梱されます。
-INTERNET パーミッションは宣言せず、WebView は `WebViewAssetLoader` のローカルオリジン
-（`https://appassets.androidplatform.net/assets/`）以外を 403 で遮断します。
-ファイルは SAF の `content://` のみ受け付け、`file://` は manifest と実行時の両方で拒否します。
-
-### Android 側の機能と制約
-
-- タブ / 左ドロワー（SAF フォルダツリー・Rust 提供 TOC）/ 検索 / テーマ / リロード
-- 入力は `4 MiB` まで（Markdown は Rust 側でも 4 MiB で安全に切り詰め、先頭に省略バナー）。
-  非アクティブタブの HTML は最大 3 タブ分だけ保持し、それ以上は選択時に再レンダリング
-- 画像はプレースホルダ表示（SAF 文書内の画像読み込みは未実装）
-- 端末・エミュレータでの表示確認は各環境で行ってください（CI では APK ビルドと内容検証まで）
-
----
-
-## 4. Workspace 構成
-
-```text
-qmdv/
-├── Cargo.toml                 # Workspace 定義（7 クレート）
-├── AGENTS.md                  # 開発規約・手順
-├── TEMP.md                    # フェーズ進捗・性能計測ログ
-├── assets/
-│   ├── mermaid/               # mermaid.min.js(.gz) + VERSION（12.4.0 固定）
-│   └── katex/                 # katex.min.js/.css, fonts/*.woff2, VERSION（0.19.1 固定）
-├── crates/
-│   ├── qmdv-core/             # OS 非依存: Markdown AST / GFM / HTML / ツリー / 検索 / タブ状態
-│   ├── qmdv-highlight/        # syntect による遅延ロード型シンタックスハイライト
-│   ├── qmdv-math/             # Pure Rust LaTeX パーサ & レイアウト（KaTeX フォールバック）
-│   ├── qmdv-mermaid/          # Pure Rust Mermaid パーサ & レイアウト（mermaid.js フォールバック）
-│   ├── qmdv-render/           # 仮想スクロール・レイアウト・描画（tiny-skia + cosmic-text）
-│   ├── qmdv-app/              # Windows/デスクトップ本体（winit + softbuffer + wry）
-│   └── qmdv-android/          # Android 用 HTML レンダラ + JNI ブリッジ（cdylib / rlib）
-├── android/                   # Kotlin + Gradle アプリ（WebView / SAF / 同梱アセット）
-└── fixtures/                  # 動作確認用 Markdown / コード / 画像
-```
-
-### 依存関係とマルチプラットフォーム方針
-
-- 依存方向は `qmdv-app` → (`qmdv-render` → `qmdv-core`)。
-  `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` / `qmdv-android` は `qmdv-core` を参照できます。
-- `qmdv-core` / `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` / `qmdv-render` / `qmdv-android` は
-  **ウィンドウなしでテスト可能**（レイアウト・パース・HTML 生成の回帰テストを自動化）。
-- OS 固有 API は `winit` / `wry` / JNI 層に閉じ込めます。例外は性能計測用の RAM 取得
-  （`qmdv-app/src/bench.rs`）のみです。
-- Windows 実装と Android 実装は同じ `qmdv-core` AST を共有します。Android は
-  `qmdv-android::html_render` で GitHub 互換 HTML を生成し、WebView で表示します。
-  macOS / Linux は `qmdv-app` + `qmdv-render` の OS 非依存部分をそのまま利用できる構造です。
-
----
-
-## 5. ライセンス
-
-qmdv 本体は **MIT License**（[`LICENSE`](LICENSE)）です。
-
-同梱サードパーティ:
-
-- **Mermaid 12.4.0** — MIT License, Copyright (c) 2014-2024 Knut Sveidqvist and Mermaid contributors
-- **KaTeX 0.19.1** — MIT License, Copyright (c) 2013-2024 Khan Academy and KaTeX contributors
-
-詳細な著作権表示・ライセンス本文は [`LICENSE`](LICENSE) を参照してください。
