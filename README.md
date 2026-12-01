@@ -221,7 +221,15 @@ Bundled third-party assets:
 
 ## Contributing
 
-Issue / Pull Request を歓迎します。ビルド・テスト手順は [`idea.md`](idea.md) と本 README を参照してください。
+コミュニティからの改善は **フォークベース**でお願いします。
+
+1. このリポジトリを Fork する
+2. 自分の Fork でブランチを作成して変更する
+3. 変更内容を自分の Fork に Push する
+4. 元リポジトリへ Pull Request を送る（または Fork をそのまま公開して共有する）
+
+このリポジトリへの直接 Push 権限は付与しない方針です。Issue での不具合報告・提案も歓迎します。
+ビルド・テスト手順は [`idea.md`](idea.md) と本 README を参照してください。
 
 ```powershell
 cargo test --workspace
