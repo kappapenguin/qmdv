@@ -49,7 +49,10 @@ cargo build --release -p qmdv-app
 .\target\release\qmdv.exe
 ```
 
-Windows 版はコンソールを占有せずに起動します（エクスプローラから起動しても黒い窓は出ません）。
+- **インストーラは不要**です。`qmdv.exe` 単体（約 12MB）を任意のフォルダに置いて実行できます。
+- Mermaid / KaTeX の描画には WebView2 ランタイムが必要です（Windows 11 は標準搭載）。無い場合でも Pure Rust 実装へフォールバックして起動・閲覧できます。
+- 設定は `%APPDATA%\qmdv\settings.json` に保存されます（**exe と同じフォルダには何も書き込みません**）。
+- ターミナルを占有せずに起動します（エクスプローラから起動しても黒いコンソール窓は出ません）。
 
 ### Android
 
