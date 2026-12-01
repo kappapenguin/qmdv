@@ -45,6 +45,15 @@ cargo run --release -- --bench-startup README.md
 
 ## 3. アーキテクチャ規約
 
+### Mermaid の扱い（重要・2026-12-01 決定）
+- **Mermaid は本家 mermaid.js を使用する（Pure Rust 再実装はしない）**。表示意図の再現性を優先する。
+  - 本家 mermaid.js（**バージョン固定・同梱**、CDN/ネットワーク不使用）を OS のブラウザエンジン（Windows: WebView2 / macOS: WKWebView / Linux: WebKitGTK。`wry` crate 経由）で実行し、**SVG を生成**する。
+  - 生成された SVG は既存の `resvg` でラスタライズして本文へインライン表示し、共通 LRU（10MB）にキャッシュする。
+  - WebView は**Mermaid 図が存在するときのみ遅延初期化**する（通常の Markdown 閲覧の起動 0.1s には影響させない）。
+  - WebView ランタイム不在・描画失敗時は、同梱の Pure Rust `qmdv-mermaid`（フォールバック実装）→ それも失敗時はシンタックスハイライト付きコードブロックへ段階的にフォールバックする。
+  - **性能要件の例外**: Mermaid など外部エンジン依存箇所のメモリ・初回描画時間は 50MB / 0.1s の対象外とする（それ以外の通常閲覧は従来どおり厳守）。
+  - **バージョン固定**: 同梱する mermaid.js のバージョンは `assets/mermaid/VERSION` に記録し、更新は明示的な判断がある場合のみ行う（自動更新禁止）。
+
 ### Workspace 構成
 ```text
 qmdv/

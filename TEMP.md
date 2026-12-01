@@ -201,6 +201,7 @@
 ## 設計上の決定事項
 
 - GUI 構成: カスタム軽量描画（`winit` + `softbuffer` + `tiny-skia` + `cosmic-text`）。保守性・マルチプラットフォーム性を損なわないよう OS 依存コードを禁止し、描画ロジックはヘッドレステスト可能なクレートに分離。
+- **Mermaid**: 本家 mermaid.js を**バージョン固定で同梱**し、OS ブラウザエンジン（`wry`: WebView2/WKWebView/WebKitGTK）で SVG 生成 → `resvg` でラスタライズ表示。図があるときのみ WebView を遅延初期化。Pure Rust `qmdv-mermaid` はフォールバック。外部エンジン依存箇所は性能要件（50MB/0.1s）の対象外。
 - メモリ予算: 合計 ≦ 45MB 目標（上限 50MB）。画像/数式/Mermaid キャッシュは共通 LRU 上限 10MB。
 - モデル運用: 実装は **`opencode-go/deepseek-v4.1-flash` のみ**、レビューのみ `google/gemini-4-neon`。**`opencode-go/deepseek-v4-pro` は使用禁止**。※ Phase 1 の実装サブエージェントのみ本ルール確定前に Pro で起動済み。
 - タブ/ウィンドウ状態: 論理状態は `qmdv-core::tabs::TabSet`（ウィンドウ非依存・ヘッドレステスト可能）。`qmdv-app` は `WindowId -> WindowState` のマップを持ち、`WindowState` が `TabSet` とタブ別 `Renderer` を所有する。`Fonts` は `App` が 1 つだけ持ち全ウィンドウへ借用渡しする。
