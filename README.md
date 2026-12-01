@@ -15,6 +15,11 @@ Mermaid も数式も完全オフラインで動作します。
 > A fast, lightweight, read-only Markdown viewer written in Rust.
 > GitHub-flavored rendering, Mermaid and LaTeX support — fully offline.
 
+> [!WARNING]
+> **個人用に AI に作成させたプロジェクトです。内容は十分に検証されていません。**
+> 動作・安全性・ライセンスの適合性などを保証するものではありません。利用は自己責任でお願いします。
+> 不具合を見つけた場合は、フォークして修正するか Issue で報告してください。
+
 ---
 
 ## Highlights
