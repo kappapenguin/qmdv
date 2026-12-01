@@ -2816,6 +2816,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "flate2",
+ "image",
  "notify",
  "open",
  "qmdv-core",

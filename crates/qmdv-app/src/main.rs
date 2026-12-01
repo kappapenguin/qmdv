@@ -465,6 +465,15 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     Ok(qmdv_core::lines::decode_utf8(bytes))
 }
 
+/// Decode the embedded 256x256 brand icon for the window icon.
+fn window_icon() -> Option<winit::window::Icon> {
+    static ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/icon-256.png");
+    let image = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png).ok()?;
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    winit::window::Icon::from_rgba(rgba.into_raw(), width, height).ok()
+}
+
 fn canonical_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -3358,7 +3367,8 @@ impl App {
             .unwrap_or_else(|| "qmdv".to_owned());
         let attrs = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT));
+            .with_inner_size(LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT))
+            .with_window_icon(window_icon());
         let window = match event_loop.create_window(attrs) {
             Ok(window) => Arc::new(window),
             Err(e) => {
