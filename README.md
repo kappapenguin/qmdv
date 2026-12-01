@@ -1,5 +1,9 @@
 # qmdv — Quick Markdown Viewer
 
+<p align="center">
+  <img src="assets/brand/logo.svg" alt="qmdv logo" width="96" height="96">
+</p>
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android-success.svg)](#platforms)
