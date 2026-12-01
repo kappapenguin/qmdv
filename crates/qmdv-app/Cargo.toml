@@ -21,6 +21,11 @@ notify = "9"
 rfd = "0.18"
 arboard = "3"
 open = "5"
+serde_json = "1"
+flate2 = "1"
+# Mermaid diagrams run in the OS WebView (WebView2 / WKWebView / WebKitGTK).
+# The Pure Rust `qmdv-mermaid` crate remains the offline fallback.
+wry = "0.53"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

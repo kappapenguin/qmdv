@@ -21,6 +21,7 @@ use crate::fonts::Fonts;
 use crate::image_cache::DecodedImage;
 use crate::math;
 use crate::media::{resolve_source, ImageRequest, ImageSource, MediaContext};
+use crate::mermaid::{self, MermaidRequest};
 use crate::theme::{Color, Theme};
 
 /// Horizontal indent applied per list/quote nesting level.
@@ -465,6 +466,8 @@ struct Ctx<'a> {
     media: Option<&'a MediaContext>,
     /// Image decode jobs discovered during this pass.
     image_requests: &'a mut Vec<ImageRequest>,
+    /// mermaid.js (WebView) render jobs discovered during this pass.
+    mermaid_requests: &'a mut Vec<MermaidRequest>,
     /// Ordinal (index into `Document::blocks`) of the top-level block, shared
     /// by every nested line (for search highlighting).
     block: usize,
@@ -490,6 +493,7 @@ pub(crate) struct LayoutOutput {
     pub lines: Vec<Line>,
     pub total: f32,
     pub image_requests: Vec<ImageRequest>,
+    pub mermaid_requests: Vec<MermaidRequest>,
 }
 
 /// Lay out only the blocks overlapping `y_range` at the given viewport width.
@@ -546,6 +550,7 @@ pub(crate) fn layout_with_heights(
     let overscan = overscan(theme);
     let mut out = Vec::new();
     let mut image_requests = Vec::new();
+    let mut mermaid_requests = Vec::new();
     let mut y = 0.0;
     for (top_index, block) in doc.blocks.iter().enumerate() {
         let known = cache.height(block.id);
@@ -569,6 +574,7 @@ pub(crate) fn layout_with_heights(
                 code_styles: &mut *code_styles,
                 media,
                 image_requests: &mut image_requests,
+                mermaid_requests: &mut mermaid_requests,
                 block: top_index,
             };
             layout_block(&mut ctx, block, area, &mut out)
@@ -582,6 +588,7 @@ pub(crate) fn layout_with_heights(
         lines: out,
         total,
         image_requests,
+        mermaid_requests,
     }
 }
 
@@ -668,6 +675,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             layout_code_block(ctx, block.id, text, lang, area, out)
         }
         BlockKind::MathBlock { tex } => layout_display_math(ctx, tex, Align::Center, area, out),
+        BlockKind::Mermaid { source } => layout_mermaid(ctx, block.id, source, area, out),
         BlockKind::Rule => {
             let height = ctx.theme.line_height_for(ctx.theme.base_font_size);
             push_line(
@@ -948,6 +956,102 @@ fn layout_display_math(
             display: true,
         },
     );
+    push_line(out, line, &ctx.y_range);
+    height
+}
+
+/// Layout a Mermaid diagram as a centred, standalone block.
+///
+/// Parsing/layout and the Pure Rust fallback raster are synchronous (cheap and
+/// deterministic), so the block height is final on the first frame. A request
+/// for the bundled mermaid.js engine (OS WebView → SVG) is queued as well; when
+/// that SVG raster lands in the shared LRU under [`mermaid::svg_mermaid_key`]
+/// the next frame uses it, keeping the reserved box exactly.
+fn layout_mermaid(
+    ctx: &mut Ctx,
+    block_id: usize,
+    source: &str,
+    area: Area,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let base = ctx.theme.base_font_size;
+    let shared = ctx.media.as_ref().map(|media| &media.images);
+    let rendered =
+        match mermaid::render_mermaid(ctx.fonts, shared, source, ctx.theme, base, area.width) {
+            Ok(rendered) => rendered,
+            Err(reason) => {
+                // Pure Rust fallback also failed: show the source as a code block
+                // plus the reason (the app never panics on bad diagrams).
+                let height = layout_code_block(ctx, block_id, source, "mermaid", area, out);
+                let runs = vec![Run {
+                    text: format!("Mermaid: {reason}"),
+                    style: TextStyle::default(),
+                    link: None,
+                }];
+                let error_height = shape_runs(
+                    ctx,
+                    &runs,
+                    Area {
+                        x: area.x,
+                        y: area.y + height,
+                        width: area.width,
+                    },
+                    TextSpec {
+                        font_size: (base * 0.9).max(8.0),
+                        color: ctx.theme.alert_caution,
+                    },
+                    out,
+                );
+                return height + error_height;
+            }
+        };
+
+    let width = rendered.width.max(1.0);
+    let height = rendered.height.max(1.0);
+    let raster_width = width.round().max(1.0) as u32;
+    let raster_height = height.round().max(1.0) as u32;
+    let svg_key = mermaid::svg_mermaid_key(source, raster_width, raster_height, ctx.theme.dark);
+    let svg_image = shared.and_then(|images| images.cached_mermaid(&svg_key));
+    let image = match svg_image {
+        Some(image) => image,
+        None => {
+            ctx.mermaid_requests.push(MermaidRequest {
+                key: svg_key,
+                source: source.to_owned(),
+                width: raster_width,
+                height: raster_height,
+                dark: ctx.theme.dark,
+            });
+            rendered.image.clone()
+        }
+    };
+
+    let offset = ((area.width - width) * 0.5).max(0.0);
+    let line = Line {
+        y: area.y,
+        height,
+        x: area.x,
+        block: ctx.block,
+        fragments: Vec::new(),
+        background: None,
+        left_bars: Vec::new(),
+        rule: false,
+        marker: None,
+        decorations: Vec::new(),
+        details: None,
+        image: Some(ImagePlacement {
+            x: area.x + offset,
+            y: 0.0,
+            w: width,
+            h: height,
+            image: Some(image),
+            alt: String::new(),
+            state: ImageState::Ready,
+        }),
+        maths: Vec::new(),
+        source_row: None,
+        x_range: None,
+    };
     push_line(out, line, &ctx.y_range);
     height
 }
@@ -2424,6 +2528,7 @@ fn estimate_into(
             theme.line_height_for(theme.base_font_size) * code_line_count(text) as f32
         }
         BlockKind::MathBlock { tex } => estimate_math_height(tex, theme),
+        BlockKind::Mermaid { source } => estimate_mermaid_height(source, width, theme),
         BlockKind::Rule => theme.line_height_for(theme.base_font_size),
         BlockKind::RawHtml { text } => {
             theme.line_height_for(theme.base_font_size) * text.lines().count().max(1) as f32
@@ -2509,6 +2614,29 @@ fn estimate_math_height(tex: &str, theme: &Theme) -> f32 {
         }
         Err(_) => theme.line_height_for(base),
     }
+}
+
+/// Cheap Mermaid height estimate (parses + lays out with the deterministic
+/// measurer; no rasterization) used for off-screen blocks.
+fn estimate_mermaid_height(source: &str, width: f32, theme: &Theme) -> f32 {
+    let base = theme.base_font_size;
+    let line_height = theme.line_height_for(base);
+    let Ok(diagram) = qmdv_mermaid::parse(source) else {
+        return line_height * (source.lines().count().max(1) + 1) as f32;
+    };
+    let mut layout = qmdv_mermaid::layout_diagram(&diagram, &qmdv_mermaid::ApproxMeasurer, base);
+    if width > 48.0 && layout.width > width {
+        let scale = (width / layout.width).clamp(0.15, 1.0);
+        qmdv_mermaid::scale_layout(&mut layout, scale);
+    }
+    if !layout.width.is_finite() || !layout.height.is_finite() {
+        return line_height;
+    }
+    let height = (layout.height.ceil() + 4.0).max(line_height);
+    if height > 4096.0 {
+        return line_height * (source.lines().count().max(1) + 1) as f32;
+    }
+    height
 }
 
 fn attrs_for(

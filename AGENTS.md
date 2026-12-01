@@ -45,14 +45,15 @@ cargo run --release -- --bench-startup README.md
 
 ## 3. アーキテクチャ規約
 
-### Mermaid の扱い（重要・2026-12-01 決定）
-- **Mermaid は本家 mermaid.js を使用する（Pure Rust 再実装はしない）**。表示意図の再現性を優先する。
-  - 本家 mermaid.js（**バージョン固定・同梱**、CDN/ネットワーク不使用）を OS のブラウザエンジン（Windows: WebView2 / macOS: WKWebView / Linux: WebKitGTK。`wry` crate 経由）で実行し、**SVG を生成**する。
-  - 生成された SVG は既存の `resvg` でラスタライズして本文へインライン表示し、共通 LRU（10MB）にキャッシュする。
-  - WebView は**Mermaid 図が存在するときのみ遅延初期化**する（通常の Markdown 閲覧の起動 0.1s には影響させない）。
-  - WebView ランタイム不在・描画失敗時は、同梱の Pure Rust `qmdv-mermaid`（フォールバック実装）→ それも失敗時はシンタックスハイライト付きコードブロックへ段階的にフォールバックする。
-  - **性能要件の例外**: Mermaid など外部エンジン依存箇所のメモリ・初回描画時間は 50MB / 0.1s の対象外とする（それ以外の通常閲覧は従来どおり厳守）。
-  - **バージョン固定**: 同梱する mermaid.js のバージョンは `assets/mermaid/VERSION` に記録し、更新は明示的な判断がある場合のみ行う（自動更新禁止）。
+### Mermaid / KaTeX（外部ブラウザエンジン依存箇所）の扱い（2026-12-01 決定）
+- **Mermaid は本家 mermaid.js、LaTeX 数式は本家 KaTeX をデフォルトエンジンとして使用する**（表示意図の再現性を優先）。
+  - 本家 `mermaid.min.js`（12.4.0, MIT）と `katex`（0.19.1, MIT: JS/CSS/woff2 フォント一式）を**バージョン固定で同梱**し（CDN・ネットワーク不使用）、OS のブラウザエンジン（Windows: WebView2 / macOS: WKWebView / Linux: WebKitGTK。`wry` crate 経由）の**単一共用 WebView** で実行する。
+  - **バイナリサイズ最適化**: 同梱 JS/CSS アセットは gzip 圧縮してバイナリへ埋め込む（Mermaid 5.49MB → 1.59MB 相当）。
+  - Mermaid は SVG 生成 → 既存 `resvg` でラスタライズ、KaTeX は WebView 内で描画・PNG 化 → `image` で RGBA 化し、いずれも既存の共通 LRU（10MB）にキャッシュする。
+  - WebView は **Mermaid 図または数式が存在するときのみ遅延初期化**する（通常の Markdown / コード閲覧の起動 0.1s・RAM 50MB には影響させない）。
+  - WebView ランタイム不在・描画失敗時は、それぞれ Pure Rust の `qmdv-mermaid` / `qmdv-math`（さらに失敗時はコード/TeX 表示）へ段階的にフォールバックする。
+  - **性能要件の例外**: Mermaid / KaTeX など外部エンジン依存箇所のメモリ・初回描画時間は 50MB / 0.1s の対象外とする（それ以外の通常閲覧は従来どおり厳守）。
+  - **バージョン固定**: 同梱バージョンは `assets/mermaid/VERSION` および `assets/katex/VERSION` に記録し、自動更新は行わない。
 
 ### Workspace 構成
 ```text

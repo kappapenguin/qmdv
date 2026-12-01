@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 4a（Pure Rust LaTeX 数式）完了 → Phase 4b（Mermaid 図）待ち**
+- 現在フェーズ: **Phase 4b（Mermaid）完了 → Phase 4c（KaTeX デフォルトエンジン）待ち**
 
 ## 全体進捗チェックリスト
 
@@ -22,9 +22,10 @@
 - [x] Phase 3b-2: HTML タグ表示の GitHub 互換化 + 画像の非同期デコード（共通 LRU 10MB）
 - [x] Phase 3.5a: Phase 3 レビュー Critical 5 件の修正（details 整合・危険スキーム拒否・syntect 改行・HTML 深さ/void・ハイライトキー衝突）
 - [x] Phase 3.5b: Phase 3 レビュー Major（メモリ・テーブル・検索ハイライト）
-- [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
+- [x] Phase 4: LaTeX 数式 + Mermaid 図
   - [x] Phase 4a: LaTeX 数式（パーサ・レイアウト・描画・共通 LRU キャッシュ）
-  - [ ] Phase 4b: Mermaid 図
+  - [x] Phase 4b: Mermaid 図（mermaid.js WebView プライマリ + Pure Rust フォールバック）
+- [ ] Phase 4c: KaTeX デフォルトエンジン（AGENTS.md 2026-12-01 決定の残り。WebView 内で描画・PNG 化）
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
 ## 直近の完了内容
@@ -131,13 +132,22 @@
   - フィクスチャ `fixtures/sample5.md`（インライン/ディスプレイ数式・分数・根号・総和・積分・極限・行列・`\left/\right`・ギリシャ文字・アクセント・math フェンス・日本語混在）。
   - テスト **230 件 → 259 件**（core 117 / render 102 / highlight 14 / math 18 / app 7 / mermaid 1）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 61.5ms / 26.6MB、sample5.md 45.6〜85.2ms / 25.4MB。`qmdv fixtures/sample5.md` は 3 秒生存・WS 26.4MB。
 
+- 2026-12-01: **Phase 4b 完了（Mermaid: mermaid.js WebView + Pure Rust フォールバック）**。
+  - 方針: AGENTS.md の 2026-12-01 決定に従い、**本家 mermaid.js 12.4.0 を同梱**し、`wry` 経由の OS WebView（WebView2 / WKWebView / WebKitGTK）で SVG を生成 → 既存 `resvg` でラスタライズする経路をプライマリにした。Pure Rust `qmdv-mermaid` は WebView 不在・描画失敗時のフォールバック。
+  - `qmdv-mermaid`（新規実装）: `ast.rs` / `parser.rs` / `layout.rs`。flowchart（TD/TB/LR/RL/BT・矩形/角丸/ひし形/円・`-->`/`---`/`-.->`/`==>`・`|label|`・チェーン・`subgraph` 枠）、sequenceDiagram（participant・`->>`/`-->>`/`->`/`-->`・Note left/right/over・loop/alt/else/opt/par/end 枠）、stateDiagram-v2（`[*]` 開始/終了・ラベル）、pie（スライス+凡例・showData）、classDiagram（クラス箱・メンバー・継承/集約/コンポジション/依存/関連）、erDiagram（エンティティ属性・基数ラベル・関係ラベル）、gantt（section・日付/`after id`/相対開始・d/w 期間）。`TextMeasurer` trait + `ApproxMeasurer`、レイヤ分割（longest-path + バリ中心）、エッジ折れ線/矢印/ラベル、サブグラフ枠、ライフライン、パイ角度、グリッド箱、ガントバーを `DiagramLayout` に出力。全パーサは panic せず、空/未知種別/不正 pie は `MermaidError`、回復可能な不正行はスキップ。
+  - `qmdv-core`: `BlockKind::Mermaid { source }` を追加し、```` ```mermaid ```` フェンスを変換。検索投影にソース全文を含める。
+  - `qmdv-render`: `mermaid.rs` を追加。`CosmicMeasurer`（`Fonts`）で Pure Rust レイアウト → tiny-skia でノード形状/エッジ/矢印/ライフライン/パイ/凡例/ガントバー/テキストを描画し、`MediaKey::Mermaid` で共通 10MB LRU に保存。`shared/mermaid.rs` 経由の `svg_mermaid_key`（Pure Rust キーと別ハッシュ）で WebView 生成 SVG のラスタを引く。`Layout` はブロックを中央寄せし、**Pure Rust レイアウトの寸法を予約ボックスとして高さを初回フレームで確定**（SVG 到着後も同じ箱に contain で収めるためガタつかない）。`render_svg` を `media.rs` に追加（resvg、uniform contain + 中央寄せ、外部参照なし）。SVG 用のフォント DB を遅延ロードする `svg_fontdb` を追加（usvg 既定の空 DB では `<text>` が消えるため）。レイアウト不能/サイズ超過（4096px・2MP 上限）は mermaid コードブロック + 「Mermaid: <理由>」表示。
+  - `qmdv-app`: `mermaid_web.rs` を追加。同梱 `assets/mermaid/mermaid.min.js.gz`（1.66MB、gzip）を遅延展開し、**Mermaid 図が初めて現れたときだけ**隠しウィンドウ+WebView を生成。JS 側は `htmlLabels:false` / `useMaxWidth:false` / strict、Promise キューで直列描画、`window.ipc.postMessage` で SVG を返す。Rust 側は IPC を `serde_json` で解析し、`qmdv_render::render_svg` で予約サイズへラスタライズ → `SharedImages::insert_mermaid` → 全ウィンドウ再描画。WebView 生成失敗は `mermaid_failed` で Pure Rust に固定（無限再試行なし）。テーマは mermaid の `dark`/`default` に追従。`--bench-startup` は従来どおり WebView を初期化しない。
+  - フィクスチャ `fixtures/sample6.md`（flowchart TD/LR・形状/ラベル付きエッジ、sequence、state、pie、class、ER、gantt、日本語ラベル、不正ブロック）。8 図すべて WebView 経路で SVG 生成→ラスタライズを実機確認（`mermaid-*.svg` の目視相当チェックで `<foreignObject>` なし・日本語ラベル描画を確認）。
+  - テスト **259 件 → 298 件**（core 119 / render 110 / highlight 14 / math 18 / app 9 / mermaid 28）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 56.3〜88.3ms / 26.78〜26.86MB、sample6.md 44.0〜48.2ms / 26.70〜26.76MB（`--bench-startup` は WebView 非初期化）。通常起動 `fixtures/sample6.md` は 6 秒生存・プロセス WS 38.46MB / Private 14.62MB（mermaid.js ラスタ + SVG 用フォント DB 込み。WebView2 の子プロセスは外部エンジンとして別計上）。
+
 ## 次に着手すべきタスク（優先順）
 
-1. **Phase 4b: Mermaid 図（Pure Rust）**（担当: `general` + Flash）
-   - `qmdv-mermaid` にパーサ + グラフレイアウトを実装し、```` ```mermaid ```` フェンスを `BlockKind::Mermaid { source }`（新設）へ。Phase 4a の `Line.math` / `MathPlacement` と同じパターン（`BlockKind` → 専用 Line → ラスタ blit）を踏襲できる。
-   - ラスタは `SharedImages` の単一 10MB LRU を共有。キーは `MediaKey::Mermaid(MermaidKey)`（`source_hash` + 表示サイズ + `dark`）が準備済み。`SharedImages` に `cached_mermaid` / `insert_mermaid` を追加する（Phase 4a の `cached_math` / `insert_math` が実装例）。
-   - 数式はレイアウト時に同期描画している（軽量）。Mermaid が重い場合は既存の 2 ワーカーレーンに載せるが、プレースホルダ高 = 最終表示高を守ること。
-   - `Inline::Math` は見出し・テーブルセル・details summary では `flatten` により TeX 文字列として表示される（Phase 4a の既知 TODO）。Mermaid はブロックのみなので同様の制約はない。
+1. **Phase 4c: KaTeX デフォルトエンジン**（担当: `general` + Flash）
+   - AGENTS.md 2026-12-01 決定: 数式も本家 KaTeX 0.19.1 を単一共有 WebView で実行し、WebView 内で描画・PNG 化 → `image` で RGBA 化 → 共通 LRU。`qmdv-math` はフォールバック。
+   - 同梱アセットは `assets/katex/`（katex.min.js / katex.min.css / woff2 20 個 / VERSION）に準備済み。gzip 埋め込み（JS/CSS）と、WebView2 のキャプチャ（`CapturePreview` 相当）または代替ラスタ化手段の設計が必要。Windows 実装は `webview2-com`（wry の依存に含まれる）を `cfg(windows)` で利用する想定。macOS/Linux は WKWebView/WebKitGTK のスクリーンショット API を `cfg` で分岐。
+   - レイアウトは既存 `qmdv-math` の寸法を予約ボックスに使い、PNG 到着後も高さを変えない（Mermaid と同じ方式）。
+   - WebView は Mermaid と共用する（`mermaid_web.rs` を `webview.rs` に一般化するのが自然）。数式が存在するときのみ遅延初期化。
 2. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
 ## 性能計測ログ
@@ -194,6 +204,9 @@
 | 2026-12-01 | 44.08 / 35.27 / 24.72 | 85.22 / 60.44 / 45.64 | 25.36〜25.39 | fixtures/sample5.md | Phase 4a 最終 3 回（インライン数式の同一行継続対応後） |
 | 2026-12-01 | 34.42 | 61.49 | 26.55 | fixtures/sample.md | Phase 4a 最終（回帰なし） |
 | 2026-12-01 | — | — | 26.43 (WS) | fixtures/sample5.md | Phase 4a 起動 3 秒後（数式ラスタ込み）。3 秒生存確認 |
+| 2026-12-01 | 44.92 / 38.62 / 32.37 | 88.32 / 76.35 / 56.31 | 26.78〜26.86 | fixtures/sample.md | Phase 4b 直後 3 回（回帰なし・WebView 非初期化） |
+| 2026-12-01 | 26.04 / 23.00 / 22.62 | 48.24 / 44.49 / 43.95 | 26.70〜26.76 | fixtures/sample6.md | Phase 4b 直後 3 回（Mermaid 8 図 + 不正 1。Pure Rust レイアウト/ラスタのみ） |
+| 2026-12-01 | — | — | 38.46 (WS) / 14.62 (Private) | fixtures/sample6.md | Phase 4b 通常起動 6 秒後（mermaid.js SVG ラスタ + SVG 用フォント DB 込み）。WebView2 子プロセスは外部エンジンとして別計上 |
 
 - 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3.5b: sample.md 78.3〜85.9ms / 26.5MB、sample3.md 73.6〜80.7ms / 26.9MB、sample4.md 59.5〜71.3ms / 25.2MB。sample4 起動 4 秒後の WS 27.3MB）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動ではコード 442KiB 全行 span で WS 39.0MB、1.05MB チェックポイントで 35.6MB。release ビルド直後の 1 回目はフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
@@ -216,8 +229,21 @@
 - GFM 拡張（Phase 3b-1）: テーブルはセルごとに `Line` を持たせ、`Fragment`/`Glyph` のバイト位置をセル内テキストとして既存の選択・検索基盤にそのまま載せる。背景・罫線・角丸は `Line.decorations`（document X、line 相対 Y）としてレイアウトが生成し、draw がグリフより先に塗る。列幅は「実測自然幅 + 列ごと最小幅」の純関数で決め、収まらなければ比例縮小 → セル内折り返し。脚注は AST で参照番号を参照順に確定し、定義を文書末尾の番号付きリストとして自動挿入する（レイアウト・検索・選択の特別扱いを不要にするため）。Alerts は背景 + 左バー + タイトル行で表現し、本文色は変えない。リンクは `Fragment.link` に URL を伝播し、`qmdv-core::links::classify_link` がアンカー / 相対ファイル / 外部 URL を純粋に分類、app がスクロール・タブオープン・`open` クレートへ振り分ける。
 - HTML / 画像（Phase 3b-2 / 3.5b）: HTML は `qmdv-core::html` の手書きトークナイザで許可タグのみ解釈し、`<details>` はパース時に `BlockKind::Details` へ、開閉状態はタブの `Document` 内の `open` フィールドに保持する（クリック時は `toggle_details(id)` → `Renderer::clear_layout()`）。HTML ブロックの対応閉じタグはタグ深さで求める。details 本文はパース時に Markdown として再帰パース（深さ上限 3、ID は外側文書へ再採番）。画像はパス（文書ディレクトリ基準）→ ヘッダ probe で自然サイズ決定 → `SharedImages` の LRU を確認 → 未取得なら **2 ワーカーレーン**でデコードし `EventLoopProxy` で再描画。キャッシュキーは `MediaKey::Image((path, mtime, 表示幅, 表示高))` で、Phase 4 の `Math` / `Mermaid` と 10MB を共有する。デコードは `image::Limits` とヘッダ検証で 24MP / 128MB ピークを上限化し、SVG は外部リソースを読まない。リモート URL は取得せず、`data:` URI は未対応プレースホルダ。`--bench-startup` は従来どおりテキスト初回フレームで終了するため、画像デコード後 RAM は通常起動の 4 秒後定常値で計測する。
 - LaTeX 数式（Phase 4a）: `qmdv-math` はウィンドウ非依存のパーサ + box レイアウトで、`TextMeasurer` により em 単位のメトリクスを受け取る。`qmdv-render` の `CosmicMeasurer` が cosmic-text で計測し、`render_math` が tiny-skia の Pixmap に文字（SwashCache）と罫線/パスを描いて straight RGBA へ変換する。レイアウトはレイアウトパス内で同期実行し、`Line::math`（`MathPlacement`）として本文と同じ描画パイプラインに載せる（`draw` が `blit_image` で転送）。インラインは直前行のベースライン（`line.y + height*0.78`）に合わせ、収まらなければ専用行。直後のテキストは同じ行に収まる範囲で同じ行へ継続する。ディスプレイは中央寄せの専用行。キャッシュは `MathKey { source_hash, width, height, dark }` で `SharedImages` の共通 10MB LRU に入り、`source_hash` は tex + display フラグ、size はラスタ寸法（ズームで変化）。エラー時は `$tex$` をコードスタイルで表示する。
+- Mermaid（Phase 4b）: **mermaid.js 12.4.0（同梱・gzip 1.66MB）を `wry` の単一 WebView で実行して SVG を得る**のがプライマリ。WebView は Mermaid ブロックが初めて画面に出たときだけ隠しウィンドウとして遅延生成し、`htmlLabels:false` / `useMaxWidth:false` / `securityLevel:'strict'` で描画、Promise キューで直列化し IPC で SVG を返す。`qmdv-render::render_svg` が resvg で**Pure Rust レイアウトが予約した箱**へ contain ラスタライズし、`MediaKey::Mermaid`（`svg_mermaid_key`、Pure Rust キーとは別ハッシュ）で共通 10MB LRU に保存する。WebView 不在・失敗時は `qmdv-mermaid` の Pure Rust パーサ/レイアウト/描画（`render_mermaid`）を即時表示し、それも失敗する場合は `mermaid` コードブロック + エラー行にフォールバックする。**高さは初回フレームで Pure Rust レイアウトから確定**し、SVG 到着後も同じ箱に収めるのでスクロール位置が跳ねない（図のアスペクト比が違う場合は左右/上下に余白が出る）。SVG の `<text>` は usvg 既定の空フォント DB では消えるため、`qmdv-render` が遅延ロードの共有 `fontdb` を SVG レンダリングに渡す。raster 上限は 4096px / 2MP。`--bench-startup` は WebView を初期化しない。
 
 ## 既知の課題・ブロッカー
+
+- **Phase 4b（Mermaid）の既知 TODO / 制約**:
+  - **KaTeX は未統合**（AGENTS.md 2026-12-01 決定の残り）。現状の数式は Phase 4a の Pure Rust 描画のまま。Phase 4c で単一共有 WebView + KaTeX へ移行する（`assets/katex/` は準備済み）。
+  - WebView は Windows の WebView2 で実機確認済み。macOS（WKWebView）/ Linux（WebKitGTK）は未検証。Linux では GTK 初期化が別途必要になる可能性がある。
+  - WebView は非表示の 640x480 ウィンドウに常駐する。Mermaid を含む文書を開くと WebView2 の子プロセス群（数百 MB）が起動するが、これは外部エンジン依存箇所として性能要件の対象外（アプリ本体 WS は 38.5MB）。
+  - 図の高さは Pure Rust レイアウトの予約箱で固定するため、mermaid.js の自然なアスペクト比と大きく異なる図は contain 表示で余白が出る。SVG 到着時に高さを再計算すれば見た目は良くなるが、スクロール位置が跳ねるため現方式を採用。
+  - Mermaid のリクエストは可視ブロックのみ（仮想スクロールどおり）。スクロールで新たに可視になった図は順次 SVG 化される。`MermaidWeb::seen` により同一キーの再要求は抑止するが、LRU から SVG ラスタが追い出された場合は Pure Rust ラスタのまま再生成されない。
+  - `mermaid.initialize` は描画ごとにテーマを切替える。ダーク/ライトを同時に表示する複数ウィンドウでは直列キューのため順に処理される（同時刻のテーマ混在は起きない）。
+  - mermaid.js の `securityLevel:'strict'` と `htmlLabels:false` を使用。KaTeX 数式ラベルなど一部の Mermaid 拡張構文は未検証。
+  - ラスタ上限は 4096px / 2,000,000px（8MB）。超過図はコードブロック + エラー表示。
+  - SVG レンダリング用のシステムフォント DB を `qmdv-render` が遅延ロードして共有する（初回 SVG/Mermaid 描画時に数十〜数百 ms）。フォントが無い環境では SVG 内テキストが欠ける可能性がある。
+  - Pure Rust `qmdv-mermaid` の制約: class/ER はグリッド配置で関係線は直線（ルーティング最適化なし）、gantt は日付の相対比較のみ（祝日・除外日・マイルストーン未対応）、sequence の `box`/`rect` の色指定は無視、flowchart の `classDef`/`style`/リンククリックは無視、`[/.../]` などの一部形状は矩形として扱う。
 
 - **Phase 4a の既知 TODO**:
   - インライン数式は直前の行（テキストまたは先行する数式）のベースラインに載せ、直後のテキストも同じ行に収まる場合は同じ行へ続ける（`"アクセント: $x$ と $y$"` が 1 行になる）。数式が行に収まらない場合は数式単独の行になる。
@@ -251,7 +277,7 @@
 - フォント走査は初回フレーム後に遅延する。`--bench-startup` は「背景初回フレーム」と「テキスト初回描画」を両方計測する。計測ウィンドウは OS の `RedrawRequested` 都合で可視（2 フレームで自動終了）。
 - 引用内テキスト色は Phase 2.5b で `theme.quote_text` に対応済み（リンク・インラインコード色は維持）。Alerts は本文を通常色のまま、左バーと淡色背景で区別する。
 - DPI スケーリングは論理解像度で描画→ニアレスト拡大。サブピクセル精度のネイティブスケール描画は Phase 5。
-- インラインコード背景は Phase 3b-1 で対応済み。画像・HTML タグの解釈は Phase 3b-2 で対応済み。数式・Mermaid は Phase 4。
+- インラインコード背景は Phase 3b-1 で対応済み。画像・HTML タグの解釈は Phase 3b-2 で対応済み。数式は Phase 4a（Pure Rust）、Mermaid は Phase 4b（mermaid.js WebView + Pure Rust フォールバック）で対応済み。
 - **Phase 2a の既知 TODO**:
   - タブのドラッグ＆ドロップによる切り離し（別ウィンドウ化）・ウィンドウ間のタブ移動は未実装。`Ctrl+Shift+N` がアクティブファイルを新ウィンドウで開き直す代替（Phase 5）。
   - `notify` が利用できない環境では自動リロードが無効（mtime ポーリングへのフォールバックは未実装）。watcher 生成失敗は stderr にログ出力。

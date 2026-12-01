@@ -99,6 +99,11 @@ pub enum BlockKind {
     MathBlock {
         tex: String,
     },
+    /// A Mermaid diagram fence (```` ```mermaid ````). The source is rendered by
+    /// `qmdv-render`; the raw text is also used for search projection.
+    Mermaid {
+        source: String,
+    },
     Rule,
     /// Raw HTML kept as text (rendered verbatim later).
     RawHtml {
@@ -1017,6 +1022,8 @@ impl<'a> ParserState<'a> {
             LeafKind::CodeBlock { lang } => {
                 if lang.eq_ignore_ascii_case("math") || lang.eq_ignore_ascii_case("latex") {
                     BlockKind::MathBlock { tex: leaf.text }
+                } else if lang.eq_ignore_ascii_case("mermaid") {
+                    BlockKind::Mermaid { source: leaf.text }
                 } else {
                     BlockKind::CodeBlock {
                         lang,
@@ -2360,6 +2367,7 @@ mod tests {
                     }
                     BlockKind::CodeBlock { text, .. }
                     | BlockKind::MathBlock { tex: text }
+                    | BlockKind::Mermaid { source: text }
                     | BlockKind::RawHtml { text } => {
                         out.push_str(text);
                         out.push('\n');
@@ -2687,5 +2695,33 @@ mod tests {
         let index = crate::search::text_index(&doc);
         assert!(index.text.contains("x^2"), "inline math missing");
         assert!(index.text.contains("\\alpha"), "fence math missing");
+    }
+
+    #[test]
+    fn mermaid_fences_become_mermaid_blocks() {
+        let source = "```mermaid\nflowchart TD\nA --> B\n```\n\n```Mermaid\npie title x\n\"a\": 1\n```\n\n```rust\nfn main() {}\n```\n";
+        let doc = parse(source);
+        let diagrams: Vec<&str> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Mermaid { source } => Some(source.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diagrams.len(), 2, "mermaid fences missing: {diagrams:?}");
+        assert!(diagrams[0].contains("flowchart TD"));
+        assert!(diagrams[1].contains("pie title"));
+        assert!(doc.blocks.iter().any(
+            |block| matches!(&block.kind, BlockKind::CodeBlock { lang, .. } if lang == "rust")
+        ));
+    }
+
+    #[test]
+    fn mermaid_source_is_included_in_the_search_projection() {
+        let doc = parse("```mermaid\nsequenceDiagram\nA->>B: hello\n```\n");
+        let index = crate::search::text_index(&doc);
+        assert!(index.text.contains("sequenceDiagram"));
+        assert!(index.text.contains("A->>B: hello"));
     }
 }

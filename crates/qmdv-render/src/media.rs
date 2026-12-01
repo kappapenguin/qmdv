@@ -28,7 +28,7 @@ use std::time::UNIX_EPOCH;
 use qmdv_core::links::{classify_link, LinkTarget};
 
 use crate::image_cache::{
-    DecodedImage, ImageCache, ImageKey, MathKey, MediaKey, DEFAULT_IMAGE_CACHE_BYTES,
+    DecodedImage, ImageCache, ImageKey, MathKey, MediaKey, MermaidKey, DEFAULT_IMAGE_CACHE_BYTES,
 };
 use image::ImageDecoder as _;
 
@@ -287,6 +287,20 @@ impl SharedImages {
         self.inner
             .lock()
             .map(|mut book| book.cache.insert(MediaKey::Math(key), image))
+            .unwrap_or(false)
+    }
+
+    /// Look up a rasterized Mermaid diagram (shared 10 MB LRU with images and
+    /// math rasters).
+    pub fn cached_mermaid(&self, key: &MermaidKey) -> Option<Arc<DecodedImage>> {
+        self.inner.lock().ok()?.cache.get(&MediaKey::Mermaid(*key))
+    }
+
+    /// Store a rasterized Mermaid diagram in the shared 10 MB LRU.
+    pub fn insert_mermaid(&self, key: MermaidKey, image: Arc<DecodedImage>) -> bool {
+        self.inner
+            .lock()
+            .map(|mut book| book.cache.insert(MediaKey::Mermaid(key), image))
             .unwrap_or(false)
     }
 
@@ -709,8 +723,24 @@ fn svg_options() -> usvg::Options<'static> {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
             resolve_string: Box::new(|_href, _options| None),
         },
+        // `usvg::Options::default()` ships an *empty* font database, which
+        // silently drops every `<text>` element. Share one lazily loaded system
+        // database (mermaid.js SVGs are text-heavy) across all SVG renders.
+        font_family: "sans-serif".to_owned(),
+        fontdb: svg_fontdb(),
         ..usvg::Options::default()
     }
+}
+
+/// Lazily loaded, process-wide font database for SVG text.
+fn svg_fontdb() -> std::sync::Arc<fontdb::Database> {
+    static DB: std::sync::OnceLock<std::sync::Arc<fontdb::Database>> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut database = fontdb::Database::new();
+        database.load_system_fonts();
+        std::sync::Arc::new(database)
+    })
+    .clone()
 }
 
 fn decode_svg(data: &[u8], width: u32, height: u32) -> Result<Arc<DecodedImage>, String> {
@@ -731,6 +761,52 @@ fn decode_svg(data: &[u8], width: u32, height: u32) -> Result<Arc<DecodedImage>,
     // resvg/tiny-skia produce premultiplied RGBA; the renderer blits straight
     // alpha. Un-premultiply in place (the pixmap's buffer is moved out, never
     // copied) to keep the peak at the target raster size.
+    let mut pixels = pixmap.take();
+    for chunk in pixels.chunks_exact_mut(4) {
+        let alpha = chunk[3] as u32;
+        if alpha == 0 {
+            chunk[0] = 0;
+            chunk[1] = 0;
+            chunk[2] = 0;
+        } else {
+            for channel in &mut chunk[..3] {
+                *channel = (u32::from(*channel) * 255)
+                    .checked_div(alpha)
+                    .unwrap_or(0)
+                    .min(255) as u8;
+            }
+        }
+    }
+    DecodedImage::new(width, height, pixels)
+        .map(Arc::new)
+        .ok_or_else(|| "SVG のデコード結果が不正です".to_owned())
+}
+
+/// Rasterize an in-memory SVG document (used for mermaid.js output) into a
+/// straight-alpha RGBA image of exactly `width × height`.
+///
+/// The SVG is scaled uniformly to fit and centred, so a diagram is never
+/// distorted when the reserved box's aspect ratio differs from the SVG's.
+pub fn render_svg(svg: &str, width: u32, height: u32) -> Result<Arc<DecodedImage>, String> {
+    check_raster_target(width, height)?;
+    if svg.len() as u64 > MAX_SVG_BYTES {
+        return Err("SVG が大きすぎます".to_owned());
+    }
+    let tree =
+        usvg::Tree::from_str(svg, &svg_options()).map_err(|error| format!("SVG: {error}"))?;
+    let size = tree.size();
+    let scale = (width as f32 / size.width().max(1.0))
+        .min(height as f32 / size.height().max(1.0))
+        .max(0.001);
+    let dx = (width as f32 - size.width() * scale) * 0.5;
+    let dy = (height as f32 - size.height() * scale) * 0.5;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| "SVG の描画領域を確保できません".to_owned())?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy),
+        &mut pixmap.as_mut(),
+    );
     let mut pixels = pixmap.take();
     for chunk in pixels.chunks_exact_mut(4) {
         let alpha = chunk[3] as u32;

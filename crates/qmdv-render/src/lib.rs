@@ -15,6 +15,7 @@ pub mod image_cache;
 mod layout;
 pub mod math;
 pub mod media;
+pub mod mermaid;
 pub mod searchbar;
 pub mod selection;
 pub mod sidebar;
@@ -37,8 +38,12 @@ pub use crate::math::{
     layout_math_box, render_math, CosmicMeasurer, MathRender, MATH_PAD, MAX_MATH_RASTER,
 };
 pub use crate::media::{
-    decode_image, DecodeScheduler, ImageRequest, ImageSource, MediaContext, SharedImages,
-    MAX_DECODE_CONCURRENCY,
+    decode_image, render_svg, DecodeScheduler, ImageRequest, ImageSource, MediaContext,
+    SharedImages, MAX_DECODE_CONCURRENCY,
+};
+pub use crate::mermaid::{
+    render_mermaid, svg_mermaid_key, MermaidRender, MermaidRequest, MAX_MERMAID_PIXELS,
+    MAX_MERMAID_RASTER, MERMAID_PAD,
 };
 pub use crate::selection::{CurrentMatch, Highlights, Selection, TextPos};
 pub use crate::theme::{Color, Theme};
@@ -119,6 +124,8 @@ pub struct Renderer {
     media: Option<MediaContext>,
     /// Decode jobs discovered by the last layout pass.
     image_requests: Vec<ImageRequest>,
+    /// mermaid.js (WebView) render jobs discovered by the last layout pass.
+    mermaid_requests: Vec<MermaidRequest>,
 }
 
 impl Renderer {
@@ -132,6 +139,7 @@ impl Renderer {
             code_max_h_scroll: 0.0,
             media: None,
             image_requests: Vec::new(),
+            mermaid_requests: Vec::new(),
         }
     }
 
@@ -153,6 +161,7 @@ impl Renderer {
         }
         self.media = media;
         self.image_requests.clear();
+        self.mermaid_requests.clear();
         self.heights.clear();
         self.snapshot = None;
     }
@@ -164,6 +173,11 @@ impl Renderer {
     /// Take the image decode jobs found by the last render pass.
     pub fn take_image_requests(&mut self) -> Vec<ImageRequest> {
         std::mem::take(&mut self.image_requests)
+    }
+
+    /// Take the mermaid.js (WebView → SVG) render jobs found by the last pass.
+    pub fn take_mermaid_requests(&mut self) -> Vec<MermaidRequest> {
+        std::mem::take(&mut self.mermaid_requests)
     }
 
     /// `<details>` block id on the line under a device-space point.
@@ -189,6 +203,7 @@ impl Renderer {
         self.code_view.h_scroll = 0.0;
         self.code_max_h_scroll = 0.0;
         self.image_requests.clear();
+        self.mermaid_requests.clear();
     }
 
     /// Drop only the laid-out line snapshot (selection/hit-test data) while
@@ -214,6 +229,7 @@ impl Renderer {
         self.heights.clear();
         self.snapshot = None;
         self.image_requests.clear();
+        self.mermaid_requests.clear();
     }
 
     /// Lines from the most recent render pass (document coordinates).
@@ -352,6 +368,7 @@ impl Renderer {
             self.media.as_ref(),
         );
         self.image_requests = output.image_requests;
+        self.mermaid_requests = output.mermaid_requests;
         let mut view = Viewport::new(width, height, scroll_y).with_origin(origin.0, origin.1);
         if let Some(rect) = clip {
             view = view.with_clip(rect);
@@ -1277,5 +1294,103 @@ mod tests {
             },
         );
         assert_eq!(renderer.selection_text(&selection), "world");
+    }
+
+    #[test]
+    fn sample6_lays_out_mermaid_blocks_and_falls_back_for_bad_sources() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse(include_str!("../../../fixtures/sample6.md"));
+        let lines = layout::layout_lines(&mut fonts, &doc, 0.0..400_000.0, 900.0, &theme);
+        let diagrams = lines
+            .iter()
+            .filter(|line| {
+                line.image
+                    .as_ref()
+                    .is_some_and(|image| image.image.is_some() && image.alt.is_empty())
+            })
+            .count();
+        assert!(
+            diagrams >= 7,
+            "expected the seven valid diagrams, got {diagrams}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.fragments.iter().any(|f| f.text.contains("Mermaid:"))),
+            "invalid mermaid block should show an error message"
+        );
+        assert!(
+            lines.iter().any(|line| line
+                .fragments
+                .iter()
+                .any(|f| f.text.contains("thisIsNotADiagram"))),
+            "invalid mermaid source should be shown as a code block"
+        );
+    }
+
+    #[test]
+    fn mermaid_requests_are_swapped_for_the_webview_svg_raster() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("```mermaid\nflowchart TD\nA[開始] --> B[終了]\n```\n");
+        let shared = SharedImages::default();
+        let media = MediaContext::new(std::env::temp_dir(), shared.clone());
+        let mut renderer = Renderer::new();
+        renderer.set_media(Some(media));
+        let mut pixmap = Pixmap::new(600, 400).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 600.0,
+                height: 400.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let requests = renderer.take_mermaid_requests();
+        assert_eq!(requests.len(), 1, "one diagram request expected");
+        let request = &requests[0];
+        // Simulate the WebView result and re-render: the request disappears and
+        // the block keeps the same reserved size.
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}"><rect width="{}" height="{}" fill="#88aaff"/></svg>"##,
+            request.width, request.height, request.width, request.height
+        );
+        let image = crate::media::render_svg(&svg, request.width, request.height).expect("svg");
+        assert!(shared.insert_mermaid(request.key, image));
+        renderer.clear_layout();
+        let mut pixmap = Pixmap::new(600, 400).expect("pixmap");
+        let height = renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 600.0,
+                height: 400.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        assert!(renderer.take_mermaid_requests().is_empty());
+        assert!(height > 0.0);
+        let line = renderer
+            .snapshot()
+            .expect("snapshot")
+            .lines
+            .iter()
+            .find(|line| line.image.is_some())
+            .expect("diagram line");
+        let placement = line.image.as_ref().expect("placement");
+        assert_eq!(
+            (placement.w as u32, placement.h as u32),
+            (request.width, request.height)
+        );
     }
 }

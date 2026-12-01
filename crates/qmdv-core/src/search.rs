@@ -199,6 +199,10 @@ fn append_block_text(block: &Block, out: &mut String) {
             out.push_str(tex);
             out.push('\n');
         }
+        BlockKind::Mermaid { source } => {
+            out.push_str(source);
+            out.push('\n');
+        }
         BlockKind::Rule => out.push('\n'),
         BlockKind::RawHtml { text } => {
             out.push_str(text);

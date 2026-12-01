@@ -3,6 +3,7 @@
 //! text selection/copy, light/dark themes and zoom.
 
 mod bench;
+mod mermaid_web;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -24,7 +25,8 @@ use qmdv_render::sidebar::{draw_outline, draw_sidebar, outline_row_at, OutlineRo
 use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
 use qmdv_render::{
     fill_area, CodeFrame, DecodeScheduler, DecodedImage, Fonts, Frame, Highlights, ImageKey,
-    ImageRequest, MediaContext, Rect, Renderer, Selection, SharedImages, Theme, TAB_WIDTH,
+    ImageRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection, SharedImages, Theme,
+    TAB_WIDTH,
 };
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
@@ -76,6 +78,10 @@ enum UserEvent {
     ImageReady {
         key: ImageKey,
         result: Result<Arc<DecodedImage>, String>,
+    },
+    /// Raw IPC payload from the lazily created mermaid.js WebView.
+    MermaidIpc {
+        body: String,
     },
 }
 
@@ -1480,6 +1486,14 @@ struct App {
     image_senders: Vec<mpsc::Sender<ImageRequest>>,
     /// Round-robin assignment of decode jobs to the worker lanes.
     image_scheduler: DecodeScheduler,
+    /// Lazily created shared WebView running the bundled mermaid.js.
+    mermaid: Option<mermaid_web::MermaidWeb>,
+    /// A Mermaid block was seen; create the WebView on the next event-loop tick.
+    mermaid_wanted: bool,
+    /// WebView creation failed; the Pure Rust renderer stays in use.
+    mermaid_failed: bool,
+    /// Requests waiting for the lazily created WebView.
+    mermaid_queue: Vec<MermaidRequest>,
 }
 
 impl App {
@@ -1511,6 +1525,10 @@ impl App {
             images: SharedImages::default(),
             image_senders,
             image_scheduler: DecodeScheduler::default(),
+            mermaid: None,
+            mermaid_wanted: false,
+            mermaid_failed: false,
+            mermaid_queue: Vec::new(),
         }
     }
 
@@ -1631,6 +1649,101 @@ impl App {
         }
     }
 
+    /// Hand Mermaid render jobs to the WebView, creating it lazily on the next
+    /// event-loop tick. The Pure Rust raster is already visible meanwhile.
+    fn schedule_mermaid_renders(&mut self, window_id: WindowId) {
+        let requests = self
+            .windows
+            .get_mut(&window_id)
+            .and_then(|state| {
+                let active = state.tabs.active_id()?;
+                state
+                    .renderers
+                    .get_mut(&active)
+                    .map(Renderer::take_mermaid_requests)
+            })
+            .unwrap_or_default();
+        if requests.is_empty() {
+            return;
+        }
+        if let Some(web) = self.mermaid.as_mut() {
+            for request in requests {
+                web.request(request);
+            }
+            return;
+        }
+        self.mermaid_wanted = true;
+        for request in requests {
+            if !self
+                .mermaid_queue
+                .iter()
+                .any(|queued| queued.key == request.key)
+            {
+                self.mermaid_queue.push(request);
+            }
+        }
+    }
+
+    /// Create the shared mermaid.js WebView and drain the queued requests.
+    fn ensure_mermaid_web(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.mermaid_wanted || self.mermaid.is_some() || self.mermaid_failed {
+            return;
+        }
+        self.mermaid_wanted = false;
+        let proxy = self.proxy.clone();
+        let result = mermaid_web::MermaidWeb::new(event_loop, move |body| {
+            let _ = proxy.send_event(UserEvent::MermaidIpc { body });
+        });
+        match result {
+            Ok(mut web) => {
+                for request in self.mermaid_queue.drain(..) {
+                    web.request(request);
+                }
+                self.mermaid = Some(web);
+            }
+            Err(error) => {
+                eprintln!(
+                    "qmdv: mermaid.js WebView unavailable ({error}); using the Pure Rust renderer"
+                );
+                self.mermaid_failed = true;
+                self.mermaid_queue.clear();
+            }
+        }
+    }
+
+    fn on_mermaid_ipc(&mut self, body: &str) {
+        let Some(web) = self.mermaid.as_mut() else {
+            return;
+        };
+        let Some(message) = web.handle_ipc(body) else {
+            return;
+        };
+        match message {
+            mermaid_web::MermaidIpc::Ready => {}
+            mermaid_web::MermaidIpc::Svg {
+                key,
+                width,
+                height,
+                error,
+                svg,
+            } => {
+                if let Some(error) = error {
+                    eprintln!("qmdv: mermaid.js render failed: {error}");
+                    return;
+                }
+                match qmdv_render::render_svg(&svg, width, height) {
+                    Ok(image) => {
+                        self.images.insert_mermaid(key, image);
+                        self.request_redraw_all();
+                    }
+                    Err(error) => {
+                        eprintln!("qmdv: mermaid SVG rasterization failed: {error}");
+                    }
+                }
+            }
+        }
+    }
+
     fn on_highlight_ready(&mut self, ready: HighlightReady) {
         let dark = ready.job.dark();
         self.pending_highlights
@@ -1733,6 +1846,7 @@ impl App {
             }
         }
         self.schedule_image_decodes(id);
+        self.schedule_mermaid_renders(id);
 
         if !self.fonts_loaded {
             let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
@@ -2780,10 +2894,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.images.finish(key, result);
                 self.request_redraw_all();
             }
+            UserEvent::MermaidIpc { body } => self.on_mermaid_ipc(&body),
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.ensure_mermaid_web(event_loop);
         self.process_pending_reloads();
         if let Some(next) = self.pending_reloads.iter().map(|pending| pending.due).min() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(next));
