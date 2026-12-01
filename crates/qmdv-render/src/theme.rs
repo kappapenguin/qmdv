@@ -61,6 +61,23 @@ pub struct Theme {
     pub tab_updated: Color,
     pub tab_error: Color,
 
+    // Sidebar / directory tree colors.
+    pub sidebar_bg: Color,
+    pub sidebar_text: Color,
+    pub sidebar_dir: Color,
+    pub sidebar_selected_bg: Color,
+    pub sidebar_border: Color,
+    pub splitter: Color,
+
+    // Search bar colors.
+    pub search_bar_bg: Color,
+    pub search_bar_text: Color,
+    pub search_bar_border: Color,
+
+    // Text selection / search highlights (alpha blended over text).
+    pub selection_bg: Color,
+    pub search_highlight: Color,
+
     /// Base body font size in logical pixels.
     pub base_font_size: f32,
     /// Line height as a multiple of the font size.
@@ -102,11 +119,72 @@ impl Theme {
             tab_close: Color::rgb(0x57, 0x60, 0x6a),
             tab_updated: Color::rgb(0x09, 0x69, 0xda),
             tab_error: Color::rgb(0xcf, 0x22, 0x2e),
+            sidebar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
+            sidebar_text: Color::rgb(0x1f, 0x23, 0x28),
+            sidebar_dir: Color::rgb(0x57, 0x60, 0x6a),
+            sidebar_selected_bg: Color::rgba(0x09, 0x69, 0xda, 0x26),
+            sidebar_border: Color::rgb(0xd0, 0xd7, 0xde),
+            splitter: Color::rgb(0xd0, 0xd7, 0xde),
+            search_bar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
+            search_bar_text: Color::rgb(0x1f, 0x23, 0x28),
+            search_bar_border: Color::rgb(0xd0, 0xd7, 0xde),
+            selection_bg: Color::rgba(0x54, 0xae, 0xff, 0x5a),
+            search_highlight: Color::rgba(0xff, 0xd5, 0x00, 0x8c),
             base_font_size: 16.0,
             line_height_factor: 1.5,
             heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
             block_gap: 8.0,
             margin: 24.0,
+        }
+    }
+
+    /// GitHub-flavored dark theme.
+    pub fn dark() -> Self {
+        Self {
+            background: Color::rgb(0x0d, 0x11, 0x17),
+            text: Color::rgb(0xe6, 0xed, 0xf3),
+            heading: Color::rgb(0xe6, 0xed, 0xf3),
+            link: Color::rgb(0x2f, 0x81, 0xf7),
+            code_text: Color::rgb(0xe6, 0xed, 0xf3),
+            code_bg: Color::rgb(0x16, 0x1b, 0x22),
+            quote_text: Color::rgb(0x8b, 0x94, 0x9e),
+            quote_bar: Color::rgb(0x3d, 0x44, 0x4d),
+            rule: Color::rgb(0x30, 0x36, 0x3d),
+            marker: Color::rgb(0xe6, 0xed, 0xf3),
+            tab_bar_bg: Color::rgb(0x16, 0x1b, 0x22),
+            tab_active_bg: Color::rgb(0x0d, 0x11, 0x17),
+            tab_inactive_bg: Color::rgb(0x21, 0x26, 0x2d),
+            tab_text: Color::rgb(0x8b, 0x94, 0x9e),
+            tab_active_text: Color::rgb(0xe6, 0xed, 0xf3),
+            tab_border: Color::rgb(0x30, 0x36, 0x3d),
+            tab_close: Color::rgb(0x8b, 0x94, 0x9e),
+            tab_updated: Color::rgb(0x2f, 0x81, 0xf7),
+            tab_error: Color::rgb(0xf8, 0x51, 0x49),
+            sidebar_bg: Color::rgb(0x01, 0x04, 0x09),
+            sidebar_text: Color::rgb(0xe6, 0xed, 0xf3),
+            sidebar_dir: Color::rgb(0x8b, 0x94, 0x9e),
+            sidebar_selected_bg: Color::rgba(0x38, 0x8b, 0xfd, 0x3c),
+            sidebar_border: Color::rgb(0x30, 0x36, 0x3d),
+            splitter: Color::rgb(0x30, 0x36, 0x3d),
+            search_bar_bg: Color::rgb(0x16, 0x1b, 0x22),
+            search_bar_text: Color::rgb(0xe6, 0xed, 0xf3),
+            search_bar_border: Color::rgb(0x30, 0x36, 0x3d),
+            selection_bg: Color::rgba(0x38, 0x8b, 0xfd, 0x50),
+            search_highlight: Color::rgba(0xbb, 0x80, 0x09, 0x8c),
+            base_font_size: 16.0,
+            line_height_factor: 1.5,
+            heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
+            block_gap: 8.0,
+            margin: 24.0,
+        }
+    }
+
+    /// Theme for an explicit light/dark choice.
+    pub fn for_dark(dark: bool) -> Self {
+        if dark {
+            Self::dark()
+        } else {
+            Self::light()
         }
     }
 
@@ -119,5 +197,27 @@ impl Theme {
     /// Line height for a given font size.
     pub fn line_height_for(&self, font_size: f32) -> f32 {
         font_size * self.line_height_factor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_and_dark_are_distinct_but_share_metrics() {
+        let light = Theme::light();
+        let dark = Theme::dark();
+        assert_ne!(light.background, dark.background);
+        assert_eq!(light.base_font_size, dark.base_font_size);
+        assert_eq!(light.margin, dark.margin);
+        assert_eq!(Theme::for_dark(true).background, dark.background);
+        assert_eq!(Theme::for_dark(false).background, light.background);
+    }
+
+    #[test]
+    fn highlights_are_semi_transparent() {
+        assert!(Theme::light().selection_bg.a < 255);
+        assert!(Theme::dark().search_highlight.a < 255);
     }
 }

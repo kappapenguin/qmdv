@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 2a（マルチウィンドウ・タブ・自動リロード）完了 → Phase 2b 待ち**
+- 現在フェーズ: **Phase 2b（ディレクトリツリー・検索・選択コピー・テーマ・ズーム）完了 → Phase 3 待ち**
 
 ## 全体進捗チェックリスト
 
@@ -14,7 +14,7 @@
 - [x] Phase 1: MVP ビューア（単一ウィンドウ、GFM 基本描画、仮想スクロール、--bench-startup 計測）
 - [x] Phase 1.5: Phase 1 設計レビュー指摘の修正（Critical 4 / Major 7 / Minor 8）
 - [x] Phase 2a: マルチウィンドウ・タブ・自動リロード（`Ctrl+Shift+N`/`Ctrl+T`/`Ctrl+O`/`Ctrl+W`/`Ctrl+Tab`/`Ctrl+1..9`、`notify` 監視、タブバー）
-- [ ] Phase 2b: ディレクトリツリー・検索・テキスト選択コピー・テーマ・ズーム
+- [x] Phase 2b: ディレクトリツリー・検索・テキスト選択コピー・テーマ・ズーム
 - [ ] Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応
 - [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
@@ -41,16 +41,22 @@
   - ショートカット: `Ctrl+Shift+N`（新ウィンドウ＝アクティブファイルを開き直す）/ `Ctrl+T` / `Ctrl+O` / `Ctrl+W`（最後のタブでウィンドウ終了）/ `Ctrl+Tab`・`Ctrl+Shift+Tab` / `Ctrl+1..9`。D&D（`DroppedFile`）でタブ追加。全ウィンドウ終了でプロセス終了。
   - `fixtures/sample2.md`（テーブル・タスクリスト・引用/アラート・コード・ネストリスト・日本語段落）を追加。
   - テスト **47 件 → 68 件**（core 45 / render 20 / 他 3）。`build / test / clippy -D warnings / fmt` クリーン。起動計測はテキスト初回 72.0〜94.1ms / RAM 25.8〜25.9MB で目標内。`qmdv fixtures/sample.md` の 3 秒生存、および起動中のファイル書換え後も生存することを確認。
+- 2026-12-01: **Phase 2b 完了（ディレクトリツリー・検索・選択コピー・テーマ・ズーム）**。
+  - `qmdv-core/tree.rs`: 遅延走査の `TreeState`（展開時のみ `read_dir`、ディレクトリ優先＋名前順、`focus_path` で祖先展開＋選択、行ヒットテスト、md/コード判定）。テスト 6 件。
+  - `qmdv-core/search.rs`: `text_index`（`Document` の表示テキスト投影＋トップレベルブロック span）、Unicode 小文字対応の `find_matches`、`SearchState`（一致数・現在位置・next/prev ラップ・「見つかりません」）。テスト 8 件。
+  - `qmdv-render/sidebar.rs` / `searchbar.rs`: ツリー行・アイコン・選択背景、検索バー（クエリ・カーソル・一致数）描画。`selection.rs`: `TextPos`/`Selection`、行内ヒットテスト、選択→テキスト抽出、全行選択。`Glyph.byte/byte_end` を追加し `Fragment.byte_range` と組み合わせ。テスト 8 件。
+  - `Renderer`: `LayoutSnapshot` を保持し `position_at` / `selection_text` / `select_all` / `block_top` を追加。`render_in_marked` で選択・検索ハイライトをアルファブレンド描画。`fill_area` を公開。
+  - `Theme`: GitHub Light / Dark、サイドバー・検索バー・選択・検索ハイライト色、`for_dark`。ズームは `theme.base_font_size` に反映し `LayoutKey` でキャッシュ自動無効化。
+  - `qmdv-app`: 左サイドバー＋ドラッグ可能スプリッタ（150px〜60%、ウィンドウ別保持）、ツリーからのファイルオープン（既存タブ再利用）、`Ctrl+F` 検索バー、`Ctrl+C`（`arboard`）/`Ctrl+A`、`Ctrl+Shift+P` テーマ切替＋`WindowEvent::ThemeChanged` 自動追従、`Ctrl+Plus/Minus/0` ズーム（0.5〜3.0 / 0.1 刻み、中央アンカー補正）。
+  - テスト **68 件 → 94 件**（core 59 / render 32 / 他 3）。`build / test / clippy -D warnings / fmt` クリーン。起動計測はウォーム 3 回でテキスト初回 66.0〜86.9ms / RAM 26.0MB。`qmdv fixtures/sample.md` の 3 秒生存を確認。
 
 ## 次に着手すべきタスク（優先順）
 
-1. **Phase 2b: ディレクトリツリー・検索・テキスト選択コピー・テーマ・ズーム**（担当: `general` + Flash）
-   - 2a の `TabSet` / `WindowState` / タブバー UI 基盤を流用。ディレクトリツリーはサイドパネルとして `WindowState` に追加し、選択でタブを開く。
-   - テキスト選択は `Fragment.byte_range` と `Glyph.x/y/w` を使った行内ヒットテスト + 選択ハイライト描画（`Renderer::render_in` の clip と併用）。
-   - テーマ切替は `Theme` を差し替えて全ウィンドウの `tab_style`・Renderer 高さキャッシュを再構築。
-2. Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応
-3. Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
-4. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
+1. **Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応**（担当: `general` + Flash）
+   - 2b の `Fragment.byte_range` / `Glyph.byte` / `selection` 基盤はコード行選択・検索ハイライトにそのまま流用できる。
+   - テーブル整列描画、インラインコード背景、画像読み込み（非同期＋共通 LRU）、HTML 表示を実装する。
+2. Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
+3. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
 ## 性能計測ログ
 
@@ -67,8 +73,13 @@
 | 2026-12-01 | 49.46 | 90.68 | 25.80 | fixtures/sample.md | Phase 2a 1/3（1000x800・タブバー含む・notify 9） |
 | 2026-12-01 | 55.72 | 94.09 | 25.82 | fixtures/sample.md | Phase 2a 2/3 |
 | 2026-12-01 | 38.93 | 71.96 | 25.89 | fixtures/sample.md | Phase 2a 3/3 |
+| 2026-12-01 | 55.64 | 107.57 | 26.08 | fixtures/sample.md | Phase 2b 初回ビルド直後（フォント走査コールド）参考 |
+| 2026-12-01 | 63.18 | 115.42 | 26.03 | fixtures/sample.md | Phase 2b コールド参考 |
+| 2026-12-01 | 38.23 | 66.99 | 26.05 | fixtures/sample.md | Phase 2b ウォーム 1/3 |
+| 2026-12-01 | 39.00 | 70.82 | 26.05 | fixtures/sample.md | Phase 2b ウォーム 2/3 |
+| 2026-12-01 | 50.59 | 86.92 | 26.04 | fixtures/sample.md | Phase 2b ウォーム 3/3 |
 
-- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 2a: テキスト 72.0〜94.1ms、RAM 25.8〜25.9MB）。
+- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 2b ウォーム: テキスト 66.0〜86.9ms、RAM 26.0MB）。コールド直後はフォント DB スキャンで 107〜115ms まで出ることがある（Phase 2a と同様の環境要因）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
 
 ## 設計上の決定事項
@@ -79,6 +90,10 @@
 - タブ/ウィンドウ状態: 論理状態は `qmdv-core::tabs::TabSet`（ウィンドウ非依存・ヘッドレステスト可能）。`qmdv-app` は `WindowId -> WindowState` のマップを持ち、`WindowState` が `TabSet` とタブ別 `Renderer` を所有する。`Fonts` は `App` が 1 つだけ持ち全ウィンドウへ借用渡しする。
 - 自動リロード: `notify::RecommendedWatcher` を 1 本だけ生成し、開いているファイルの親ディレクトリ（非再帰）を監視。イベントは `EventLoopProxy<UserEvent>` で UI スレッドへ送り、ハッシュ比較で無変更を無視。編集ソフトの一時ファイルリネーム対策として 250ms 間隔で最大 2 回再読込をリトライ。`ControlFlow::WaitUntil` はリトライ待ちにのみ使用。
 - タブバー UI: 幾何計算・ヒットテストは `qmdv-render::tabs`（フォント不要）、描画は `draw_tab_bar` が文書と同じグリフキャッシュを使用。本文は `Renderer::render_in(origin, clip)` でタブバー下に描画し、背景は描画側で全ピクセルを塗ってからタブバーを上書きする。
+- ディレクトリツリー: 論理状態は `qmdv-core::tree::TreeState`（遅延 `read_dir`・展開集合・選択・フラット行列）。描画は `qmdv-render::sidebar`。サイドバー幅は `WindowState` が保持し、150px〜ウィンドウ幅 60% にクランプ。スプリッタは 4px のドラッグ領域。
+- 検索: `qmdv-core::search` の `TextIndex`（表示テキスト投影＋トップレベルブロック span）と `SearchState` をウィンドウごとに保持。検索バーは本文下部オーバーレイで、開いている間は本文の高さを減らす。一致ハイライトは各 `Fragment.text` を再検索して描画するため、レイアウト済み断片と常に一致する。次/前移動は一致オフセット→トップレベルブロック→`Renderer::block_top` でスクロール。
+- 選択: 選択位置は「表示行 index / fragment index / byte」。`Renderer` が直近レイアウトの `LayoutSnapshot` を保持し、`Glyph.byte` / `byte_end` と `Fragment.byte_range` からヒットテスト・テキスト抽出を行う。選択・検索ハイライトは `render_in_marked` でグリフ下にアルファブレンド。コピーは `arboard`。
+- テーマ / ズーム: 各 `WindowState` が `Theme`・`dark`・`manual_theme`・`zoom` を保持。初回は `Window::theme()`、以後 `WindowEvent::ThemeChanged` に追従（手動切替後は追従停止）。テーマ/ズーム変更時は全 Renderer を reset し、ズームは `theme.base_font_size` に掛けて `LayoutKey` 経由で高さキャッシュを自動無効化。スクロールは文書中央の比率でアンカー補正。
 
 ## 既知の課題・ブロッカー
 
@@ -91,9 +106,17 @@
   - タブのドラッグ＆ドロップによる切り離し（別ウィンドウ化）・ウィンドウ間のタブ移動は未実装。`Ctrl+Shift+N` がアクティブファイルを新ウィンドウで開き直す代替（Phase 5）。
   - `notify` が利用できない環境では自動リロードが無効（mtime ポーリングへのフォールバックは未実装）。watcher 生成失敗は stderr にログ出力。
   - タブが多い場合は右端でクリップ（横スクロール・タブ幅の動的縮小は未実装）。タブバーのホバー/押下アニメーションなし。
-  - タブバーの高さ・フォントサイズは固定（34px / 13px）。テーマ・ズーム対応時に `TabBarStyle` を再計算する必要あり。
+  - タブバーの高さ・フォントサイズは `TabBarStyle::from_theme` でズームに追随（0.75〜1.6 倍にクランプ）。タブ数が多い場合の動的縮小は未対応。
   - `Ctrl+O` のファイルダイアログは同期呼び出し（表示中はイベントループが止まる）。
   - 新規ウィンドウの位置・サイズは常に既定値（1000x800）。ウィンドウ位置の記憶は Phase 5。
+- **Phase 2b の既知 TODO**:
+  - 検索対象は「表示テキスト投影」（Markdown の記法を除いた本文・コード・表セル）で、生ソース文字列そのものではない。記法（`**` 等）を検索したい場合は Phase 3 のコードビューで対応する。
+  - 検索ハイライトは fragment 単位。スタイル境界をまたぐ一致（例: `**bold** text` の "bold text"）は一致数には含まれるが、両断片に分かれてハイライトされる。
+  - `Ctrl+A` はコピー内容が文書全体の表示テキストだが、選択ハイライトは現在レイアウト済みの可視行のみ。スクロールで選択は解除される。
+  - 検索の次/前移動はトップレベルブロック先頭へのスクロール（リスト内の項目単位ではない）。
+  - サイドバーのホイールスクロールは 1 イベント 3 行の固定ステップ。タッチパッドの PixelDelta 量は反映しない。
+  - ツリーは開いているファイルの親ディレクトリをルートにし、ルート外へ移動するファイルを開くとルートを切り替える。ルートより上への移動 UI（`..`）は未実装。
+  - 絵文字アイコンは OS の絵文字フォントに依存（無い環境では豆腐になる可能性）。
 
 ## レビュー指摘事項
 
@@ -129,5 +152,5 @@
 - テーブルのヘッダ/ボディを使った整列描画（Phase 3）。
 - `AlertKind`: 種別ごとの色・アイコンは未適用（現在は通常引用と同じ描画）。
 - `Heading::slug`: 重複スラグの連番付与（`-1` など）は未実装。
-- `Fragment.byte_range`: 選択/検索ハイライトの描画は未接続（フィールドのみ）。
+- `Fragment.byte_range`: Phase 2b で選択・検索ハイライトに接続済み。
 - 引用内テキスト色 `theme.quote_text` は未使用（本文色のまま）。

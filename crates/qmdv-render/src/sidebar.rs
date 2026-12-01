@@ -1,0 +1,213 @@
+//! Sidebar directory tree drawing.
+//!
+//! Geometry and state live in `qmdv_core::tree`; this module only rasterizes
+//! the visible rows with the shared glyph cache.
+
+use std::path::Path;
+
+use qmdv_core::tree::{is_markdown, TreeRow};
+use tiny_skia::Pixmap;
+
+use crate::draw::{fill_rect, Clip};
+use crate::fonts::Fonts;
+use crate::theme::Theme;
+use crate::ui::{draw_text, UiText};
+use crate::Rect;
+
+/// Metrics of the sidebar. Colors come from [`Theme`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarStyle {
+    pub row_height: f32,
+    pub font_size: f32,
+    pub indent: f32,
+    pub icon_width: f32,
+    pub padding: f32,
+}
+
+impl Default for SidebarStyle {
+    fn default() -> Self {
+        Self {
+            row_height: 22.0,
+            font_size: 13.0,
+            indent: 14.0,
+            icon_width: 16.0,
+            padding: 8.0,
+        }
+    }
+}
+
+impl SidebarStyle {
+    /// Scale the fixed metrics with the theme's base font size (zoom).
+    pub fn from_theme(theme: &Theme) -> Self {
+        let scale = (theme.base_font_size / 16.0).clamp(0.75, 1.6);
+        let base = Self::default();
+        Self {
+            row_height: base.row_height * scale,
+            font_size: base.font_size * scale,
+            indent: base.indent * scale,
+            icon_width: base.icon_width * scale,
+            padding: base.padding * scale,
+        }
+    }
+}
+
+/// Draw the visible sidebar rows. `scroll_y` is the tree's scroll offset in
+/// logical pixels; rows are clipped to `rect`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sidebar(
+    fonts: &mut Fonts,
+    pixmap: &mut Pixmap,
+    rows: &[TreeRow],
+    selected: Option<&Path>,
+    scroll_y: f32,
+    rect: Rect,
+    theme: &Theme,
+    style: SidebarStyle,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let clip = Clip::from_rect(rect, pixmap);
+    fill_rect(
+        pixmap,
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        theme.sidebar_bg,
+        &clip,
+    );
+
+    let text_height = (style.font_size * 1.4).max(1.0);
+    for (index, row) in rows.iter().enumerate() {
+        let top = rect.y + index as f32 * style.row_height - scroll_y;
+        if top + style.row_height < rect.y || top > rect.y + rect.height {
+            continue;
+        }
+        let is_selected = selected.is_some_and(|path| path == row.path);
+        if is_selected {
+            fill_rect(
+                pixmap,
+                rect.x,
+                top,
+                rect.width,
+                style.row_height,
+                theme.sidebar_selected_bg,
+                &clip,
+            );
+        }
+
+        let row_clip = Rect::new(
+            rect.x,
+            top.max(rect.y),
+            rect.width,
+            style.row_height.min(rect.y + rect.height - top.max(rect.y)),
+        );
+        if row_clip.height <= 0.0 {
+            continue;
+        }
+        let indent = style.padding + row.depth as f32 * style.indent;
+        let icon = row_icon(row);
+        let text_x = rect.x + indent;
+        let text_y = top + (style.row_height - text_height) * 0.5;
+        draw_text(
+            fonts,
+            pixmap,
+            UiText {
+                text: icon,
+                x: text_x,
+                y: text_y,
+                font_size: style.font_size,
+                color: icon_color(row, theme),
+                clip: Rect::new(text_x, row_clip.y, style.icon_width, row_clip.height),
+            },
+        );
+
+        let name_x = text_x + style.icon_width;
+        let name_width = (rect.x + rect.width - style.padding - name_x).max(0.0);
+        draw_text(
+            fonts,
+            pixmap,
+            UiText {
+                text: &row.name,
+                x: name_x,
+                y: text_y,
+                font_size: style.font_size,
+                color: if row.is_dir {
+                    theme.sidebar_dir
+                } else {
+                    theme.sidebar_text
+                },
+                clip: Rect::new(name_x, row_clip.y, name_width, row_clip.height),
+            },
+        );
+    }
+
+    // Right-hand border separating the tree from the splitter/body.
+    fill_rect(
+        pixmap,
+        rect.x + rect.width - 1.0,
+        rect.y,
+        1.0,
+        rect.height,
+        theme.sidebar_border,
+        &clip,
+    );
+}
+
+fn row_icon(row: &TreeRow) -> &'static str {
+    if row.is_dir {
+        if row.expanded {
+            "\u{25be}" // ▾
+        } else {
+            "\u{25b8}" // ▸
+        }
+    } else if is_markdown(&row.path) {
+        "\u{1f4dd}" // 📝
+    } else {
+        "\u{1f4c4}" // 📄
+    }
+}
+
+fn icon_color(row: &TreeRow, theme: &Theme) -> crate::Color {
+    if row.is_dir {
+        theme.sidebar_dir
+    } else {
+        theme.sidebar_text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_scales_with_zoom() {
+        let mut theme = Theme::light();
+        let normal = SidebarStyle::from_theme(&theme);
+        theme.base_font_size *= 1.5;
+        let zoomed = SidebarStyle::from_theme(&theme);
+        assert!(zoomed.row_height > normal.row_height);
+        assert!(zoomed.font_size > normal.font_size);
+    }
+
+    #[test]
+    fn icons_distinguish_directories_and_markdown() {
+        let dir = TreeRow {
+            path: "docs".into(),
+            name: "docs".into(),
+            depth: 0,
+            is_dir: true,
+            expanded: true,
+        };
+        let md = TreeRow {
+            path: "a.md".into(),
+            name: "a.md".into(),
+            depth: 1,
+            is_dir: false,
+            expanded: false,
+        };
+        assert_eq!(row_icon(&dir), "\u{25be}");
+        assert_eq!(row_icon(&md), "\u{1f4dd}");
+    }
+}

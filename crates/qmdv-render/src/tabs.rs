@@ -59,9 +59,15 @@ impl Default for TabBarStyle {
 }
 
 impl TabBarStyle {
-    /// Default metrics; the theme is accepted for future font-size scaling.
-    pub fn from_theme(_theme: &Theme) -> Self {
-        Self::default()
+    /// Metrics scaled by the theme's body font size (zoom level).
+    pub fn from_theme(theme: &Theme) -> Self {
+        let scale = (theme.base_font_size / 16.0).clamp(0.75, 1.6);
+        let base = Self::default();
+        Self {
+            height: base.height * scale,
+            font_size: base.font_size * scale,
+            ..base
+        }
     }
 }
 

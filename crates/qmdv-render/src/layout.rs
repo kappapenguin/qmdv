@@ -46,6 +46,11 @@ pub struct Glyph {
     pub font_size: f32,
     /// Whether this glyph is part of a strikethrough span.
     pub strike: bool,
+    /// Byte offset of this glyph's first character inside
+    /// [`Fragment::text`] (used for selection hit testing).
+    pub byte: usize,
+    /// Byte offset just past this glyph's last character.
+    pub byte_end: usize,
 }
 
 /// A styled run of text within a visual line.
@@ -560,11 +565,22 @@ fn layout_code_block(ctx: &mut Ctx, text: &str, area: Area, out: &mut Vec<Line>)
         buffer.set_text(fs, slice, &attrs, Shaping::Advanced, None);
     }
     let base_y = area.y + first as f32 * line_height;
+    let mut row_starts = Vec::new();
+    {
+        let mut offset = 0;
+        for row_text in slice.split_inclusive('\n') {
+            row_starts.push(offset);
+            offset += row_text.len();
+        }
+    }
     for (row, run) in buffer.layout_runs().enumerate() {
         let line_top = area.y + (first + row) as f32 * line_height;
+        let row_start = row_starts.get(row).copied().unwrap_or(0);
         let mut glyphs = Vec::new();
         for glyph in run.glyphs {
             let phys = glyph.physical((area.x, base_y + run.line_y), 1.0);
+            let start = glyph.start.saturating_sub(row_start).min(run.text.len());
+            let end = glyph.end.saturating_sub(row_start).min(run.text.len());
             glyphs.push(Glyph {
                 cache_key: phys.cache_key,
                 x: phys.x,
@@ -573,6 +589,8 @@ fn layout_code_block(ctx: &mut Ctx, text: &str, area: Area, out: &mut Vec<Line>)
                 w: glyph.w,
                 font_size: glyph.font_size,
                 strike: false,
+                byte: start,
+                byte_end: end.max(start),
             });
         }
         push_line(
@@ -680,6 +698,8 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
                 w: glyph.w,
                 font_size: glyph.font_size,
                 strike: runs[run_id].style.strike,
+                byte: local_start,
+                byte_end: local_end,
             };
             match &mut current {
                 Some((id, glyphs, start, end)) if *id == run_id => {

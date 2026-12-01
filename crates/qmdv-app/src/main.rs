@@ -1,10 +1,12 @@
 //! qmdv application binary: a read-only Markdown viewer with multiple
-//! windows, tabs and automatic reload on file changes.
+//! windows, tabs, automatic reload, a directory sidebar, document search,
+//! text selection/copy, light/dark themes and zoom.
 
 mod bench;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,20 +14,31 @@ use std::time::{Duration, Instant};
 use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use qmdv_core::lines::LineSource;
+use qmdv_core::search::{text_index, SearchState, TextIndex};
 use qmdv_core::tabs::{TabId, TabSet};
+use qmdv_core::tree::TreeState;
+use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
+use qmdv_render::sidebar::{draw_sidebar, SidebarStyle};
 use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
-use qmdv_render::{Fonts, Frame, Rect, Renderer, Theme};
+use qmdv_render::{fill_area, Fonts, Frame, Highlights, Rect, Renderer, Selection, Theme};
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Theme as WindowTheme, Window, WindowId};
 
 const USAGE: &str = "usage: qmdv <file.md> [--bench-startup <file.md>]";
 const INITIAL_WIDTH: f64 = 1000.0;
 const INITIAL_HEIGHT: f64 = 800.0;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
+const SIDEBAR_MIN_WIDTH: f32 = 150.0;
+const SIDEBAR_MAX_RATIO: f32 = 0.6;
+const SPLITTER_WIDTH: f32 = 4.0;
+const ZOOM_MIN: f32 = 0.5;
+const ZOOM_MAX: f32 = 3.0;
+const ZOOM_STEP: f32 = 0.1;
 
 /// Events delivered from background threads (file watcher) to the UI thread.
 #[derive(Debug)]
@@ -122,6 +135,39 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Incremental search UI state for one window.
+#[derive(Debug, Default)]
+struct SearchUi {
+    open: bool,
+    state: SearchState,
+    index: TextIndex,
+}
+
+impl SearchUi {
+    /// Rebuild the searchable text for `document`, keeping the current query.
+    fn refresh(&mut self, document: Option<&qmdv_core::doc::Document>) {
+        match document {
+            Some(document) => {
+                self.index = text_index(document);
+                let query = self.state.query().to_owned();
+                self.state.set_query(query, &self.index.text);
+            }
+            None => {
+                self.index = TextIndex::default();
+                self.state.clear();
+            }
+        }
+    }
+
+    fn query(&self) -> &str {
+        self.state.query()
+    }
+
+    fn status(&self) -> String {
+        self.state.status()
+    }
+}
+
 /// One open window: its platform surface and all per-window tab state.
 struct WindowState {
     window: Arc<Window>,
@@ -131,7 +177,14 @@ struct WindowState {
     tabs: TabSet,
     /// Layout caches keyed by stable tab id (removed when a tab closes).
     renderers: HashMap<TabId, Renderer>,
+    theme: Theme,
+    dark: bool,
+    /// The user toggled the theme manually; stop following the OS theme.
+    manual_theme: bool,
+    zoom: f32,
     tab_style: TabBarStyle,
+    sidebar_style: SidebarStyle,
+    search_style: SearchBarStyle,
     scale: f32,
     physical_w: u32,
     physical_h: u32,
@@ -139,10 +192,24 @@ struct WindowState {
     surface_size: (u32, u32),
     cursor: (f32, f32),
     modifiers: ModifiersState,
+
+    // Directory sidebar.
+    sidebar: TreeState,
+    sidebar_width: f32,
+    tree_scroll: f32,
+    splitter_drag: bool,
+
+    // Search.
+    search: SearchUi,
+
+    // Selection.
+    selection: Option<Selection>,
+    whole_document_selected: bool,
+    selecting: bool,
 }
 
 impl WindowState {
-    fn new(window: Arc<Window>, tabs: TabSet, theme: &Theme) -> Result<Self, String> {
+    fn new(window: Arc<Window>, tabs: TabSet, dark: bool) -> Result<Self, String> {
         let context = softbuffer::Context::new(window.clone())
             .map_err(|e| format!("failed to create softbuffer context: {e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone())
@@ -153,13 +220,34 @@ impl WindowState {
         for tab in tabs.tabs() {
             renderers.insert(tab.id, Renderer::new());
         }
+
+        let theme = Theme::for_dark(dark);
+        let root = tabs
+            .active()
+            .and_then(|tab| tab.path.as_deref())
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let mut sidebar = TreeState::new(root);
+        if let Some(path) = tabs.active().and_then(|tab| tab.path.clone()) {
+            sidebar.focus_path(&path);
+        }
+        window.set_ime_allowed(true);
+
         Ok(Self {
             window,
             _context: context,
             surface,
             tabs,
             renderers,
-            tab_style: TabBarStyle::from_theme(theme),
+            theme,
+            dark,
+            manual_theme: false,
+            zoom: 1.0,
+            tab_style: TabBarStyle::from_theme(&theme),
+            sidebar_style: SidebarStyle::from_theme(&theme),
+            search_style: SearchBarStyle::from_theme(&theme),
             scale,
             physical_w: size.width.max(1),
             physical_h: size.height.max(1),
@@ -167,6 +255,14 @@ impl WindowState {
             surface_size: (0, 0),
             cursor: (0.0, 0.0),
             modifiers: ModifiersState::default(),
+            sidebar,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            tree_scroll: 0.0,
+            splitter_drag: false,
+            search: SearchUi::default(),
+            selection: None,
+            whole_document_selected: false,
+            selecting: false,
         })
     }
 
@@ -178,10 +274,66 @@ impl WindowState {
         )
     }
 
-    /// Size of the document body (window minus the tab bar).
+    fn clamped_sidebar_width(&self) -> f32 {
+        let (width, _) = self.logical_size();
+        let max = (width * SIDEBAR_MAX_RATIO).max(SIDEBAR_MIN_WIDTH);
+        self.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, max)
+    }
+
+    fn set_sidebar_width(&mut self, width: f32) {
+        let (window_width, _) = self.logical_size();
+        let max = (window_width * SIDEBAR_MAX_RATIO).max(SIDEBAR_MIN_WIDTH);
+        self.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, max);
+    }
+
+    fn tab_bar_height(&self) -> f32 {
+        self.tab_style.height
+    }
+
+    fn search_bar_height(&self) -> f32 {
+        if self.search.open {
+            self.search_style.height
+        } else {
+            0.0
+        }
+    }
+
+    fn content_rect(&self) -> Rect {
+        let (width, height) = self.logical_size();
+        let x = self.clamped_sidebar_width() + SPLITTER_WIDTH;
+        let y = self.tab_bar_height();
+        let h = (height - y - self.search_bar_height()).max(1.0);
+        Rect::new(x, y, (width - x).max(1.0), h)
+    }
+
+    fn sidebar_rect(&self) -> Rect {
+        let (_, height) = self.logical_size();
+        let y = self.tab_bar_height();
+        Rect::new(0.0, y, self.clamped_sidebar_width(), (height - y).max(1.0))
+    }
+
+    fn splitter_rect(&self) -> Rect {
+        let (_, height) = self.logical_size();
+        let y = self.tab_bar_height();
+        Rect::new(
+            self.clamped_sidebar_width(),
+            y,
+            SPLITTER_WIDTH,
+            (height - y).max(1.0),
+        )
+    }
+
+    fn search_rect(&self) -> Rect {
+        let (width, height) = self.logical_size();
+        let h = self.search_bar_height();
+        let x = self.clamped_sidebar_width() + SPLITTER_WIDTH;
+        Rect::new(x, height - h, (width - x).max(1.0), h)
+    }
+
+    /// Size of the document body (window minus tab bar, sidebar and search bar).
     fn content_size(&self) -> (f32, f32) {
-        let (w, h) = self.logical_size();
-        (w, (h - self.tab_style.height).max(1.0))
+        let rect = self.content_rect();
+        (rect.width, rect.height)
     }
 
     fn request_redraw(&self) {
@@ -211,8 +363,8 @@ impl WindowState {
             .collect()
     }
 
-    fn max_scroll(&mut self, theme: &Theme) -> f32 {
-        let width = self.logical_size().0;
+    fn max_scroll(&mut self) -> f32 {
+        let width = self.content_size().0;
         let Some(id) = self.tabs.active_id() else {
             return 0.0;
         };
@@ -220,27 +372,302 @@ impl WindowState {
             return 0.0;
         };
         let height = match self.renderers.get_mut(&id) {
-            Some(renderer) => renderer.total_height(&tab.document, width, theme),
+            Some(renderer) => renderer.total_height(&tab.document, width, &self.theme),
             None => 0.0,
         };
         (height - self.content_size().1).max(0.0)
     }
 
-    fn clamp_scroll(&mut self, theme: &Theme) {
-        let max = self.max_scroll(theme);
+    fn clamp_scroll(&mut self) {
+        let max = self.max_scroll();
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = tab.scroll_y.clamp(0.0, max);
         }
     }
 
-    fn scroll_by(&mut self, dy: f32, theme: &Theme) {
-        let max = self.max_scroll(theme);
+    fn scroll_by(&mut self, dy: f32) {
+        self.clear_selection();
+        let max = self.max_scroll();
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
         }
     }
 
-    fn redraw(&mut self, fonts: &mut Fonts, theme: &Theme, fonts_loaded: bool) {
+    fn max_tree_scroll(&self) -> f32 {
+        (self.sidebar.content_height(self.sidebar_style.row_height) - self.sidebar_rect().height)
+            .max(0.0)
+    }
+
+    fn clamp_tree_scroll(&mut self) {
+        let max = self.max_tree_scroll();
+        self.tree_scroll = self.tree_scroll.clamp(0.0, max);
+    }
+
+    fn tree_scroll_by(&mut self, dy: f32) {
+        let max = self.max_tree_scroll();
+        self.tree_scroll = (self.tree_scroll + dy).clamp(0.0, max);
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.whole_document_selected = false;
+        self.selecting = false;
+    }
+
+    fn sync_tree_selection(&mut self) {
+        if let Some(path) = self.tabs.active().and_then(|tab| tab.path.clone()) {
+            self.sidebar.focus_path(&path);
+        }
+        self.clamp_tree_scroll();
+    }
+
+    /// Called after the active tab changes (activate/select/close/open).
+    fn on_active_changed(&mut self) {
+        self.clear_selection();
+        self.sync_tree_selection();
+        if self.search.open {
+            let document = self.tabs.active().map(|tab| &tab.document);
+            self.search.refresh(document);
+        }
+        self.clamp_scroll();
+    }
+
+    fn total_height_current(&mut self) -> f32 {
+        let width = self.content_size().0;
+        let Some(id) = self.tabs.active_id() else {
+            return 0.0;
+        };
+        let Some(tab) = self.tabs.tab(id) else {
+            return 0.0;
+        };
+        self.renderers
+            .get_mut(&id)
+            .map(|renderer| renderer.total_height(&tab.document, width, &self.theme))
+            .unwrap_or(0.0)
+    }
+
+    fn apply_theme(&mut self) {
+        let mut theme = Theme::for_dark(self.dark);
+        theme.base_font_size *= self.zoom;
+        self.theme = theme;
+        self.tab_style = TabBarStyle::from_theme(&theme);
+        self.sidebar_style = SidebarStyle::from_theme(&theme);
+        self.search_style = SearchBarStyle::from_theme(&theme);
+        for renderer in self.renderers.values_mut() {
+            renderer.reset();
+        }
+        self.clear_selection();
+        self.clamp_scroll();
+        self.clamp_tree_scroll();
+    }
+
+    fn toggle_theme(&mut self) {
+        self.manual_theme = true;
+        self.dark = !self.dark;
+        self.apply_theme();
+    }
+
+    fn apply_os_theme(&mut self, dark: bool) {
+        if self.manual_theme || self.dark == dark {
+            return;
+        }
+        self.dark = dark;
+        self.apply_theme();
+    }
+
+    fn set_zoom(&mut self, zoom: f32) {
+        let zoom = ((zoom / ZOOM_STEP).round() * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
+        if (zoom - self.zoom).abs() < 0.001 {
+            return;
+        }
+        let viewport = self.content_size().1;
+        let before = self.total_height_current();
+        let scroll = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
+        let fraction = if before > 0.0 {
+            (scroll + viewport * 0.5) / before
+        } else {
+            0.0
+        };
+
+        self.zoom = zoom;
+        self.apply_theme();
+
+        let after = self.total_height_current();
+        let target = (fraction * after - viewport * 0.5).max(0.0);
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.scroll_y = target;
+        }
+        self.clamp_scroll();
+    }
+
+    fn zoom_in(&mut self) {
+        self.set_zoom(self.zoom + ZOOM_STEP);
+    }
+
+    fn zoom_out(&mut self) {
+        self.set_zoom(self.zoom - ZOOM_STEP);
+    }
+
+    fn reset_zoom(&mut self) {
+        self.set_zoom(1.0);
+    }
+
+    // ------------------------------------------------------------------
+    // Search
+    // ------------------------------------------------------------------
+
+    fn refresh_search(&mut self) {
+        let document = self.tabs.active().map(|tab| &tab.document);
+        self.search.refresh(document);
+    }
+
+    fn scroll_to_match(&mut self, range: Range<usize>) {
+        let Some(block_index) = self.search.index.block_at(range.start) else {
+            return;
+        };
+        let Some(tab_id) = self.tabs.active_id() else {
+            return;
+        };
+        let width = self.content_size().0;
+        let top = {
+            let Some(tab) = self.tabs.tab(tab_id) else {
+                return;
+            };
+            let Some(renderer) = self.renderers.get_mut(&tab_id) else {
+                return;
+            };
+            renderer.block_top(&tab.document, block_index, width, &self.theme)
+        };
+        if let Some(top) = top {
+            if let Some(tab) = self.tabs.active_mut() {
+                tab.scroll_y = (top - 8.0).max(0.0);
+            }
+            self.clear_selection();
+            self.clamp_scroll();
+        }
+    }
+
+    fn scroll_to_search_current(&mut self) {
+        if let Some(range) = self.search.state.current_range() {
+            self.scroll_to_match(range);
+        }
+    }
+
+    fn open_search(&mut self) {
+        self.search.open = true;
+        self.refresh_search();
+        self.scroll_to_search_current();
+    }
+
+    fn close_search(&mut self) {
+        self.search.open = false;
+    }
+
+    fn search_step(&mut self, forward: bool) {
+        let range = if forward {
+            self.search.state.next_match()
+        } else {
+            self.search.state.prev_match()
+        };
+        if let Some(range) = range {
+            self.scroll_to_match(range);
+        }
+    }
+
+    fn push_search_char(&mut self, ch: char) {
+        self.search.state.push_char(ch, &self.search.index.text);
+        self.scroll_to_search_current();
+    }
+
+    fn pop_search_char(&mut self) {
+        self.search.state.backspace(&self.search.index.text);
+        self.scroll_to_search_current();
+    }
+
+    // ------------------------------------------------------------------
+    // Selection / clipboard
+    // ------------------------------------------------------------------
+
+    fn position_at(&self, x: f32, y: f32) -> Option<qmdv_render::TextPos> {
+        let id = self.tabs.active_id()?;
+        self.renderers.get(&id)?.position_at(x, y)
+    }
+
+    fn begin_selection(&mut self, x: f32, y: f32) {
+        self.whole_document_selected = false;
+        self.selecting = false;
+        match self.position_at(x, y) {
+            Some(pos) => {
+                self.selection = Some(Selection::new(pos, pos));
+                self.selecting = true;
+            }
+            None => self.selection = None,
+        }
+    }
+
+    fn update_selection(&mut self, x: f32, y: f32) {
+        if !self.selecting {
+            return;
+        }
+        let Some(pos) = self.position_at(x, y) else {
+            return;
+        };
+        if let Some(selection) = self.selection.as_mut() {
+            selection.focus = pos;
+        }
+    }
+
+    fn end_selection(&mut self) {
+        self.selecting = false;
+    }
+
+    fn select_all_document(&mut self) {
+        self.selection = self
+            .tabs
+            .active_id()
+            .and_then(|id| self.renderers.get(&id))
+            .and_then(Renderer::select_all);
+        self.whole_document_selected = true;
+    }
+
+    fn copy_selection(&self) -> Option<String> {
+        let tab = self.tabs.active()?;
+        let text = if self.whole_document_selected {
+            text_index(&tab.document).text
+        } else {
+            let selection = self.selection?;
+            self.renderers.get(&tab.id)?.selection_text(&selection)
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    // ------------------------------------------------------------------
+    // Sidebar
+    // ------------------------------------------------------------------
+
+    /// Handle a click inside the sidebar. Returns a file path to open, or
+    /// `None` when a directory was toggled.
+    fn sidebar_click(&mut self, y: f32) -> Option<PathBuf> {
+        let list_y = y - self.tab_bar_height() + self.tree_scroll;
+        let index = self
+            .sidebar
+            .row_index_at(list_y, self.sidebar_style.row_height)?;
+        let row = self.sidebar.rows().get(index)?.clone();
+        self.sidebar.select(Some(row.path.clone()));
+        if row.is_dir {
+            self.sidebar.toggle(&row.path);
+            self.clamp_tree_scroll();
+            None
+        } else {
+            Some(row.path)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Drawing
+    // ------------------------------------------------------------------
+
+    fn redraw(&mut self, fonts: &mut Fonts, fonts_loaded: bool) {
         let scale = self.window.scale_factor() as f32;
         let size = self.window.inner_size();
         self.scale = scale;
@@ -252,12 +679,12 @@ impl WindowState {
         let logical_h = lh.ceil().max(1.0) as u32;
 
         // Re-clamp after resize / scale changes or new measurements.
-        self.clamp_scroll(theme);
+        self.clamp_scroll();
+        self.clamp_tree_scroll();
 
-        // Compute everything that needs a whole-`self` borrow before taking
-        // the mutable pixmap borrow below.
-        let (content_w, content_h) = self.content_size();
-        let bar_height = self.tab_style.height;
+        let content_rect = self.content_rect();
+        let content_w = content_rect.width;
+        let content_h = content_rect.height;
         let active = self.tabs.active_id();
         let scroll_y = active
             .and_then(|id| self.tabs.tab(id))
@@ -265,6 +692,19 @@ impl WindowState {
             .unwrap_or(0.0);
         let items = self.tab_items();
         let layout = TabBarLayout::compute(&items, lw, self.tab_style);
+        let selection = self.selection;
+        let query = if self.search.open {
+            self.search.query().to_owned()
+        } else {
+            String::new()
+        };
+        let sidebar_rect = self.sidebar_rect();
+        let splitter_rect = self.splitter_rect();
+        let search_rect = self.search_rect();
+        let sidebar_rows = self.sidebar.rows().to_vec();
+        let sidebar_selected = self.sidebar.selected().map(Path::to_path_buf);
+        let tree_scroll = self.tree_scroll;
+        let search_status = self.search.status();
 
         let needs_pixmap = self
             .pixmap
@@ -281,17 +721,21 @@ impl WindowState {
         if !fonts_loaded {
             // First frame: background only (fonts are loaded lazily afterwards).
             pixmap.fill(tiny_skia::Color::from_rgba8(
-                theme.background.r,
-                theme.background.g,
-                theme.background.b,
-                theme.background.a,
+                self.theme.background.r,
+                self.theme.background.g,
+                self.theme.background.b,
+                self.theme.background.a,
             ));
         } else {
             if let Some(id) = active {
                 if let (Some(tab), Some(renderer)) =
                     (self.tabs.tab(id), self.renderers.get_mut(&id))
                 {
-                    renderer.render_in(
+                    let highlights = Highlights {
+                        selection,
+                        query: (!query.is_empty()).then_some(query.as_str()),
+                    };
+                    renderer.render_in_marked(
                         fonts,
                         Frame {
                             doc: &tab.document,
@@ -299,22 +743,53 @@ impl WindowState {
                             width: content_w,
                             height: content_h,
                             pixmap,
-                            theme,
+                            theme: &self.theme,
                         },
-                        (0.0, bar_height),
-                        Some(Rect::new(0.0, bar_height, content_w, content_h)),
+                        (content_rect.x, content_rect.y),
+                        Some(content_rect),
+                        &highlights,
                     );
                 }
             } else {
                 pixmap.fill(tiny_skia::Color::from_rgba8(
-                    theme.background.r,
-                    theme.background.g,
-                    theme.background.b,
-                    theme.background.a,
+                    self.theme.background.r,
+                    self.theme.background.g,
+                    self.theme.background.b,
+                    self.theme.background.a,
                 ));
             }
 
-            draw_tab_bar(fonts, pixmap, &items, &layout, theme);
+            draw_tab_bar(fonts, pixmap, &items, &layout, &self.theme);
+
+            fill_area(
+                pixmap,
+                splitter_rect.x,
+                splitter_rect.y,
+                splitter_rect.width,
+                splitter_rect.height,
+                self.theme.splitter,
+            );
+            draw_sidebar(
+                fonts,
+                pixmap,
+                &sidebar_rows,
+                sidebar_selected.as_deref(),
+                tree_scroll,
+                sidebar_rect,
+                &self.theme,
+                self.sidebar_style,
+            );
+            if self.search.open {
+                draw_search_bar(
+                    fonts,
+                    pixmap,
+                    search_rect,
+                    &self.theme,
+                    self.search_style,
+                    &query,
+                    &search_status,
+                );
+            }
         }
 
         let surface = &mut self.surface;
@@ -364,7 +839,7 @@ impl WindowState {
         // Measurements may have changed the document height; re-clamp and
         // schedule one more frame if the scroll position moved.
         let before = self.tabs.active().map(|t| t.scroll_y).unwrap_or(0.0);
-        self.clamp_scroll(theme);
+        self.clamp_scroll();
         let after = self.tabs.active().map(|t| t.scroll_y).unwrap_or(0.0);
         if (before - after).abs() > 0.01 {
             self.request_redraw();
@@ -388,7 +863,6 @@ struct App {
     windows: HashMap<WindowId, WindowState>,
     /// A single font system / glyph cache shared by all windows and tabs.
     fonts: Fonts,
-    theme: Theme,
     fonts_loaded: bool,
     initial_tabs: Option<TabSet>,
     bench: bool,
@@ -411,7 +885,6 @@ impl App {
         Self {
             windows: HashMap::new(),
             fonts: Fonts::new(),
-            theme: Theme::light(),
             fonts_loaded: false,
             initial_tabs: Some(initial_tabs),
             bench,
@@ -445,7 +918,8 @@ impl App {
                 return None;
             }
         };
-        let state = match WindowState::new(window, tabs, &self.theme) {
+        let dark = matches!(window.theme(), Some(WindowTheme::Dark));
+        let state = match WindowState::new(window, tabs, dark) {
             Ok(state) => state,
             Err(e) => {
                 eprintln!("qmdv: {e}");
@@ -479,14 +953,9 @@ impl App {
     fn redraw_window(&mut self, id: WindowId) {
         let fonts_loaded = self.fonts_loaded;
         {
-            let App {
-                windows,
-                fonts,
-                theme,
-                ..
-            } = self;
+            let App { windows, fonts, .. } = self;
             if let Some(state) = windows.get_mut(&id) {
-                state.redraw(fonts, theme, fonts_loaded);
+                state.redraw(fonts, fonts_loaded);
             }
         }
 
@@ -534,6 +1003,7 @@ impl App {
             return;
         };
         if state.tabs.activate(tab_id) {
+            state.on_active_changed();
             state.update_title();
             state.request_redraw();
         }
@@ -544,6 +1014,7 @@ impl App {
             return;
         };
         if state.tabs.select_index(index) {
+            state.on_active_changed();
             state.update_title();
             state.request_redraw();
         }
@@ -559,6 +1030,7 @@ impl App {
             state.tabs.select_prev().is_some()
         };
         if changed {
+            state.on_active_changed();
             state.update_title();
             state.request_redraw();
         }
@@ -570,6 +1042,7 @@ impl App {
         };
         let id = state.tabs.open_placeholder();
         state.renderers.insert(id, Renderer::new());
+        state.on_active_changed();
         state.update_title();
         state.request_redraw();
     }
@@ -580,6 +1053,7 @@ impl App {
                 let result = state.tabs.close(tab_id);
                 state.renderers.remove(&tab_id);
                 if result.closed && !result.empty {
+                    state.on_active_changed();
                     state.update_title();
                     state.request_redraw();
                 }
@@ -636,6 +1110,29 @@ impl App {
 
     fn open_path_in_window(&mut self, window_id: WindowId, path: PathBuf) {
         let path = canonical_path(&path);
+        // Reuse an already-open tab for the same file instead of piling up
+        // duplicates (sidebar clicks use this path too).
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            let existing = state
+                .tabs
+                .tabs()
+                .iter()
+                .find(|tab| {
+                    tab.path
+                        .as_deref()
+                        .is_some_and(|open| same_path(open, &path))
+                })
+                .map(|tab| tab.id);
+            if let Some(id) = existing {
+                if state.tabs.activate(id) {
+                    state.on_active_changed();
+                    state.update_title();
+                    state.request_redraw();
+                }
+                return;
+            }
+        }
+
         let loaded = match read_text(&path) {
             Ok(text) => Ok(text),
             Err(e) => Err(e.to_string()),
@@ -659,36 +1156,99 @@ impl App {
                 state.tabs.close(old);
                 state.renderers.remove(&old);
             }
+            state.on_active_changed();
             state.update_title();
             state.request_redraw();
         }
         self.sync_watches();
     }
 
+    fn open_tree_file(&mut self, window_id: WindowId, path: PathBuf) {
+        self.open_path_in_window(window_id, path);
+    }
+
+    fn open_search(&mut self, window_id: WindowId) {
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            state.open_search();
+            state.request_redraw();
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, window_id: WindowId) {
+        let text = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowState::copy_selection);
+        let Some(text) = text else {
+            return;
+        };
+        match arboard::Clipboard::new() {
+            Ok(mut clipboard) => {
+                if let Err(e) = clipboard.set_text(text) {
+                    eprintln!("qmdv: clipboard write failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("qmdv: clipboard unavailable: {e}"),
+        }
+    }
+
     fn handle_click(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, x: f32, y: f32) {
-        let (hit, tab_id) = {
+        // Tab bar first: it spans the full window width above the sidebar.
+        let (hit, tab_id, tab_height) = {
             let Some(state) = self.windows.get(&window_id) else {
                 return;
             };
             let (width, _) = state.logical_size();
             let items = state.tab_items();
             let layout = TabBarLayout::compute(&items, width, state.tab_style);
-            let hit = layout.hit_test(x, y);
+            let hit = if y < state.tab_bar_height() {
+                Some(layout.hit_test(x, y))
+            } else {
+                None
+            };
             let index = match hit {
-                TabHit::Tab(index) | TabHit::Close(index) => Some(index),
-                TabHit::Background => None,
+                Some(TabHit::Tab(index) | TabHit::Close(index)) => Some(index),
+                _ => None,
             };
             let tab_id = index.and_then(|index| state.tabs.ids().get(index).copied());
-            (hit, tab_id)
+            (hit, tab_id, state.tab_bar_height())
         };
-        let Some(tab_id) = tab_id else {
+        if let Some(hit) = hit {
+            match (hit, tab_id) {
+                (TabHit::Tab(_), Some(tab_id)) => self.activate_tab(window_id, tab_id),
+                (TabHit::Close(_), Some(tab_id)) => self.close_tab(event_loop, window_id, tab_id),
+                _ => {}
+            }
+            return;
+        }
+        if y < tab_height {
+            return;
+        }
+
+        let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
-        match hit {
-            TabHit::Tab(_) => self.activate_tab(window_id, tab_id),
-            TabHit::Close(_) => self.close_tab(event_loop, window_id, tab_id),
-            TabHit::Background => {}
+        let sidebar_width = state.clamped_sidebar_width();
+        if x < sidebar_width {
+            let path = state.sidebar_click(y);
+            state.request_redraw();
+            if let Some(path) = path {
+                self.open_tree_file(window_id, path);
+            }
+            return;
         }
+        if x < sidebar_width + SPLITTER_WIDTH {
+            state.splitter_drag = true;
+            return;
+        }
+        if state.search.open {
+            let (_, height) = state.logical_size();
+            if y >= height - state.search_bar_height() {
+                return;
+            }
+        }
+        state.begin_selection(x, y);
+        state.request_redraw();
     }
 
     fn handle_key(
@@ -705,31 +1265,102 @@ impl App {
             .get(&window_id)
             .map(|state| state.modifiers)
             .unwrap_or_default();
+
+        // Search input mode: typed characters edit the query, Enter/F3 move
+        // between matches and Esc closes the bar.
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            if state.search.open {
+                let command =
+                    modifiers.control_key() || modifiers.super_key() || modifiers.alt_key();
+                let code = match event.physical_key {
+                    PhysicalKey::Code(code) => Some(code),
+                    _ => None,
+                };
+                match code {
+                    Some(KeyCode::Escape) => {
+                        state.close_search();
+                        state.request_redraw();
+                        return;
+                    }
+                    Some(KeyCode::Enter) => {
+                        state.search_step(!modifiers.shift_key());
+                        state.request_redraw();
+                        return;
+                    }
+                    Some(KeyCode::F3) => {
+                        state.search_step(!modifiers.shift_key());
+                        state.request_redraw();
+                        return;
+                    }
+                    Some(KeyCode::Backspace) if !command => {
+                        state.pop_search_char();
+                        state.request_redraw();
+                        return;
+                    }
+                    _ => {}
+                }
+                if !command {
+                    if let Some(text) = event.text.as_ref() {
+                        let mut changed = false;
+                        for ch in text.chars().filter(|ch| !ch.is_control()) {
+                            state.push_search_char(ch);
+                            changed = true;
+                        }
+                        if changed {
+                            state.request_redraw();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         if self.handle_command(event_loop, window_id, event.physical_key, modifiers) {
             return;
         }
-        // Plain scrolling keys (Ctrl/Alt combinations are reserved).
         if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
             return;
         }
-        let theme = self.theme;
+
+        // Function keys for search navigation outside the search bar.
+        if let PhysicalKey::Code(KeyCode::F3) = event.physical_key {
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                state.search_step(!modifiers.shift_key());
+                state.request_redraw();
+            }
+            return;
+        }
+        if let PhysicalKey::Code(KeyCode::Escape) = event.physical_key {
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                if state.search.open {
+                    state.close_search();
+                } else {
+                    state.clear_selection();
+                }
+                state.request_redraw();
+            }
+            return;
+        }
+
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
         let (_, content_h) = state.content_size();
-        let line = theme.line_height_for(theme.base_font_size);
+        let line = state.theme.line_height_for(state.theme.base_font_size);
         match event.physical_key {
-            PhysicalKey::Code(KeyCode::ArrowUp) => state.scroll_by(-line, &theme),
-            PhysicalKey::Code(KeyCode::ArrowDown) => state.scroll_by(line, &theme),
-            PhysicalKey::Code(KeyCode::PageUp) => state.scroll_by(-content_h, &theme),
-            PhysicalKey::Code(KeyCode::PageDown) => state.scroll_by(content_h, &theme),
+            PhysicalKey::Code(KeyCode::ArrowUp) => state.scroll_by(-line),
+            PhysicalKey::Code(KeyCode::ArrowDown) => state.scroll_by(line),
+            PhysicalKey::Code(KeyCode::PageUp) => state.scroll_by(-content_h),
+            PhysicalKey::Code(KeyCode::PageDown) => state.scroll_by(content_h),
             PhysicalKey::Code(KeyCode::Home) => {
+                state.clear_selection();
                 if let Some(tab) = state.tabs.active_mut() {
                     tab.scroll_y = 0.0;
                 }
             }
             PhysicalKey::Code(KeyCode::End) => {
-                let max = state.max_scroll(&theme);
+                state.clear_selection();
+                let max = state.max_scroll();
                 if let Some(tab) = state.tabs.active_mut() {
                     tab.scroll_y = max;
                 }
@@ -761,6 +1392,38 @@ impl App {
             KeyCode::KeyT => self.new_tab(window_id),
             KeyCode::KeyO => self.open_dialog(window_id),
             KeyCode::KeyW => self.close_active_tab(event_loop, window_id),
+            KeyCode::KeyF => self.open_search(window_id),
+            KeyCode::KeyC => self.copy_to_clipboard(window_id),
+            KeyCode::KeyA => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.select_all_document();
+                    state.request_redraw();
+                }
+            }
+            KeyCode::KeyP if modifiers.shift_key() => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.toggle_theme();
+                    state.request_redraw();
+                }
+            }
+            KeyCode::Equal | KeyCode::NumpadAdd => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.zoom_in();
+                    state.request_redraw();
+                }
+            }
+            KeyCode::Minus | KeyCode::NumpadSubtract => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.zoom_out();
+                    state.request_redraw();
+                }
+            }
+            KeyCode::Digit0 => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.reset_zoom();
+                    state.request_redraw();
+                }
+            }
             KeyCode::Tab => self.switch_tab(window_id, !modifiers.shift_key()),
             KeyCode::Digit1 => self.select_tab(window_id, 0),
             KeyCode::Digit2 => self.select_tab(window_id, 1),
@@ -867,6 +1530,10 @@ impl App {
                 }
             }
             if changed {
+                state.clear_selection();
+                if state.search.open {
+                    state.refresh_search();
+                }
                 state.request_redraw();
             }
         }
@@ -949,16 +1616,21 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.physical_w = size.width.max(1);
                     state.physical_h = size.height.max(1);
-                    let theme = self.theme;
-                    state.clamp_scroll(&theme);
+                    state.clamp_scroll();
+                    state.clamp_tree_scroll();
                     state.request_redraw();
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.scale = state.window.scale_factor() as f32;
-                    let theme = self.theme;
-                    state.clamp_scroll(&theme);
+                    state.clamp_scroll();
+                    state.request_redraw();
+                }
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                if let Some(state) = self.windows.get_mut(&id) {
+                    state.apply_os_theme(matches!(theme, WindowTheme::Dark));
                     state.request_redraw();
                 }
             }
@@ -970,6 +1642,15 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.cursor = (position.x as f32, position.y as f32);
+                    let scale = state.scale.max(0.1);
+                    let logical = (state.cursor.0 / scale, state.cursor.1 / scale);
+                    if state.splitter_drag {
+                        state.set_sidebar_width(logical.0);
+                        state.request_redraw();
+                    } else if state.selecting {
+                        state.update_selection(logical.0, logical.1);
+                        state.request_redraw();
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -985,21 +1666,55 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle_click(event_loop, id, x, y);
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let theme = self.theme;
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
                 if let Some(state) = self.windows.get_mut(&id) {
-                    let line = theme.line_height_for(theme.base_font_size);
-                    // winit reports +Y for scrolling up; content must move down.
+                    state.splitter_drag = false;
+                    state.end_selection();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(state) = self.windows.get_mut(&id) {
+                    let scale = state.scale.max(0.1);
+                    let logical_x = state.cursor.0 / scale;
+                    let logical_y = state.cursor.1 / scale;
+                    let tree = logical_x < state.clamped_sidebar_width()
+                        && logical_y >= state.tab_bar_height();
+                    let line = state.theme.line_height_for(state.theme.base_font_size);
                     let dy = match delta {
                         MouseScrollDelta::LineDelta(_, y) => -y * line,
-                        MouseScrollDelta::PixelDelta(pos) => -pos.y as f32 / state.scale.max(0.1),
+                        MouseScrollDelta::PixelDelta(pos) => -pos.y as f32 / scale,
                     };
-                    state.scroll_by(dy, &theme);
+                    if tree {
+                        let row = state.sidebar_style.row_height;
+                        let step = if dy > 0.0 { -row } else { row } * 3.0;
+                        let amount = if dy.abs() > 0.0 {
+                            dy.signum() * step
+                        } else {
+                            0.0
+                        };
+                        state.tree_scroll_by(amount);
+                    } else {
+                        state.scroll_by(dy);
+                    }
                     state.request_redraw();
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.handle_key(event_loop, id, event);
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if let Some(state) = self.windows.get_mut(&id) {
+                    if state.search.open && !text.is_empty() {
+                        for ch in text.chars().filter(|ch| !ch.is_control()) {
+                            state.push_search_char(ch);
+                        }
+                        state.request_redraw();
+                    }
+                }
             }
             WindowEvent::DroppedFile(path) => self.open_path_in_window(id, path),
             _ => {}

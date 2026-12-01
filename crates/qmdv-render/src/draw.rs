@@ -7,7 +7,8 @@
 use tiny_skia::Pixmap;
 
 use crate::fonts::Fonts;
-use crate::layout::{Glyph, Line};
+use crate::layout::{Fragment, Glyph, Line};
+use crate::selection::{selection_span, Highlights};
 use crate::theme::{Color, Theme};
 
 /// A rectangle in device logical pixels.
@@ -80,19 +81,23 @@ pub fn draw(
     pixmap: &mut Pixmap,
     theme: &Theme,
     view: &Viewport,
+    highlights: &Highlights<'_>,
 ) {
     let clip = clip_for(view, pixmap);
-    for line in lines {
-        draw_line(fonts, pixmap, line, theme, view, &clip);
+    for (index, line) in lines.iter().enumerate() {
+        draw_line(fonts, pixmap, line, index, theme, view, highlights, &clip);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_line(
     fonts: &mut Fonts,
     pixmap: &mut Pixmap,
     line: &Line,
+    line_index: usize,
     theme: &Theme,
     view: &Viewport,
+    highlights: &Highlights<'_>,
     clip: &Clip,
 ) {
     let top = (line.y + view.origin_y - view.scroll_y).floor();
@@ -119,6 +124,11 @@ fn draw_line(
             clip,
         );
     }
+
+    // Selection and search highlights are painted under the glyphs.
+    draw_highlights(
+        pixmap, line, line_index, top, origin_x, theme, highlights, clip,
+    );
 
     // Horizontal rule through the middle of the line, inset by the margins.
     if line.rule {
@@ -153,6 +163,86 @@ fn draw_line(
                     clip,
                 );
             }
+        }
+    }
+}
+
+/// Paint selection and search-hit rectangles beneath a line's glyphs.
+#[allow(clippy::too_many_arguments)]
+fn draw_highlights(
+    pixmap: &mut Pixmap,
+    line: &Line,
+    line_index: usize,
+    top: f32,
+    origin_x: f32,
+    theme: &Theme,
+    highlights: &Highlights<'_>,
+    clip: &Clip,
+) {
+    if let Some(selection) = highlights.selection {
+        for (frag_index, fragment) in line.fragments.iter().enumerate() {
+            if let Some((from, to)) = selection_span(fragment, line_index, frag_index, &selection) {
+                fill_glyph_range(
+                    pixmap,
+                    fragment,
+                    from,
+                    to,
+                    top,
+                    origin_x,
+                    line.height,
+                    theme.selection_bg,
+                    clip,
+                );
+            }
+        }
+    }
+
+    if let Some(query) = highlights.query.filter(|q| !q.is_empty()) {
+        for fragment in &line.fragments {
+            for range in qmdv_core::search::find_matches(&fragment.text, query) {
+                fill_glyph_range(
+                    pixmap,
+                    fragment,
+                    range.start,
+                    range.end,
+                    top,
+                    origin_x,
+                    line.height,
+                    theme.search_highlight,
+                    clip,
+                );
+            }
+        }
+    }
+}
+
+/// Fill one rectangle per glyph whose source bytes intersect `[from, to)`.
+#[allow(clippy::too_many_arguments)]
+fn fill_glyph_range(
+    pixmap: &mut Pixmap,
+    fragment: &Fragment,
+    from: usize,
+    to: usize,
+    top: f32,
+    origin_x: f32,
+    height: f32,
+    color: Color,
+    clip: &Clip,
+) {
+    if to <= from {
+        return;
+    }
+    for glyph in &fragment.glyphs {
+        if glyph.byte < to && glyph.byte_end > from {
+            fill_rect(
+                pixmap,
+                origin_x + glyph.x as f32,
+                top,
+                glyph.w.ceil().max(1.0),
+                height,
+                color,
+                clip,
+            );
         }
     }
 }
