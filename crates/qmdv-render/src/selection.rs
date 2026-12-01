@@ -6,6 +6,8 @@
 //! their source characters (see [`crate::Glyph`]), so a selection can be
 //! converted back to text without re-parsing the Markdown source.
 
+use std::ops::Range;
+
 use qmdv_core::search::SearchQuery;
 
 use crate::layout::{Fragment, Line};
@@ -47,8 +49,20 @@ impl Selection {
     }
 }
 
+/// The search match currently selected by the match cursor.
+///
+/// `line` is the projected text line (inside the top-level block) that contains
+/// the match and `range` is the match's byte range within `line`. Layout lines
+/// carry their top-level block index so only the matching block is considered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentMatch<'a> {
+    pub block: usize,
+    pub line: &'a str,
+    pub range: Range<usize>,
+}
+
 /// Optional decorations passed to a render pass.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Highlights<'a> {
     /// User text selection (semi-transparent highlight).
     pub selection: Option<Selection>,
@@ -56,6 +70,8 @@ pub struct Highlights<'a> {
     /// form lives in [`SearchQuery`], so per-fragment highlighting does not
     /// lowercase the query again.
     pub query: Option<&'a SearchQuery>,
+    /// The match the search cursor is on, drawn with a stronger color.
+    pub current: Option<CurrentMatch<'a>>,
 }
 
 /// Find the caret position closest to document-space `(x, y)`.

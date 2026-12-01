@@ -23,10 +23,10 @@ use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, Tab
 use qmdv_render::{fill_area, Fonts, Frame, Highlights, Rect, Renderer, Selection, Theme};
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Theme as WindowTheme, Window, WindowId};
 
 const USAGE: &str = "usage: qmdv <file.md> [--bench-startup <file.md>]";
@@ -39,6 +39,8 @@ const SPLITTER_WIDTH: f32 = 4.0;
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.1;
+/// Coalesce a burst of watcher events for the same file.
+const RELOAD_DEBOUNCE_MS: u64 = 80;
 
 /// Events delivered from background threads (file watcher) to the UI thread.
 #[derive(Debug)]
@@ -173,12 +175,34 @@ fn sidebar_scroll_delta(dy: f32, row_height: f32) -> f32 {
     }
 }
 
+/// Scroll offset that keeps the document fraction at the viewport center
+/// after the total height and viewport height changed (zoom).
+fn zoom_anchor(
+    scroll: f32,
+    viewport_before: f32,
+    total_before: f32,
+    viewport_after: f32,
+    total_after: f32,
+) -> f32 {
+    let fraction = if total_before > 0.0 {
+        (scroll + viewport_before * 0.5) / total_before
+    } else {
+        0.0
+    };
+    (fraction * total_after - viewport_after * 0.5).max(0.0)
+}
+
 /// Incremental search UI state for one window.
 #[derive(Debug, Default)]
 struct SearchUi {
     open: bool,
     state: SearchState,
-    index: TextIndex,
+    /// The document index is built only while it is needed (bar open or F3)
+    /// and dropped when the bar closes or the active document changes, so a
+    /// large document is not retained by a closed search bar.
+    index: Option<TextIndex>,
+    /// Uncommitted IME composition text shown in the bar for this frame.
+    preedit: String,
 }
 
 impl SearchUi {
@@ -188,14 +212,74 @@ impl SearchUi {
             Some(document) => {
                 // The folded copy and its offset map are built once here, not
                 // on every keystroke or rendered frame.
-                self.index = text_index(document);
-                self.state.reindex(&self.index);
+                let index = text_index(document);
+                self.state.reindex(&index);
+                self.index = Some(index);
             }
             None => {
-                self.index = TextIndex::default();
+                self.index = None;
                 self.state.clear();
             }
         }
+    }
+
+    /// Rebuild the index lazily if it was released. Returns whether indices
+    /// are available afterwards.
+    fn ensure_index(&mut self, document: Option<&qmdv_core::doc::Document>) -> bool {
+        if self.index.is_some() {
+            return true;
+        }
+        let Some(document) = document else {
+            self.state.invalidate();
+            return false;
+        };
+        let index = text_index(document);
+        self.state.reindex(&index);
+        self.index = Some(index);
+        true
+    }
+
+    /// Release the index but keep the query (used on tab switch / reload).
+    fn invalidate(&mut self) {
+        self.index = None;
+        self.state.invalidate();
+    }
+
+    /// Mark the bar open. Returns `false` when it was already open, in which
+    /// case the current match cursor must not be reset.
+    fn begin(&mut self) -> bool {
+        if self.open {
+            return false;
+        }
+        self.open = true;
+        true
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.index = None;
+        self.preedit.clear();
+        self.state.invalidate();
+    }
+
+    fn push(&mut self, ch: char) {
+        if let Some(index) = self.index.as_ref() {
+            self.state.push_char(ch, index);
+        }
+    }
+
+    fn pop(&mut self) {
+        if let Some(index) = self.index.as_ref() {
+            self.state.backspace(index);
+        }
+    }
+
+    fn set_preedit(&mut self, text: String) -> bool {
+        if self.preedit == text {
+            return false;
+        }
+        self.preedit = text;
+        true
     }
 
     fn query(&self) -> &str {
@@ -204,6 +288,36 @@ impl SearchUi {
 
     fn status(&self) -> String {
         self.state.status()
+    }
+
+    /// The current match, mapped to the projected line of its top-level block
+    /// for stronger rendering.
+    fn current_highlight(&self) -> Option<qmdv_render::CurrentMatch<'_>> {
+        let index = self.index.as_ref()?;
+        let range = self.state.current_range()?;
+        let block = index.block_at(range.start)?;
+        let span = index.block_spans.get(block)?;
+        let block_text = index.text.get(span.clone())?;
+        let relative = range.start.checked_sub(span.start)?;
+        if relative > block_text.len() {
+            return None;
+        }
+        let line_start = block_text[..relative]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let line_end = block_text[relative..]
+            .find('\n')
+            .map(|i| relative + i)
+            .unwrap_or(block_text.len());
+        let line = block_text.get(line_start..line_end)?;
+        let start = relative - line_start;
+        let end = (start + (range.end - range.start)).min(line.len());
+        Some(qmdv_render::CurrentMatch {
+            block,
+            line,
+            range: start..end,
+        })
     }
 }
 
@@ -245,6 +359,9 @@ struct WindowState {
     selection: Option<Selection>,
     whole_document_selected: bool,
     selecting: bool,
+
+    // IME state for the search bar.
+    ime_enabled: bool,
 }
 
 impl WindowState {
@@ -272,7 +389,9 @@ impl WindowState {
         if let Some(path) = tabs.active().and_then(|tab| tab.path.clone()) {
             sidebar.focus_path(&path);
         }
-        window.set_ime_allowed(true);
+        // IME is only needed while the search bar is open; enabling it for the
+        // read-only document would intercept composition keys needlessly.
+        window.set_ime_allowed(false);
 
         Ok(Self {
             window,
@@ -302,6 +421,7 @@ impl WindowState {
             selection: None,
             whole_document_selected: false,
             selecting: false,
+            ime_enabled: false,
         })
     }
 
@@ -320,9 +440,15 @@ impl WindowState {
     }
 
     fn set_sidebar_width(&mut self, width: f32) {
+        if !width.is_finite() {
+            return;
+        }
         let (window_width, _) = self.logical_size();
         let max = (window_width * SIDEBAR_MAX_RATIO).max(SIDEBAR_MIN_WIDTH);
         self.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, max);
+        // Body width changed: selection offsets and scroll extent are stale.
+        self.clear_selection();
+        self.clamp_scroll();
     }
 
     fn tab_bar_height(&self) -> f32 {
@@ -464,11 +590,27 @@ impl WindowState {
     fn on_active_changed(&mut self) {
         self.clear_selection();
         self.sync_tree_selection();
+        // The search index belongs to the previous document. Release it; an
+        // open bar rebuilds it for the newly active tab, a closed bar keeps
+        // only the query and rebuilds lazily when F3 is pressed.
+        self.search.invalidate();
         if self.search.open {
             let document = self.tabs.active().map(|tab| &tab.document);
             self.search.refresh(document);
         }
+        self.release_inactive_snapshots();
         self.clamp_scroll();
+    }
+
+    /// Drop the per-line layout snapshot of tabs that are not visible. The
+    /// measured height cache is kept, so re-activating a tab is still cheap.
+    fn release_inactive_snapshots(&mut self) {
+        let active = self.tabs.active_id();
+        for (id, renderer) in self.renderers.iter_mut() {
+            if Some(*id) != active {
+                renderer.clear_snapshot();
+            }
+        }
     }
 
     fn total_height_current(&mut self) -> f32 {
@@ -514,41 +656,43 @@ impl WindowState {
         self.apply_theme();
     }
 
-    fn set_zoom(&mut self, zoom: f32) {
+    /// Apply a new zoom, keeping the document fraction at the viewport center.
+    /// Returns `true` when the zoom actually changed (the caller can then drop
+    /// the glyph cache, whose sizes are all for the old scale).
+    fn set_zoom(&mut self, zoom: f32) -> bool {
         let zoom = ((zoom / ZOOM_STEP).round() * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
         if (zoom - self.zoom).abs() < 0.001 {
-            return;
+            return false;
         }
-        let viewport = self.content_size().1;
+        let viewport_before = self.content_size().1;
         let before = self.total_height_current();
         let scroll = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
-        let fraction = if before > 0.0 {
-            (scroll + viewport * 0.5) / before
-        } else {
-            0.0
-        };
 
         self.zoom = zoom;
         self.apply_theme();
 
+        // The search bar scales with the zoom too, so the viewport height may
+        // change: the anchor must use the *post-zoom* viewport and height.
+        let viewport_after = self.content_size().1;
         let after = self.total_height_current();
-        let target = (fraction * after - viewport * 0.5).max(0.0);
+        let target = zoom_anchor(scroll, viewport_before, before, viewport_after, after);
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = target;
         }
         self.clamp_scroll();
+        true
     }
 
-    fn zoom_in(&mut self) {
-        self.set_zoom(self.zoom + ZOOM_STEP);
+    fn zoom_in(&mut self) -> bool {
+        self.set_zoom(self.zoom + ZOOM_STEP)
     }
 
-    fn zoom_out(&mut self) {
-        self.set_zoom(self.zoom - ZOOM_STEP);
+    fn zoom_out(&mut self) -> bool {
+        self.set_zoom(self.zoom - ZOOM_STEP)
     }
 
-    fn reset_zoom(&mut self) {
-        self.set_zoom(1.0);
+    fn reset_zoom(&mut self) -> bool {
+        self.set_zoom(1.0)
     }
 
     // ------------------------------------------------------------------
@@ -560,8 +704,42 @@ impl WindowState {
         self.search.refresh(document);
     }
 
+    /// Build the active tab's search index if it was released (F3 after tab
+    /// switch / after the bar was closed).
+    fn ensure_search_index(&mut self) {
+        let document = self.tabs.active().map(|tab| &tab.document);
+        self.search.ensure_index(document);
+    }
+
+    /// Place the IME candidate window at the search bar caret.
+    fn update_ime_cursor_area(&self) {
+        if !self.search.open {
+            return;
+        }
+        let rect = self.search_rect();
+        let query_chars = self.search.query().chars().count();
+        let preedit_chars = self.search.preedit.chars().count();
+        let label_chars = if query_chars == 0 && preedit_chars == 0 {
+            0
+        } else {
+            // "検索: " prefix.
+            "検索: ".chars().count() + query_chars + preedit_chars
+        };
+        let x = rect.x
+            + self.search_style.padding
+            + label_chars as f32 * self.search_style.font_size * 0.75;
+        let y = rect.y + rect.height * 0.5;
+        self.window.set_ime_cursor_area(
+            LogicalPosition::new(x as f64, y as f64),
+            LogicalSize::new(2.0, self.search_style.font_size as f64),
+        );
+    }
+
     fn scroll_to_match(&mut self, range: Range<usize>) {
-        let Some(block_index) = self.search.index.block_at(range.start) else {
+        let Some(index) = self.search.index.as_ref() else {
+            return;
+        };
+        let Some(block_index) = index.block_at(range.start) else {
             return;
         };
         let Some(tab_id) = self.tabs.active_id() else {
@@ -593,13 +771,20 @@ impl WindowState {
     }
 
     fn open_search(&mut self) {
-        self.search.open = true;
+        if !self.search.begin() {
+            // Already open: Ctrl+F only refocuses, keeping the match cursor.
+            self.update_ime_cursor_area();
+            return;
+        }
+        self.window.set_ime_allowed(true);
         self.refresh_search();
+        self.update_ime_cursor_area();
         self.scroll_to_search_current();
     }
 
     fn close_search(&mut self) {
-        self.search.open = false;
+        self.search.close();
+        self.window.set_ime_allowed(false);
     }
 
     fn search_step(&mut self, forward: bool) {
@@ -613,14 +798,38 @@ impl WindowState {
         }
     }
 
+    /// F3 outside the search bar: rebuild the index lazily if the query is
+    /// non-empty, then move to the next/previous match.
+    fn search_step_lazy(&mut self, forward: bool) {
+        if self.search.query().is_empty() {
+            return;
+        }
+        self.ensure_search_index();
+        self.search_step(forward);
+    }
+
     fn push_search_char(&mut self, ch: char) {
-        self.search.state.push_char(ch, &self.search.index);
+        self.ensure_search_index();
+        self.search.push(ch);
         self.scroll_to_search_current();
+        self.update_ime_cursor_area();
     }
 
     fn pop_search_char(&mut self) {
-        self.search.state.backspace(&self.search.index);
+        self.ensure_search_index();
+        self.search.pop();
         self.scroll_to_search_current();
+        self.update_ime_cursor_area();
+    }
+
+    /// Append the committed IME text (the preedit is cleared by the caller).
+    fn commit_search_text(&mut self, text: &str) {
+        self.ensure_search_index();
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            self.search.push(ch);
+        }
+        self.scroll_to_search_current();
+        self.update_ime_cursor_area();
     }
 
     // ------------------------------------------------------------------
@@ -735,14 +944,16 @@ impl WindowState {
         // Borrow the already folded query from the search state; no per-frame
         // query lowering or whole-document search.
         let query = self.search.open.then(|| self.search.state.query_ref());
+        let current_match = self.search.open.then(|| self.search.current_highlight());
+        let current_match = current_match.flatten();
         let sidebar_rect = self.sidebar_rect();
         let splitter_rect = self.splitter_rect();
         let search_rect = self.search_rect();
-        let sidebar_rows = self.sidebar.rows().to_vec();
         let sidebar_selected = self.sidebar.selected().map(Path::to_path_buf);
         let tree_scroll = self.tree_scroll;
         let search_status = self.search.status();
         let search_text = self.search.query();
+        let preedit = self.search.preedit.as_str();
 
         let needs_pixmap = self
             .pixmap
@@ -769,7 +980,11 @@ impl WindowState {
                 if let (Some(tab), Some(renderer)) =
                     (self.tabs.tab(id), self.renderers.get_mut(&id))
                 {
-                    let highlights = Highlights { selection, query };
+                    let highlights = Highlights {
+                        selection,
+                        query,
+                        current: current_match,
+                    };
                     renderer.render_in_marked(
                         fonts,
                         Frame {
@@ -807,7 +1022,7 @@ impl WindowState {
             draw_sidebar(
                 fonts,
                 pixmap,
-                &sidebar_rows,
+                self.sidebar.rows(),
                 sidebar_selected.as_deref(),
                 tree_scroll,
                 sidebar_rect,
@@ -822,6 +1037,7 @@ impl WindowState {
                     &self.theme,
                     self.search_style,
                     search_text,
+                    preedit,
                     &search_status,
                 );
             }
@@ -911,6 +1127,10 @@ struct App {
     /// Normalized keys of every open tab path, refreshed with the watches so
     /// unrelated filesystem events return before touching any tab.
     open_path_keys: HashSet<String>,
+    /// Reused clipboard handle. On X11/Wayland the clipboard owner must stay
+    /// alive for the content to remain available after the copy call, so the
+    /// handle is kept for the life of the process instead of being dropped.
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl App {
@@ -934,6 +1154,7 @@ impl App {
             watcher: None,
             pending_reloads: Vec::new(),
             open_path_keys: HashSet::new(),
+            clipboard: None,
         }
     }
 
@@ -991,6 +1212,10 @@ impl App {
 
     fn redraw_window(&mut self, id: WindowId) {
         let fonts_loaded = self.fonts_loaded;
+        if fonts_loaded {
+            // Bound the glyph raster cache (see Fonts::tick_frame).
+            self.fonts.tick_frame();
+        }
         {
             let App { windows, fonts, .. } = self;
             if let Some(state) = windows.get_mut(&id) {
@@ -1089,11 +1314,16 @@ impl App {
     fn close_tab(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, tab_id: TabId) {
         let empty = match self.windows.get_mut(&window_id) {
             Some(state) => {
+                let was_active = state.tabs.active_id() == Some(tab_id);
                 let result = state.tabs.close(tab_id);
                 state.renderers.remove(&tab_id);
                 if result.closed && !result.empty {
-                    state.on_active_changed();
-                    state.update_title();
+                    // Closing a background tab must not reset the active tab's
+                    // selection/search state.
+                    if was_active {
+                        state.on_active_changed();
+                        state.update_title();
+                    }
                     state.request_redraw();
                 }
                 result.empty
@@ -1142,6 +1372,11 @@ impl App {
             .set_title("Markdown を開く")
             .add_filter("Markdown / Text", &["md", "markdown", "mdown", "txt"])
             .pick_file();
+        // The synchronous dialog swallows the key-release events for modifiers
+        // held while it opened; reset them so Ctrl/Cmd cannot stick down.
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            state.modifiers = ModifiersState::default();
+        }
         if let Some(path) = file {
             self.open_path_in_window(window_id, path);
         }
@@ -1232,13 +1467,56 @@ impl App {
         let Some(text) = text else {
             return;
         };
-        match arboard::Clipboard::new() {
-            Ok(mut clipboard) => {
-                if let Err(e) = clipboard.set_text(text) {
-                    eprintln!("qmdv: clipboard write failed: {e}");
+        // Lazily create the clipboard once and keep it alive: dropping it right
+        // after `set_text` loses the selection on X11/Wayland.
+        if self.clipboard.is_none() {
+            match arboard::Clipboard::new() {
+                Ok(clipboard) => self.clipboard = Some(clipboard),
+                Err(e) => {
+                    eprintln!("qmdv: clipboard unavailable: {e}");
+                    return;
                 }
             }
-            Err(e) => eprintln!("qmdv: clipboard unavailable: {e}"),
+        }
+        if let Some(clipboard) = self.clipboard.as_mut() {
+            if let Err(e) = clipboard.set_text(text) {
+                eprintln!("qmdv: clipboard write failed: {e}");
+                // The handle may have become invalid (e.g. the display went
+                // away); drop it so the next copy retries initialization.
+                self.clipboard = None;
+            }
+        }
+    }
+
+    fn handle_ime(&mut self, window_id: WindowId, ime: Ime) {
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        match ime {
+            Ime::Enabled => state.ime_enabled = true,
+            Ime::Disabled => {
+                state.ime_enabled = false;
+                if state.search.set_preedit(String::new()) {
+                    state.request_redraw();
+                }
+            }
+            Ime::Preedit(text, _cursor) => {
+                if !state.search.open {
+                    return;
+                }
+                state.search.set_preedit(text);
+                state.update_ime_cursor_area();
+                state.request_redraw();
+            }
+            Ime::Commit(text) => {
+                // A commit also ends the composition, even when it is empty.
+                state.search.set_preedit(String::new());
+                if !state.search.open || text.is_empty() {
+                    return;
+                }
+                state.commit_search_text(&text);
+                state.request_redraw();
+            }
         }
     }
 
@@ -1349,7 +1627,10 @@ impl App {
                     }
                     _ => {}
                 }
-                if !command {
+                // Do not append raw key text while an IME composition is
+                // active; the committed text arrives via `Ime::Commit`.
+                let composing = state.ime_enabled && !state.search.preedit.is_empty();
+                if !command && !composing {
                     if let Some(text) = event.text.as_ref() {
                         let mut changed = false;
                         for ch in text.chars().filter(|ch| !ch.is_control()) {
@@ -1365,7 +1646,13 @@ impl App {
             }
         }
 
-        if self.handle_command(event_loop, window_id, event.physical_key, modifiers) {
+        if self.handle_command(
+            event_loop,
+            window_id,
+            event.physical_key,
+            &event.logical_key,
+            modifiers,
+        ) {
             return;
         }
         if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
@@ -1375,7 +1662,7 @@ impl App {
         // Function keys for search navigation outside the search bar.
         if let PhysicalKey::Code(KeyCode::F3) = event.physical_key {
             if let Some(state) = self.windows.get_mut(&window_id) {
-                state.search_step(!modifiers.shift_key());
+                state.search_step_lazy(!modifiers.shift_key());
                 state.request_redraw();
             }
             return;
@@ -1420,17 +1707,52 @@ impl App {
         state.request_redraw();
     }
 
+    /// Apply zoom in (`1`) / out (`-1`) / reset (`0`) and drop glyph rasters
+    /// sized for the old scale.
+    fn apply_zoom_command(&mut self, window_id: WindowId, command: i32) {
+        let changed = match self.windows.get_mut(&window_id) {
+            Some(state) => match command {
+                1 => state.zoom_in(),
+                -1 => state.zoom_out(),
+                _ => state.reset_zoom(),
+            },
+            None => false,
+        };
+        if changed {
+            self.fonts.clear_glyph_cache();
+            if let Some(state) = self.windows.get(&window_id) {
+                state.request_redraw();
+            }
+        }
+    }
+
     /// Handle Ctrl/Cmd-based commands. Returns `true` when the key was used.
     fn handle_command(
         &mut self,
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
         physical: PhysicalKey,
+        logical: &Key,
         modifiers: ModifiersState,
     ) -> bool {
         let command = modifiers.control_key() || modifiers.super_key();
         if !command {
             return false;
+        }
+        // Layout-independent zoom keys: JIS keyboards produce `+` as
+        // Shift+`;`, which has no `Equal` physical code, so look at the
+        // logical character first.
+        if let Key::Character(text) = logical {
+            let zoom = match text.as_str() {
+                "+" | "=" => Some(1),
+                "-" | "_" => Some(-1),
+                "0" => Some(0),
+                _ => None,
+            };
+            if let Some(step) = zoom {
+                self.apply_zoom_command(window_id, step);
+                return true;
+            }
         }
         let PhysicalKey::Code(code) = physical else {
             return false;
@@ -1456,24 +1778,9 @@ impl App {
                     state.request_redraw();
                 }
             }
-            KeyCode::Equal | KeyCode::NumpadAdd => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.zoom_in();
-                    state.request_redraw();
-                }
-            }
-            KeyCode::Minus | KeyCode::NumpadSubtract => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.zoom_out();
-                    state.request_redraw();
-                }
-            }
-            KeyCode::Digit0 => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.reset_zoom();
-                    state.request_redraw();
-                }
-            }
+            KeyCode::Equal | KeyCode::NumpadAdd => self.apply_zoom_command(window_id, 1),
+            KeyCode::Minus | KeyCode::NumpadSubtract => self.apply_zoom_command(window_id, -1),
+            KeyCode::Digit0 | KeyCode::Numpad0 => self.apply_zoom_command(window_id, 0),
             KeyCode::Tab => self.switch_tab(window_id, !modifiers.shift_key()),
             KeyCode::Digit1 => self.select_tab(window_id, 0),
             KeyCode::Digit2 => self.select_tab(window_id, 1),
@@ -1529,15 +1836,22 @@ impl App {
         };
         let add: Vec<PathBuf> = dirs.difference(&watcher.dirs).cloned().collect();
         let remove: Vec<PathBuf> = watcher.dirs.difference(&dirs).cloned().collect();
+        // Only remember directories that were watched successfully: retrying
+        // a failing path every sync would spam the log and never recover.
+        let mut watched = watcher.dirs.clone();
         for dir in add {
-            if let Err(e) = watcher.watcher.watch(&dir, RecursiveMode::NonRecursive) {
-                eprintln!("qmdv: failed to watch {}: {e}", dir.display());
+            match watcher.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    watched.insert(dir);
+                }
+                Err(e) => eprintln!("qmdv: failed to watch {}: {e}", dir.display()),
             }
         }
         for dir in remove {
             watcher.watcher.unwatch(&dir).ok();
+            watched.remove(&dir);
         }
-        watcher.dirs = dirs;
+        watcher.dirs = watched;
     }
 
     fn on_file_changed(&mut self, path: PathBuf) {
@@ -1546,24 +1860,42 @@ impl App {
         if !self.open_path_keys.contains(&normalize_path_key(&path)) {
             return;
         }
-        match read_text(&path) {
-            Ok(text) => self.apply_reload(&path, &text),
-            Err(_) => self.schedule_retry(path, 2),
-        }
+        // Editors emit a burst of modify/rename events for one save; debounce
+        // them into a single read. The read itself happens in
+        // `process_pending_reloads`.
+        self.schedule_reload(path, RELOAD_DEBOUNCE_MS, 2);
         self.sync_watches();
     }
 
-    fn schedule_retry(&mut self, path: PathBuf, attempts_left: u8) {
+    fn schedule_reload(&mut self, path: PathBuf, delay_ms: u64, attempts_left: u8) {
+        let key = normalize_path_key(&path);
+        // Closed tabs / files that are no longer open must not be read.
+        if !self.open_path_keys.contains(&key) {
+            return;
+        }
+        // Duplicate events for the same path keep the earliest deadline.
+        if self
+            .pending_reloads
+            .iter()
+            .any(|pending| normalize_path_key(&pending.path) == key)
+        {
+            return;
+        }
         self.pending_reloads.push(PendingReload {
             path,
-            due: Instant::now() + Duration::from_millis(250),
+            due: Instant::now() + Duration::from_millis(delay_ms),
             attempts_left,
         });
+    }
+
+    fn schedule_retry(&mut self, path: PathBuf, attempts_left: u8) {
+        self.schedule_reload(path, 250, attempts_left);
     }
 
     fn apply_reload(&mut self, path: &Path, text: &str) {
         let key = normalize_path_key(path);
         for state in self.windows.values_mut() {
+            let active = state.tabs.active_id();
             let ids: Vec<TabId> = state
                 .tabs
                 .tabs()
@@ -1576,18 +1908,31 @@ impl App {
                 .map(|tab| tab.id)
                 .collect();
             let mut changed = false;
+            let mut active_changed = false;
             for id in ids {
                 if state.tabs.reload(id, text) {
                     if let Some(renderer) = state.renderers.get_mut(&id) {
                         renderer.reset();
                     }
                     changed = true;
+                    active_changed |= Some(id) == active;
                 }
             }
             if changed {
-                state.clear_selection();
-                if state.search.open {
-                    state.refresh_search();
+                // A save can create/remove sibling files; re-scan the parent.
+                if let Some(parent) = path.parent() {
+                    state.sidebar.refresh_dir(parent);
+                }
+                // Selection and the search index refer to the old text of the
+                // tab. Only the *active* tab's view is reset: a background tab
+                // reload must not disturb what the user is reading.
+                if active_changed {
+                    state.clear_selection();
+                    state.search.invalidate();
+                    if state.search.open {
+                        state.refresh_search();
+                    }
+                    state.clamp_scroll();
                 }
                 state.request_redraw();
             }
@@ -1602,17 +1947,20 @@ impl App {
             .partition(|pending| pending.due <= now);
         self.pending_reloads = remaining;
         for pending in ready {
+            // The tab may have been closed while the reload was pending.
+            if !self
+                .open_path_keys
+                .contains(&normalize_path_key(&pending.path))
+            {
+                continue;
+            }
             match read_text(&pending.path) {
                 Ok(text) => {
                     self.apply_reload(&pending.path, &text);
                     self.sync_watches();
                 }
                 Err(_) if pending.attempts_left > 0 => {
-                    self.pending_reloads.push(PendingReload {
-                        path: pending.path,
-                        due: now + Duration::from_millis(250),
-                        attempts_left: pending.attempts_left - 1,
-                    });
+                    self.schedule_retry(pending.path, pending.attempts_left - 1);
                 }
                 Err(_) => {}
             }
@@ -1671,6 +2019,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.physical_w = size.width.max(1);
                     state.physical_h = size.height.max(1);
+                    // Body width/height changed: caret offsets are stale.
+                    state.clear_selection();
                     state.clamp_scroll();
                     state.clamp_tree_scroll();
                     state.request_redraw();
@@ -1679,7 +2029,19 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.scale = state.window.scale_factor() as f32;
+                    state.clear_selection();
                     state.clamp_scroll();
+                    state.clamp_tree_scroll();
+                    state.request_redraw();
+                }
+            }
+            WindowEvent::Focused(false) => {
+                // Mouse capture / modifier state must not survive focus loss
+                // (e.g. Alt+Tab while dragging the splitter or selecting).
+                if let Some(state) = self.windows.get_mut(&id) {
+                    state.splitter_drag = false;
+                    state.selecting = false;
+                    state.modifiers = ModifiersState::default();
                     state.request_redraw();
                 }
             }
@@ -1756,16 +2118,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.handle_key(event_loop, id, event);
             }
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                if let Some(state) = self.windows.get_mut(&id) {
-                    if state.search.open && !text.is_empty() {
-                        for ch in text.chars().filter(|ch| !ch.is_control()) {
-                            state.push_search_char(ch);
-                        }
-                        state.request_redraw();
-                    }
-                }
-            }
+            WindowEvent::Ime(ime) => self.handle_ime(id, ime),
             WindowEvent::DroppedFile(path) => self.open_path_in_window(id, path),
             _ => {}
         }
@@ -1800,6 +2153,91 @@ mod tests {
         assert_eq!(sidebar_scroll_delta(-1.0, row), -row * 3.0);
         assert!(sidebar_scroll_delta(0.25, row) > 0.0);
         assert!(sidebar_scroll_delta(-0.25, row) < 0.0);
+    }
+
+    fn search_ui_with(doc: &qmdv_core::doc::Document, query: &str) -> SearchUi {
+        let mut ui = SearchUi::default();
+        assert!(ui.begin());
+        ui.refresh(Some(doc));
+        for ch in query.chars() {
+            ui.push(ch);
+        }
+        ui
+    }
+
+    #[test]
+    fn search_index_is_released_and_rebuilt_after_a_tab_switch() {
+        use qmdv_core::doc::Document;
+        let first = Document::parse("alpha alpha\n");
+        let second = Document::parse("beta alpha\n");
+        let mut ui = search_ui_with(&first, "alpha");
+        assert_eq!(ui.state.matches().len(), 2);
+        assert_eq!(ui.state.current_index(), Some(0));
+
+        // Closing the bar keeps the query but releases the (large) index.
+        ui.close();
+        assert!(ui.index.is_none());
+        assert_eq!(ui.query(), "alpha");
+        assert!(ui.state.matches().is_empty());
+
+        // F3 after the switch rebuilds against the new document.
+        assert!(ui.ensure_index(Some(&second)));
+        assert_eq!(ui.query(), "alpha");
+        assert_eq!(ui.state.matches().len(), 1);
+        assert!(ui.index.is_some());
+    }
+
+    #[test]
+    fn reopening_the_search_bar_does_not_reset_the_current_match() {
+        use qmdv_core::doc::Document;
+        let doc = Document::parse("a b a b a\n");
+        let mut ui = search_ui_with(&doc, "a");
+        ui.state.next_match();
+        let current = ui.state.current_index();
+        assert!(current.is_some());
+
+        // Ctrl+F while already open: focus only, cursor is preserved.
+        assert!(!ui.begin());
+        assert_eq!(ui.state.current_index(), current);
+    }
+
+    #[test]
+    fn ime_preedit_does_not_change_the_query_until_it_is_committed() {
+        use qmdv_core::doc::Document;
+        let doc = Document::parse("plain\n");
+        let mut ui = search_ui_with(&doc, "");
+        assert!(ui.set_preedit("にほん".to_owned()));
+        assert_eq!(ui.query(), "");
+        assert_eq!(ui.preedit, "にほん");
+        // The commit path appends characters through `push` and clears preedit.
+        for ch in "日本".chars() {
+            ui.push(ch);
+        }
+        assert!(ui.set_preedit(String::new()));
+        assert_eq!(ui.query(), "日本");
+        ui.close();
+        assert!(ui.preedit.is_empty());
+    }
+
+    #[test]
+    fn current_match_maps_to_its_projected_line() {
+        use qmdv_core::doc::Document;
+        let doc = Document::parse("one target two target\n");
+        let mut ui = search_ui_with(&doc, "target");
+        ui.state.next_match();
+        let current = ui.current_highlight().expect("current match");
+        assert_eq!(current.block, 0);
+        assert_eq!(&current.line[current.range.clone()], "target");
+        assert_eq!(current.range.start, "one target two ".len());
+    }
+
+    #[test]
+    fn zoom_anchor_keeps_the_center_fraction() {
+        // 100px into a 1000px document, 200px viewport: center at 20%.
+        assert!((zoom_anchor(100.0, 200.0, 1000.0, 200.0, 2000.0) - 300.0).abs() < 0.01);
+        // The viewport may grow because the search bar scales with the zoom.
+        assert!((zoom_anchor(100.0, 200.0, 1000.0, 250.0, 2000.0) - 275.0).abs() < 0.01);
+        assert_eq!(zoom_anchor(0.0, 200.0, 0.0, 200.0, 0.0), 0.0);
     }
 
     #[cfg(windows)]

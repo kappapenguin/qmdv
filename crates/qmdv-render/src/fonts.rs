@@ -8,12 +8,21 @@
 
 use cosmic_text::{FontSystem, SwashCache};
 
+/// Default upper bound on rendered frames before the glyph raster cache is
+/// dropped. `SwashCache` has no public entry count or byte accounting, so a
+/// simple frame-count bound keeps memory flat without an intrusive LRU.
+///
+/// TODO(Phase 5): replace with an entry/byte-budgeted cache once cosmic-text
+/// exposes enough introspection (or maintain our own raster cache).
+const SWASH_CACHE_MAX_FRAMES: u32 = 600;
+
 /// Owns the shaping font system and the rasterization cache.
 #[derive(Debug)]
 pub struct Fonts {
     pub(crate) font_system: FontSystem,
     pub(crate) swash_cache: SwashCache,
     system_loaded: bool,
+    frames_since_cache_clear: u32,
 }
 
 impl Default for Fonts {
@@ -32,7 +41,24 @@ impl Fonts {
             font_system,
             swash_cache: SwashCache::new(),
             system_loaded: false,
+            frames_since_cache_clear: 0,
         }
+    }
+
+    /// Call once per drawn frame. Clears the glyph raster cache after a fixed
+    /// number of frames so zooming/scrolling through large documents cannot
+    /// grow it without bound.
+    pub fn tick_frame(&mut self) {
+        self.frames_since_cache_clear = self.frames_since_cache_clear.saturating_add(1);
+        if self.frames_since_cache_clear >= SWASH_CACHE_MAX_FRAMES {
+            self.clear_glyph_cache();
+        }
+    }
+
+    /// Drop every rasterized glyph. Font IDs and shaping buffers are kept.
+    pub fn clear_glyph_cache(&mut self) {
+        self.swash_cache = SwashCache::new();
+        self.frames_since_cache_clear = 0;
     }
 
     /// Scan and load system fonts, replacing the empty database. This enables
@@ -43,7 +69,7 @@ impl Fonts {
         }
         self.font_system = FontSystem::new();
         // Font IDs change after the scan; drop any cached glyphs.
-        self.swash_cache = SwashCache::new();
+        self.clear_glyph_cache();
         self.system_loaded = true;
     }
 
@@ -65,5 +91,23 @@ impl Fonts {
     /// The underlying `fontdb` database (for font inspection / fallback).
     pub fn db(&self) -> &fontdb::Database {
         self.font_system.db()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_cache_is_cleared_after_the_frame_budget() {
+        let mut fonts = Fonts::new();
+        fonts.frames_since_cache_clear = SWASH_CACHE_MAX_FRAMES - 1;
+        fonts.tick_frame();
+        assert_eq!(
+            fonts.frames_since_cache_clear, 0,
+            "cache should be dropped at the budget"
+        );
+        fonts.tick_frame();
+        assert_eq!(fonts.frames_since_cache_clear, 1);
     }
 }

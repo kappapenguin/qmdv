@@ -24,7 +24,7 @@ pub use crate::layout::{
     content_height, layout_lines, Fragment, Glyph, HeightCache, LayoutKey, LeftBar, Line, Marker,
     TextStyle,
 };
-pub use crate::selection::{Highlights, Selection, TextPos};
+pub use crate::selection::{CurrentMatch, Highlights, Selection, TextPos};
 pub use crate::theme::{Color, Theme};
 
 use qmdv_core::doc::Document;
@@ -77,6 +77,13 @@ impl Renderer {
     /// starts fresh.
     pub fn reset(&mut self) {
         self.heights.clear();
+        self.snapshot = None;
+    }
+
+    /// Drop only the laid-out line snapshot (selection/hit-test data) while
+    /// keeping measured block heights. Used to release the comparatively large
+    /// per-line text of inactive tabs; the next activation re-lays them out.
+    pub fn clear_snapshot(&mut self) {
         self.snapshot = None;
     }
 

@@ -47,6 +47,7 @@ pub fn draw_search_bar(
     theme: &Theme,
     style: SearchBarStyle,
     query: &str,
+    preedit: &str,
     status: &str,
 ) {
     if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -82,12 +83,16 @@ pub fn draw_search_bar(
     let text_x = rect.x + style.padding;
     let text_width = (rect.width - style.padding * 2.0 - status_width).max(0.0);
 
-    let label = if query.is_empty() {
+    let empty = query.is_empty() && preedit.is_empty();
+    let base = if empty {
         "検索 (Ctrl+F)".to_owned()
+    } else if query.is_empty() {
+        "検索: ".to_owned()
     } else {
         format!("検索: {query}")
     };
-    let color = if query.is_empty() {
+    let label = format!("{base}{preedit}");
+    let color = if empty {
         theme.sidebar_dir
     } else {
         theme.search_bar_text
@@ -105,7 +110,23 @@ pub fn draw_search_bar(
         },
     );
 
-    if !query.is_empty() {
+    // Uncommitted IME text: a simple underline instead of a full preedit
+    // decoration (the OS candidate window shows the actual composition).
+    if !preedit.is_empty() {
+        let start = text_x + estimate_text_width(&base, style.font_size);
+        let width = estimate_text_width(preedit, style.font_size);
+        fill_rect(
+            pixmap,
+            start,
+            text_y + text_height - 2.0,
+            width.min((text_x + text_width - start).max(0.0)),
+            1.5,
+            theme.search_bar_text,
+            &clip,
+        );
+    }
+
+    if !empty {
         let caret_x = text_x + estimate_text_width(&label, style.font_size) + 1.0;
         if caret_x < text_x + text_width {
             fill_rect(

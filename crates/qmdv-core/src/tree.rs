@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 pub struct TreeRow {
     pub path: PathBuf,
     pub name: String,
-    /// Nesting depth (0 = direct child of the root).
+    /// Nesting depth of the visible row (0 = the root row itself, 1 = its
+    /// direct children).
     pub depth: usize,
     pub is_dir: bool,
     /// Whether this directory is currently expanded (always false for files).
@@ -63,8 +64,14 @@ impl TreeState {
     }
 
     /// Replace the root, dropping all expansion state.
+    ///
+    /// An empty path is treated as the current directory so the tree always
+    /// has an explicit, scannable root (an empty root would silently produce
+    /// no rows and break `focus_path`).
     pub fn set_root(&mut self, root: PathBuf) {
-        let root = if root.is_dir() {
+        let root = if root.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_default()
+        } else if root.is_dir() {
             root
         } else {
             root.parent().map(Path::to_path_buf).unwrap_or(root)
@@ -129,30 +136,49 @@ impl TreeState {
                 }
             }
         };
-        if !parent.starts_with(&self.root) {
+        if self.root.as_os_str().is_empty() || !path_starts_with(&parent, &self.root) {
             self.set_root(parent.clone());
         } else {
             // Expand the chain root -> parent so `path` is revealed.
             let root = self.root.clone();
             self.load_dir(&root);
             self.expanded.insert(root.clone());
-            if let Ok(relative) = parent.strip_prefix(&root) {
-                let mut current = root;
-                for component in relative.components() {
-                    current.push(component);
-                    self.load_dir(&current);
-                    self.expanded.insert(current.clone());
+            match parent.strip_prefix(&root) {
+                Ok(relative) => {
+                    let mut current = root;
+                    for component in relative.components() {
+                        current.push(component);
+                        self.load_dir(&current);
+                        self.expanded.insert(current.clone());
+                    }
                 }
+                // Mixed separators / case should not leave the row hidden.
+                Err(_) => self.set_root(parent.clone()),
             }
         }
         self.selected = Some(path);
         self.rebuild();
     }
 
+    /// Re-scan `dir` if its children were already loaded.
+    ///
+    /// Returns `true` when the tree was refreshed. Used by automatic reload:
+    /// when an open file changes (or is created/removed), its parent directory
+    /// is re-read so newly created sibling files appear in the sidebar.
+    pub fn refresh_dir(&mut self, dir: &Path) -> bool {
+        if self.children.remove(dir).is_none() {
+            return false;
+        }
+        self.load_dir(dir);
+        self.rebuild();
+        true
+    }
+
     /// Row index at list-local `y` (already including tree scroll), or `None`
     /// when the point is past the last row.
     pub fn row_index_at(&self, y: f32, row_height: f32) -> Option<usize> {
-        if y < 0.0 || row_height <= 0.0 {
+        // NaN / infinity would poison the float-to-int cast below.
+        if !y.is_finite() || !row_height.is_finite() || y < 0.0 || row_height <= 0.0 {
             return None;
         }
         let index = (y / row_height).floor() as usize;
@@ -161,6 +187,9 @@ impl TreeState {
 
     /// Total pixel height of all visible rows at `row_height`.
     pub fn content_height(&self, row_height: f32) -> f32 {
+        if !row_height.is_finite() || row_height <= 0.0 {
+            return 0.0;
+        }
         self.rows.len() as f32 * row_height
     }
 
@@ -230,17 +259,66 @@ fn read_dir_sorted(dir: &Path) -> Vec<DirEntryData> {
     for entry in read_dir.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-            || (entry.file_type().is_err() && path.is_dir());
+        let is_dir = match entry.file_type() {
+            // `read_dir` reports symlinks as files; follow the link to decide
+            // whether it points at a directory so it can be expanded.
+            Ok(kind) if kind.is_symlink() => std::fs::metadata(&path)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false),
+            Ok(kind) => kind.is_dir(),
+            Err(_) => path.is_dir(),
+        };
         entries.push(DirEntryData { name, path, is_dir });
     }
-    // Directories first, then case-insensitive name order.
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    // Directories first, then case-insensitive name order. Compute the sort
+    // keys once instead of lowercasing both names on every comparison.
+    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
     entries
+}
+
+/// Filesystem-independent identity key for a path.
+///
+/// On Windows this strips the `\\?\` / `\\?\UNC\` verbatim prefixes, unifies
+/// separators to `\` and lowercases ASCII, mirroring the key used by the app
+/// for watcher events. On other platforms the path string is used as-is.
+#[cfg(windows)]
+pub fn path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let rest = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| raw.into_owned());
+    let mut key = String::with_capacity(rest.len());
+    for ch in rest.chars() {
+        key.push(if ch == '/' { '\\' } else { ch });
+    }
+    key.make_ascii_lowercase();
+    key
+}
+
+#[cfg(not(windows))]
+pub fn path_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Compare two paths for identity without touching the filesystem.
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
+}
+
+/// Whether `path` is `ancestor` or lies below it, using [`path_key`].
+pub fn path_starts_with(path: &Path, ancestor: &Path) -> bool {
+    let path = path_key(path);
+    let ancestor = path_key(ancestor);
+    if path == ancestor {
+        return true;
+    }
+    let mut prefix = ancestor;
+    if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
+        prefix.push(std::path::MAIN_SEPARATOR);
+    }
+    path.starts_with(&prefix)
 }
 
 /// File extensions treated as Markdown (icon `📝`).
@@ -409,6 +487,77 @@ mod tests {
             state.content_height(row_height),
             state.rows().len() as f32 * row_height
         );
+    }
+
+    #[test]
+    fn focusing_from_an_empty_root_sets_an_explicit_root() {
+        let temp = TempTree::new("empty-root");
+        let mut state = TreeState::default();
+        assert!(state.root().as_os_str().is_empty());
+        let leaf = temp.root.join("sub").join("c.md");
+        state.focus_path(&leaf);
+        // With no root yet, the file's parent directory becomes the root.
+        assert_eq!(state.root(), leaf.parent().unwrap());
+        assert_eq!(state.selected(), Some(leaf.as_path()));
+        assert!(state.rows().iter().any(|row| paths_equal(&row.path, &leaf)));
+    }
+
+    #[test]
+    fn refresh_dir_rereads_loaded_children() {
+        let temp = TempTree::new("refresh");
+        let mut state = TreeState::new(&temp.root);
+        assert!(!names(&state).contains(&"new.md".to_owned()));
+        std::fs::write(temp.root.join("new.md"), "# new\n").expect("write new");
+        assert!(state.refresh_dir(&temp.root));
+        assert!(names(&state).contains(&"new.md".to_owned()));
+        // Directories that were never loaded are left alone.
+        assert!(!state.refresh_dir(&temp.root.join("sub")));
+    }
+
+    #[test]
+    fn row_hit_testing_rejects_non_finite_input() {
+        let temp = TempTree::new("nan");
+        let state = TreeState::new(&temp.root);
+        assert_eq!(state.row_index_at(f32::NAN, 20.0), None);
+        assert_eq!(state.row_index_at(0.0, f32::NAN), None);
+        assert_eq!(state.content_height(f32::NAN), 0.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directories_are_reported_as_directories() {
+        use std::os::unix::fs::symlink;
+        let temp = TempTree::new("symlink");
+        let link = temp.root.join("linked");
+        symlink(temp.root.join("sub"), &link).expect("create symlink");
+        let state = TreeState::new(&temp.root);
+        let row = state
+            .rows()
+            .iter()
+            .find(|row| row.name == "linked")
+            .expect("symlink row");
+        assert!(row.is_dir, "symlink to a directory must be expandable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_keys_unify_verbatim_prefixes_and_case() {
+        assert_eq!(
+            path_key(Path::new(r"\\?\C:\a\B.md")),
+            path_key(Path::new(r"c:\A\b.md"))
+        );
+        assert!(path_starts_with(
+            Path::new(r"\\?\C:\a\B.md"),
+            Path::new(r"c:\A")
+        ));
+        assert!(paths_equal(
+            Path::new(r"\\?\UNC\server\Share\File.md"),
+            Path::new(r"\\server\share\file.md")
+        ));
+        assert!(!path_starts_with(
+            Path::new(r"C:\ab\c.md"),
+            Path::new(r"C:\a")
+        ));
     }
 
     #[test]

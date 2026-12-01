@@ -400,6 +400,13 @@ impl SearchState {
         self.refresh(index);
     }
 
+    /// Drop matches after the indexed document was released, keeping the
+    /// query. The next [`SearchState::reindex`] (or `F3`) rebuilds them.
+    pub fn invalidate(&mut self) {
+        self.matches.clear();
+        self.current = None;
+    }
+
     fn refresh(&mut self, index: &TextIndex) {
         self.matches = index.find_matches(&self.query);
         self.current = (!self.matches.is_empty()).then_some(0);
@@ -546,6 +553,20 @@ mod tests {
         state.backspace(&index);
         assert_eq!(state.query(), "zz");
         assert_eq!(state.status(), "見つかりません");
+    }
+
+    #[test]
+    fn invalidate_keeps_query_but_drops_matches() {
+        let index = index_of("a b a");
+        let mut state = SearchState::default();
+        state.set_query("a", &index);
+        assert_eq!(state.matches().len(), 2);
+        state.invalidate();
+        assert_eq!(state.query(), "a");
+        assert!(state.matches().is_empty());
+        assert_eq!(state.status(), "見つかりません");
+        state.reindex(&index);
+        assert_eq!(state.matches().len(), 2);
     }
 
     #[test]

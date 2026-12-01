@@ -92,6 +92,10 @@ pub struct Line {
     pub height: f32,
     /// Left content indent.
     pub x: f32,
+    /// Ordinal of the top-level block this line belongs to (`index` into
+    /// `Document::blocks`; nested list/quote content shares its outermost
+    /// block).
+    pub block: usize,
     pub fragments: Vec<Fragment>,
     /// Full-width background (code blocks).
     pub background: Option<Color>,
@@ -222,6 +226,9 @@ struct Ctx<'a> {
     theme: &'a Theme,
     y_range: Range<f32>,
     cache: &'a mut HeightCache,
+    /// Ordinal (index into `Document::blocks`) of the top-level block, shared
+    /// by every nested line (for search highlighting).
+    block: usize,
 }
 
 /// A rectangular layout area in logical document coordinates.
@@ -285,7 +292,7 @@ pub(crate) fn layout_with_heights(
     let overscan = overscan(theme);
     let mut out = Vec::new();
     let mut y = 0.0;
-    for block in &doc.blocks {
+    for (top_index, block) in doc.blocks.iter().enumerate() {
         let known = cache.height(block.id);
         // No early `break`: every block contributes its height so the total
         // stays correct while scrolling through long lists/quotes.
@@ -304,6 +311,7 @@ pub(crate) fn layout_with_heights(
                 theme,
                 y_range: y_range.clone(),
                 cache: &mut *cache,
+                block: top_index,
             };
             layout_block(&mut ctx, block, area, &mut out)
         };
@@ -391,6 +399,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                     y: area.y,
                     height,
                     x: area.x,
+                    block: ctx.block,
                     fragments: Vec::new(),
                     background: None,
                     left_bars: Vec::new(),
@@ -526,8 +535,26 @@ fn layout_quote(ctx: &mut Ctx, blocks: &[Block], area: Area, out: &mut Vec<Line>
         thickness: 4.0,
         color: ctx.theme.quote_bar,
     };
+    // Muted quote text: recolor normal prose/headings/markers, but keep the
+    // distinct link and inline-code colors readable inside quotes.
+    let quote_text = ctx.theme.quote_text;
+    let body = [ctx.theme.text, ctx.theme.heading, ctx.theme.marker];
     for line in &mut out[before..] {
         line.left_bars.push(bar);
+        for fragment in &mut line.fragments {
+            for glyph in &mut fragment.glyphs {
+                if body.contains(&glyph.color) {
+                    glyph.color = quote_text;
+                }
+            }
+        }
+        if let Some(marker) = &mut line.marker {
+            for glyph in &mut marker.glyphs {
+                if body.contains(&glyph.color) {
+                    glyph.color = quote_text;
+                }
+            }
+        }
     }
     h
 }
@@ -602,6 +629,7 @@ fn layout_code_block(ctx: &mut Ctx, text: &str, area: Area, out: &mut Vec<Line>)
                 y: line_top,
                 height: line_height,
                 x: area.x,
+                block: ctx.block,
                 fragments: vec![Fragment {
                     text: row_text.to_owned(),
                     byte_range: 0..row_text.len(),
@@ -723,6 +751,7 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
                 y: line_top,
                 height: run.line_height,
                 x: area.x,
+                block: ctx.block,
                 fragments,
                 background: None,
                 left_bars: Vec::new(),
@@ -1159,6 +1188,51 @@ mod tests {
             .find(|l| !l.fragments.is_empty())
             .expect("quote text line");
         assert_eq!(quote_line.left_bars.len(), 2);
+    }
+
+    #[test]
+    fn quote_text_uses_the_muted_quote_color() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("> plain quote text\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 400.0, &theme);
+        let glyphs = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .flat_map(|fragment| &fragment.glyphs)
+            .collect::<Vec<_>>();
+        assert!(!glyphs.is_empty());
+        assert!(glyphs.iter().all(|g| g.color == theme.quote_text));
+        assert_ne!(theme.quote_text, theme.text);
+    }
+
+    #[test]
+    fn lines_carry_their_top_level_block_id() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("# head\n\nbody\n\n- item\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..500.0, 400.0, &theme);
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|line| line.block < doc.blocks.len()));
+        // Nested list content shares the list's top-level id.
+        let list_block = doc
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, qmdv_core::doc::BlockKind::List { .. }))
+            .expect("list block");
+        let list_line = lines
+            .iter()
+            .find(|line| {
+                line.fragments
+                    .iter()
+                    .any(|fragment| fragment.text.contains("item"))
+            })
+            .expect("list line");
+        assert_eq!(list_line.block, list_block);
     }
 
     #[test]

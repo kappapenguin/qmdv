@@ -77,6 +77,8 @@ pub struct Theme {
     // Text selection / search highlights (alpha blended over text).
     pub selection_bg: Color,
     pub search_highlight: Color,
+    /// Stronger color for the search match the cursor is currently on.
+    pub search_highlight_current: Color,
 
     /// Base body font size in logical pixels.
     pub base_font_size: f32,
@@ -130,6 +132,7 @@ impl Theme {
             search_bar_border: Color::rgb(0xd0, 0xd7, 0xde),
             selection_bg: Color::rgba(0x54, 0xae, 0xff, 0x5a),
             search_highlight: Color::rgba(0xff, 0xd5, 0x00, 0x8c),
+            search_highlight_current: Color::rgba(0xff, 0x96, 0x00, 0xd0),
             base_font_size: 16.0,
             line_height_factor: 1.5,
             heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
@@ -171,6 +174,7 @@ impl Theme {
             search_bar_border: Color::rgb(0x30, 0x36, 0x3d),
             selection_bg: Color::rgba(0x38, 0x8b, 0xfd, 0x50),
             search_highlight: Color::rgba(0xbb, 0x80, 0x09, 0x8c),
+            search_highlight_current: Color::rgba(0xf0, 0x88, 0x3e, 0xd0),
             base_font_size: 16.0,
             line_height_factor: 1.5,
             heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
@@ -217,7 +221,9 @@ mod tests {
 
     #[test]
     fn highlights_are_semi_transparent() {
-        assert!(Theme::light().selection_bg.a < 255);
+        let light = Theme::light();
+        assert!(light.selection_bg.a < 255);
         assert!(Theme::dark().search_highlight.a < 255);
+        assert!(light.search_highlight_current.a > light.search_highlight.a);
     }
 }

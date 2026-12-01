@@ -219,6 +219,46 @@ fn draw_highlights(
             }
         }
     }
+
+    // The match the cursor is on gets a stronger color on top of the normal
+    // highlight. Layout lines know their top-level block, so only fragments of
+    // the matching block are considered, and the match is located by finding
+    // the fragment's visual-line text inside the projected line.
+    if let Some(current) = highlights
+        .current
+        .as_ref()
+        .filter(|c| c.block == line.block)
+    {
+        for fragment in &line.fragments {
+            let text = &fragment.text[fragment.byte_range.clone()];
+            if text.is_empty() {
+                continue;
+            }
+            let mut search = 0;
+            while let Some(offset) = current.line.get(search..).and_then(|rest| rest.find(text)) {
+                let base = search + offset;
+                if current.range.start >= base && current.range.end <= base + text.len() {
+                    fill_glyph_range(
+                        pixmap,
+                        fragment,
+                        current.range.start - base + fragment.byte_range.start,
+                        current.range.end - base + fragment.byte_range.start,
+                        top,
+                        origin_x,
+                        line.height,
+                        theme.search_highlight_current,
+                        clip,
+                    );
+                    break;
+                }
+                let next = base + text.len().max(1);
+                if next <= search {
+                    break;
+                }
+                search = next;
+            }
+        }
+    }
 }
 
 /// Fill one rectangle per glyph whose source bytes intersect `[from, to)`.

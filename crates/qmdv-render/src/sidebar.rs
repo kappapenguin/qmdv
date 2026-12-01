@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use qmdv_core::tree::{is_markdown, TreeRow};
+use qmdv_core::tree::{is_markdown, paths_equal, TreeRow};
 use tiny_skia::Pixmap;
 
 use crate::draw::{fill_rect, Clip};
@@ -84,7 +84,7 @@ pub fn draw_sidebar(
         if top + style.row_height < rect.y || top > rect.y + rect.height {
             continue;
         }
-        let is_selected = selected.is_some_and(|path| path == row.path);
+        let is_selected = selected.is_some_and(|path| paths_equal(path, &row.path));
         if is_selected {
             fill_rect(
                 pixmap,
@@ -97,31 +97,34 @@ pub fn draw_sidebar(
             );
         }
 
-        let row_clip = Rect::new(
-            rect.x,
-            top.max(rect.y),
-            rect.width,
-            style.row_height.min(rect.y + rect.height - top.max(rect.y)),
-        );
-        if row_clip.height <= 0.0 {
+        // The row clip is the row rect intersected with the sidebar rect: a
+        // partially scrolled row keeps only its visible pixels, and a deeply
+        // indented icon can never spill into the document body.
+        let row_top = top.max(rect.y);
+        let row_bottom = (top + style.row_height).min(rect.y + rect.height);
+        if row_bottom <= row_top {
             continue;
         }
+        let row_clip = Rect::new(rect.x, row_top, rect.width, row_bottom - row_top);
         let indent = style.padding + row.depth as f32 * style.indent;
         let icon = row_icon(row);
         let text_x = rect.x + indent;
+        let icon_width = (rect.x + rect.width - text_x).clamp(0.0, style.icon_width);
         let text_y = top + (style.row_height - text_height) * 0.5;
-        draw_text(
-            fonts,
-            pixmap,
-            UiText {
-                text: icon,
-                x: text_x,
-                y: text_y,
-                font_size: style.font_size,
-                color: icon_color(row, theme),
-                clip: Rect::new(text_x, row_clip.y, style.icon_width, row_clip.height),
-            },
-        );
+        if icon_width > 0.0 {
+            draw_text(
+                fonts,
+                pixmap,
+                UiText {
+                    text: icon,
+                    x: text_x,
+                    y: text_y,
+                    font_size: style.font_size,
+                    color: icon_color(row, theme),
+                    clip: Rect::new(text_x, row_clip.y, icon_width, row_clip.height),
+                },
+            );
+        }
 
         let name_x = text_x + style.icon_width;
         let name_width = (rect.x + rect.width - style.padding - name_x).max(0.0);
@@ -189,6 +192,53 @@ mod tests {
         let zoomed = SidebarStyle::from_theme(&theme);
         assert!(zoomed.row_height > normal.row_height);
         assert!(zoomed.font_size > normal.font_size);
+    }
+
+    #[test]
+    fn deep_rows_and_partial_scroll_stay_clipped_to_the_sidebar() {
+        let mut fonts = Fonts::new();
+        fonts.load_system_fonts();
+        if fonts.db().is_empty() {
+            return;
+        }
+        let theme = Theme::light();
+        let mut pixmap = Pixmap::new(120, 60).expect("pixmap");
+        // Sentinel fill: anything outside the sidebar rect must stay green.
+        pixmap.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        let rows = vec![
+            TreeRow {
+                path: "deep.md".into(),
+                name: "deeply-indented-name.md".into(),
+                depth: 12,
+                is_dir: false,
+                expanded: false,
+            },
+            TreeRow {
+                path: "second.md".into(),
+                name: "second.md".into(),
+                depth: 1,
+                is_dir: false,
+                expanded: false,
+            },
+        ];
+        // Scroll the first row half above the sidebar so it is partially visible.
+        draw_sidebar(
+            &mut fonts,
+            &mut pixmap,
+            &rows,
+            None,
+            11.0,
+            Rect::new(0.0, 0.0, 40.0, 40.0),
+            &theme,
+            SidebarStyle::default(),
+        );
+        for y in 0..60u32 {
+            for x in 40..120u32 {
+                let idx = (y * 120 + x) as usize * 4;
+                let px = &pixmap.data()[idx..idx + 4];
+                assert_eq!(px, [0, 255, 0, 255], "pixel ({x},{y}) leaked outside");
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 2.5a（Phase 2 レビュー Critical 4 件修正）完了 → Phase 2.5b / Phase 3 待ち**
+- 現在フェーズ: **Phase 2.5b（Phase 2 レビュー Major 8 件 + 関連 Minor）完了 → Phase 3 待ち**
 
 ## 全体進捗チェックリスト
 
@@ -16,7 +16,7 @@
 - [x] Phase 2a: マルチウィンドウ・タブ・自動リロード（`Ctrl+Shift+N`/`Ctrl+T`/`Ctrl+O`/`Ctrl+W`/`Ctrl+Tab`/`Ctrl+1..9`、`notify` 監視、タブバー）
 - [x] Phase 2b: ディレクトリツリー・検索・テキスト選択コピー・テーマ・ズーム
 - [x] Phase 2.5a: Phase 2 レビュー Critical 4 件の修正（ホイール符号・複数行バイト位置・検索メモリ・パス正規化）
-- [ ] Phase 2.5b: Phase 2 レビュー Major 8 件の修正
+- [x] Phase 2.5b: Phase 2 レビュー Major 8 件 + 関連 Minor の修正
 - [ ] Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応
 - [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
@@ -39,7 +39,7 @@
 - 2026-12-01: **Phase 2a 完了（マルチウィンドウ・タブ・自動リロード）**。
   - `qmdv-core/tabs.rs` を追加: `TabSet`（`TabId` / 追加・削除・切替・次/前・番号指定・スクロール保持・「更新済み」マーカー・エラータブ・プレースホルダ・FNV ハッシュによる無変更リロード抑止）。ユニットテスト 14 件。
   - `qmdv-render/tabs.rs` + `ui.rs`: タブバーのレイアウト・ヒットテスト（タブ本体/×ボタン/背景）・描画、UI テキスト描画。`Renderer::render_in(fonts, frame, origin, clip)` を追加し、タブバー下の本文領域へ origin/clip 付き描画。テーマにタブバー色を追加。テスト 6 件（ヒットテスト・クリップ・render_in）。
-  - `qmdv-app`: `ApplicationHandler` で複数 `WindowId` を管理（`HashMap<WindowId, WindowState>`）。ウィンドウごとに `TabSet` とタブ別 `Renderer` を保持し、`Fonts` はプロセスで 1 インスタンス共有。`notify` 8 で親ディレクトリを監視（単一 watcher + `EventLoopProxy`）、アクティブタブは即再読込・非アクティブは `●` マーカー。失敗時は 250ms×2 回リトライ。`rfd` 0.18 のネイティブファイルダイアログ。
+  - `qmdv-app`: `ApplicationHandler` で複数 `WindowId` を管理（`HashMap<WindowId, WindowState>`）。ウィンドウごとに `TabSet` とタブ別 `Renderer` を保持し、`Fonts` はプロセスで 1 インスタンス共有。`notify` 9 で親ディレクトリを監視（単一 watcher + `EventLoopProxy`）、アクティブタブは即再読込・非アクティブは `●` マーカー。失敗時は 250ms×2 回リトライ。`rfd` 0.18 のネイティブファイルダイアログ。
   - ショートカット: `Ctrl+Shift+N`（新ウィンドウ＝アクティブファイルを開き直す）/ `Ctrl+T` / `Ctrl+O` / `Ctrl+W`（最後のタブでウィンドウ終了）/ `Ctrl+Tab`・`Ctrl+Shift+Tab` / `Ctrl+1..9`。D&D（`DroppedFile`）でタブ追加。全ウィンドウ終了でプロセス終了。
   - `fixtures/sample2.md`（テーブル・タスクリスト・引用/アラート・コード・ネストリスト・日本語段落）を追加。
   - テスト **47 件 → 68 件**（core 45 / render 20 / 他 3）。`build / test / clippy -D warnings / fmt` クリーン。起動計測はテキスト初回 72.0〜94.1ms / RAM 25.8〜25.9MB で目標内。`qmdv fixtures/sample.md` の 3 秒生存、および起動中のファイル書換え後も生存することを確認。
@@ -57,6 +57,17 @@
   - C-3: `TextIndex` 構築時に小文字化＋`Vec<u32>` マッピングを 1 回だけ生成（ASCII と同一長 fold はマッピング省略）。`SearchQuery` の folded を保持し、`draw_highlights` は可視 fragment のみ検索。5MB ASCII の保持 0 バイト設計テスト等を追加。
   - C-4: `normalize_path_key`（Windows の `\\?\`/`\\?\UNC\` 除去・`\` 統一・ASCII 小文字化）を導入。監視イベントは事前計算した `open_path_keys` で即時フィルタし `canonicalize` を撤去。エラータブの親も監視し、再選択時に再読込してエラー解除。
   - テスト **94 件 → 104 件**（core 63 / render 36 / app 2 / 他 3）。`build / test / clippy -D warnings / fmt` クリーン。起動計測は最終ウォーム 3 回でテキスト初回 56.3〜83.0ms / RAM 26.0MB。`qmdv fixtures/sample.md` の 3 秒生存を確認。
+- 2026-12-01: **Phase 2.5b 完了（Phase 2 レビュー Major 8 件 + 関連 Minor 修正）**。詳細は「レビュー指摘事項」参照。主な変更:
+  - M-1: `App` が `arboard::Clipboard` を遅延生成して保持。X11/Wayland でコピー直後に内容が消える問題を解消（失敗時はログのみ）。
+  - M-2: `SearchUi.index` を `Option<TextIndex>` 化。`close_search`・タブ切替/閉鎖・アクティブタブのリロードで解放し、`F3`/`Shift+F3` はクエリ非空なら遅延再構築して移動。`SearchState::invalidate` を追加。
+  - M-3: `apply_reload` で `active_changed` を分離。非アクティブタブの自動リロードが選択解除・検索リセットを起こさない。アクティブタブの親ディレクトリは `TreeState::refresh_dir` で再走査。
+  - M-4: リサイズ / DPI / スプリッタ幅 / ズーム変更で選択解除、`ScaleFactorChanged` でツリースクロールもクランプ。`Focused(false)` とファイルダイアログ終了後にドラッグ・修飾キーをリセット。
+  - M-5: サイドバーのアイコン/テキストのクリップをサイドバー矩形と行矩形の交差にクランプ。`redraw` は `sidebar.rows()` を借用して描画（毎フレームの全行 `to_vec` を撤去）。
+  - M-6: IME は検索バー開閉時のみ `set_ime_allowed`。`Ime::Preedit` を下線付きで検索バーに表示し、`Commit` で確定、`Enabled/Disabled` を状態管理。`set_ime_cursor_area` を検索欄に設定。ズームは `logical_key`（`+`/`=`/`-`/`_`/`0`）とテンキー物理キーを併用（JIS の Shift+`;` でも動作）。
+  - M-7: 非アクティブタブの `Renderer::clear_snapshot()` をタブ切替時に実行。`Fonts::tick_frame` が 600 フレームで SwashCache をクリアし、ズーム変更時も即クリア（Phase 5 で詳細調整する TODO 付き）。`Fragment.text` は C-2 で行ローカル済みであることを確認。
+  - M-8: `TreeState` の空ルートを明示的に設定、Windows パス比較用 `path_key`/`paths_equal`/`path_starts_with` を core に追加、シンボリックリンク先ディレクトリを展開可能に、`sort_by_cached_key` 化、`refresh_dir` API を追加。
+  - Minor: ズームアンカーを新ビューポート/本文高さで計算、タブ `×` サイズのズーム追従、現在の検索一致を `theme.search_highlight_current` で強調、`Ctrl+F` 再押下で現在位置維持、リロードの 80ms デバウンス＋重複排除＋閉鎖タブスキップ＋watch 失敗ディレクトリ非登録、`theme.quote_text` 適用、`TreeRow::depth` doc 修正 / `row_index_at` の NaN ガード。
+  - テスト **104 件 → 119 件**（core 68 / render 41 / app 7 / 他 3）。`build / test / clippy -D warnings / fmt` クリーン。起動計測は最終ウォーム 3 回でテキスト初回 46.2〜65.2ms / RAM 26.0MB。`qmdv fixtures/sample.md` の 3 秒生存を確認。
 
 ## 次に着手すべきタスク（優先順）
 
@@ -89,8 +100,11 @@
 | 2026-12-01 | 44.52 | 82.96 | 26.06 | fixtures/sample.md | Phase 2.5a 最終ウォーム 1/3 |
 | 2026-12-01 | 31.32 | 56.32 | 26.02 | fixtures/sample.md | Phase 2.5a 最終ウォーム 2/3 |
 | 2026-12-01 | 30.60 | 60.81 | 26.02 | fixtures/sample.md | Phase 2.5a 最終ウォーム 3/3 |
+| 2026-12-01 | 36.39 | 61.88 | 26.06 | fixtures/sample.md | Phase 2.5b 最終ウォーム 1/3 |
+| 2026-12-01 | 42.41 | 65.19 | 26.05 | fixtures/sample.md | Phase 2.5b 最終ウォーム 2/3 |
+| 2026-12-01 | 24.30 | 46.16 | 26.04 | fixtures/sample.md | Phase 2.5b 最終ウォーム 3/3 |
 
-- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 2.5a 最終ウォーム: テキスト 56.3〜83.0ms、RAM 26.0MB）。release ビルド直後のコールド実行では 91.4 / 119.0 / 57.9ms とフォント DB スキャン起因のブレが出た（Phase 2a/2b と同様の環境要因）。
+- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 2.5b 最終ウォーム: テキスト 46.2〜65.2ms、RAM 26.0MB）。release ビルド直後のコールド実行では 91.4 / 119.0 / 57.9ms とフォント DB スキャン起因のブレが出た（Phase 2a/2b と同様の環境要因）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
 
 ## 設計上の決定事項
@@ -99,18 +113,18 @@
 - メモリ予算: 合計 ≦ 45MB 目標（上限 50MB）。画像/数式/Mermaid キャッシュは共通 LRU 上限 10MB。
 - モデル運用: 実装は **`opencode-go/deepseek-v4.1-flash` のみ**、レビューのみ `google/gemini-4-neon`。**`opencode-go/deepseek-v4-pro` は使用禁止**。※ Phase 1 の実装サブエージェントのみ本ルール確定前に Pro で起動済み。
 - タブ/ウィンドウ状態: 論理状態は `qmdv-core::tabs::TabSet`（ウィンドウ非依存・ヘッドレステスト可能）。`qmdv-app` は `WindowId -> WindowState` のマップを持ち、`WindowState` が `TabSet` とタブ別 `Renderer` を所有する。`Fonts` は `App` が 1 つだけ持ち全ウィンドウへ借用渡しする。
-- 自動リロード: `notify::RecommendedWatcher` を 1 本だけ生成し、開いているファイルの親ディレクトリ（非再帰）を監視。イベントは `EventLoopProxy<UserEvent>` で UI スレッドへ送り、ハッシュ比較で無変更を無視。編集ソフトの一時ファイルリネーム対策として 250ms 間隔で最大 2 回再読込をリトライ。`ControlFlow::WaitUntil` はリトライ待ちにのみ使用。
+- 自動リロード: `notify::RecommendedWatcher` を 1 本だけ生成し、開いているファイルの親ディレクトリ（非再帰）を監視。イベントは `EventLoopProxy<UserEvent>` で UI スレッドへ送り、同一パスのイベントを 80ms デバウンスしてから再読込。ハッシュ比較で無変更を無視し、編集ソフトの一時ファイルリネーム対策として 250ms 間隔で最大 2 回リトライ。`ControlFlow::WaitUntil` は再読込待ちにのみ使用。読み込み成功時はアクティブファイルの親ディレクトリを再走査してツリーへ反映する。
 - タブバー UI: 幾何計算・ヒットテストは `qmdv-render::tabs`（フォント不要）、描画は `draw_tab_bar` が文書と同じグリフキャッシュを使用。本文は `Renderer::render_in(origin, clip)` でタブバー下に描画し、背景は描画側で全ピクセルを塗ってからタブバーを上書きする。
 - ディレクトリツリー: 論理状態は `qmdv-core::tree::TreeState`（遅延 `read_dir`・展開集合・選択・フラット行列）。描画は `qmdv-render::sidebar`。サイドバー幅は `WindowState` が保持し、150px〜ウィンドウ幅 60% にクランプ。スプリッタは 4px のドラッグ領域。
-- 検索: `qmdv-core::search` の `TextIndex`（表示テキスト投影＋トップレベルブロック span）と `SearchState` をウィンドウごとに保持。検索バーは本文下部オーバーレイで、開いている間は本文の高さを減らす。一致ハイライトは各 `Fragment.text` を再検索して描画するため、レイアウト済み断片と常に一致する。次/前移動は一致オフセット→トップレベルブロック→`Renderer::block_top` でスクロール。
-- 選択: 選択位置は「表示行 index / fragment index / byte」。`Renderer` が直近レイアウトの `LayoutSnapshot` を保持し、`Glyph.byte` / `byte_end` と `Fragment.byte_range` からヒットテスト・テキスト抽出を行う。選択・検索ハイライトは `render_in_marked` でグリフ下にアルファブレンド。コピーは `arboard`。
+- 検索: `qmdv-core::search` の `TextIndex`（表示テキスト投影＋トップレベルブロック span）と `SearchState` をウィンドウごとに保持するが、`TextIndex` は検索バーが開いている間 / `F3` 実行時のみ構築し、閉じた時・タブ切替時・リロード時には解放する（`Option<TextIndex>`）。検索バーは本文下部オーバーレイで、開いている間は本文の高さを減らす。一致ハイライトは各 `Fragment.text` を再検索して描画し、現在の一致だけ `Line.block` と投影行テキストから特定して別色で描く。次/前移動は一致オフセット→トップレベルブロック→`Renderer::block_top` でスクロール。IME は検索バー開閉時のみ有効。
+- 選択: 選択位置は「表示行 index / fragment index / byte」。`Renderer` が直近レイアウトの `LayoutSnapshot` を保持し、`Glyph.byte` / `byte_end` と `Fragment.byte_range` からヒットテスト・テキスト抽出を行う。選択・検索ハイライトは `render_in_marked` でグリフ下にアルファブレンド。コピーは `arboard`（X11/Wayland の所有権維持のため `App` がハンドルを保持）。
 - テーマ / ズーム: 各 `WindowState` が `Theme`・`dark`・`manual_theme`・`zoom` を保持。初回は `Window::theme()`、以後 `WindowEvent::ThemeChanged` に追従（手動切替後は追従停止）。テーマ/ズーム変更時は全 Renderer を reset し、ズームは `theme.base_font_size` に掛けて `LayoutKey` 経由で高さキャッシュを自動無効化。スクロールは文書中央の比率でアンカー補正。
 
 ## 既知の課題・ブロッカー
 
 - テーブルは MVP では「セルを `|` で連結したテキスト」として簡易表示（整列表示は Phase 3。ヘッダ/ボディは AST 上で分離済み）。
 - フォント走査は初回フレーム後に遅延する。`--bench-startup` は「背景初回フレーム」と「テキスト初回描画」を両方計測する。計測ウィンドウは OS の `RedrawRequested` 都合で可視（2 フレームで自動終了）。
-- 引用内テキスト色は本文と同色（引用バーのみ描画）。muted 色は Phase 2 のテーマ対応で。
+- 引用内テキスト色は Phase 2.5b で `theme.quote_text` に対応済み（リンク・インラインコード色は維持）。
 - DPI スケーリングは論理解像度で描画→ニアレスト拡大。サブピクセル精度のネイティブスケール描画は Phase 5。
 - インラインコードの背景ボックス・画像・数式・Mermaid・フットノートは未対応（Phase 3/4）。インライン HTML はテキストとして保持・表示。
 - **Phase 2a の既知 TODO**:
@@ -164,7 +178,7 @@
 - `AlertKind`: 種別ごとの色・アイコンは未適用（現在は通常引用と同じ描画）。
 - `Heading::slug`: 重複スラグの連番付与（`-1` など）は未実装。
 - `Fragment.byte_range`: Phase 2b で選択・検索ハイライトに接続済み。
-- 引用内テキスト色 `theme.quote_text` は未使用（本文色のまま）。
+- 引用内テキスト色 `theme.quote_text` は Phase 2.5b で適用済み。
 
 ### Phase 2 レビュー（2026-12-01, google/gemini-4-neon）→ **Phase 2.5a で Critical 4 件対応済み**
 
@@ -174,5 +188,28 @@
 3. ✅ `find_matches` の毎回全文小文字化・マッピング確保を解消。`TextIndex` 構築時に folded ＋（必要な場合のみ）`Vec<u32>` マッピングを保持。ASCII / 同一長 fold はマッピング生成を省略。`SearchQuery` の folded を `SearchState` と `Highlights` で再利用し、`draw_highlights` は可視 fragment のみ検索。5MB ASCII の保持 0 バイト・日本語/`İ` の一致位置テストを追加。
 4. ✅ Windows の `\\?\` 不一致。`normalize_path_key`（`\\?\`/`\\?\UNC\` 除去・`\` 統一・ASCII 小文字化）を導入し、`same_path` はキー比較を優先。監視イベントは `open_path_keys` で即時フィルタし、`canonicalize` はフォールバックのみ。エラータブの親ディレクトリも監視対象に含め、再選択時に再読込→エラー解除。正規化キーのユニットテストを追加。
 
-**Major / Minor**
-- 未対応（Phase 2.5b で扱う）。
+**Major（すべて ✅ 対応）**
+1. ✅ Linux でコピー内容が直後に消える問題。`App::clipboard` に `arboard::Clipboard` を遅延初期化して保持。初期化/書き込み失敗はログのみ。
+2. ✅ 検索インデックスの残留。`SearchUi.index` を `Option` 化し、バーを閉じた時・タブ切替/閉鎖時・アクティブタブのリロード時に解放。`F3`/`Shift+F3` はクエリ非空ならアクティブタブのインデックスを遅延再構築して移動する。`SearchState::invalidate` を追加。
+3. ✅ 非アクティブタブの自動リロードがアクティブタブへ影響。`apply_reload` の `active_changed` を分離し、選択解除・検索更新はアクティブタブ更新時のみ実行。
+4. ✅ リサイズ / スプリッタ / DPI / フォーカス喪失時の不整合。本文幅・DPI・ズーム変更で `clear_selection`、`ScaleFactorChanged` で `clamp_tree_scroll`、`Focused(false)` と `open_dialog` でドラッグ/修飾キーをリセット。
+5. ✅ サイドバーの深い階層のはみ出しと全行複製。アイコン/テキストのクリップをサイドバー矩形と行矩形の交差にクランプし、`redraw` は `sidebar.rows()` を借用（`to_vec` 撤去）。
+6. ✅ IME / JIS キーボード。IME は検索バー開閉時のみ有効化、Preedit を下線付き表示・Commit で確定・Enabled/Disabled 管理、`set_ime_cursor_area` を検索欄に設定。ズームは `logical_key` とテンキー物理キーを併用。
+7. ✅ メモリ増大。`Fragment.text` は C-2 で行ローカル済み。非アクティブタブの snapshot を `clear_snapshot` で解放。SwashCache は 600 フレームでクリア＋ズーム変更時に即クリア（Phase 5 で調整する TODO）。
+8. ✅ `TreeState` の境界条件。空ルートの明示設定、`path_key`/`paths_equal`/`path_starts_with` による Windows 比較、symlink 先ディレクトリ判定、`sort_by_cached_key`、`refresh_dir` API（自動リロード時にアクティブファイルの親を再走査）。
+
+**Minor（対応）**
+1. ✅ `set_zoom` はズーム後の本文高さ・ビューポート高さでアンカー計算（`zoom_anchor`、テスト付き）。
+2. ✅ タブバーの `×` (`close_size`) をフォント倍率に追従。
+3. ✅ 現在の検索一致を `theme.search_highlight_current` で強調（`Highlights.current`、`Line.block` を使用）。
+4. ✅ `Ctrl+F` 再押下時は現在の一致位置を保持（バーが開いていれば再構築しない）。
+5. ✅ 自動リロード: 80ms デバウンス、同一パス重複排除、閉鎖タブの読込スキップ、watch 失敗ディレクトリを `dirs` に登録しない。
+6. ✅ `theme.quote_text` を `layout_quote` に適用（リンク/コード色は維持）。
+7. ✅ `TreeRow::depth` doc 修正、`row_index_at` の NaN/∞ ガード、本ファイルの `notify 8` → `notify 9` 修正。
+8. ✅ テスト追加: サイドバークリップ、ツリー空ルート/symlink/パス比較、検索ライフサイクル（タブ切替後の F3・Ctrl+F 再押下）、IME Preedit/Commit 状態、ズームアンカー、現在一致の行マッピング。
+
+**残 TODO（Phase 3 以降）**
+- ソフトラップ位置への実改行挿入（コピー時の折返し改行制御）は設計変更が必要なため未対応。
+- 現在一致ハイライトは「トップレベルブロック内の投影行」に対して行う近似。ネストリスト等で投影テキストと表示断片がずれる場合は複数行にまたがる一致の強調が不完全になり得る。
+- `SwashCache` はフレーム数ベースのクリアのみ。エントリ/バイト上限付き LRU は Phase 5。
+- ツリーのファイル追加/削除は「アクティブファイルの親ディレクトリ再走査」のみ。全ツリーの自動監視は Phase 5。

@@ -66,6 +66,7 @@ impl TabBarStyle {
         Self {
             height: base.height * scale,
             font_size: base.font_size * scale,
+            close_size: base.close_size * scale,
             ..base
         }
     }
@@ -310,6 +311,19 @@ mod tests {
             .enumerate()
             .map(|(i, t)| TabBarItem::new(*t, i == 0))
             .collect()
+    }
+
+    #[test]
+    fn close_button_scales_with_the_zoom_level() {
+        let mut theme = Theme::light();
+        let normal = TabBarStyle::from_theme(&theme);
+        theme.base_font_size *= 1.5;
+        let zoomed = TabBarStyle::from_theme(&theme);
+        assert!(zoomed.close_size > normal.close_size);
+        assert!(
+            (zoomed.close_size / zoomed.font_size - normal.close_size / normal.font_size).abs()
+                < 0.001
+        );
     }
 
     #[test]
