@@ -12,4 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 qmdv-core.workspace = true
-qmdv-render.workspace = true
+# Phase 1 で使用開始:
+# qmdv-render.workspace = true
