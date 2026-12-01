@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use qmdv_core::lines::LineSource;
+use qmdv_core::links::{classify_link, LinkTarget};
 use qmdv_core::search::{text_index, SearchState, TextIndex};
 use qmdv_core::tabs::{TabId, TabKind, TabSet};
 use qmdv_core::tree::TreeState;
 use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_FULL_FILE_BYTES};
 use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
-use qmdv_render::sidebar::{draw_sidebar, SidebarStyle};
+use qmdv_render::sidebar::{draw_outline, draw_sidebar, outline_row_at, OutlineRow, SidebarStyle};
 use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
 use qmdv_render::{
     fill_area, CodeFrame, Fonts, Frame, Highlights, Rect, Renderer, Selection, Theme, TAB_WIDTH,
@@ -30,7 +31,7 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Theme as WindowTheme, Window, WindowId};
+use winit::window::{CursorIcon, Theme as WindowTheme, Window, WindowId};
 
 const USAGE: &str = "usage: qmdv <file> [--bench-startup <file>]";
 const INITIAL_WIDTH: f64 = 1000.0;
@@ -44,6 +45,13 @@ const ZOOM_MAX: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.1;
 /// Coalesce a burst of watcher events for the same file.
 const RELOAD_DEBOUNCE_MS: u64 = 80;
+
+/// What the sidebar lists: the directory tree or the active document outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarMode {
+    Tree,
+    Outline,
+}
 
 /// A prepared highlight job coming back from a worker thread.
 #[derive(Debug)]
@@ -372,9 +380,12 @@ struct WindowState {
 
     // Directory sidebar.
     sidebar: TreeState,
+    sidebar_mode: SidebarMode,
     sidebar_width: f32,
     tree_scroll: f32,
     splitter_drag: bool,
+    /// The pointer is over a link (cursor icon state, avoids re-setting it).
+    hover_link: bool,
 
     // Search.
     search: SearchUi,
@@ -439,9 +450,11 @@ impl WindowState {
             cursor: (0.0, 0.0),
             modifiers: ModifiersState::default(),
             sidebar,
+            sidebar_mode: SidebarMode::Tree,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             tree_scroll: 0.0,
             splitter_drag: false,
+            hover_link: false,
             search: SearchUi::default(),
             selection: None,
             whole_document_selected: false,
@@ -593,8 +606,110 @@ impl WindowState {
     }
 
     fn max_tree_scroll(&self) -> f32 {
-        (self.sidebar.content_height(self.sidebar_style.row_height) - self.sidebar_rect().height)
-            .max(0.0)
+        let height = match self.sidebar_mode {
+            SidebarMode::Tree => self.sidebar.content_height(self.sidebar_style.row_height),
+            SidebarMode::Outline => {
+                let rows = self
+                    .tabs
+                    .active()
+                    .filter(|tab| tab.kind == TabKind::Markdown)
+                    .map(|tab| tab.document.heading_count())
+                    .unwrap_or(0);
+                rows as f32 * self.sidebar_style.row_height
+            }
+        };
+        (height - self.sidebar_rect().height).max(0.0)
+    }
+
+    /// Switch the sidebar between the file tree and the document outline.
+    fn toggle_sidebar_mode(&mut self) {
+        self.sidebar_mode = match self.sidebar_mode {
+            SidebarMode::Tree => SidebarMode::Outline,
+            SidebarMode::Outline => SidebarMode::Tree,
+        };
+        self.tree_scroll = 0.0;
+    }
+
+    /// Outline rows for the active tab (empty for code/error tabs).
+    fn outline_rows(&self) -> Vec<OutlineRow> {
+        let Some(tab) = self.tabs.active() else {
+            return Vec::new();
+        };
+        if tab.kind != TabKind::Markdown {
+            return Vec::new();
+        }
+        tab.document
+            .outline()
+            .into_iter()
+            .map(|item| OutlineRow {
+                text: item.text,
+                depth: item.level.saturating_sub(1),
+                active: false,
+            })
+            .collect()
+    }
+
+    /// Top-level block of the outline row at window-space `y`.
+    fn outline_block_at(&self, y: f32) -> Option<usize> {
+        let tab = self.tabs.active()?;
+        if tab.kind != TabKind::Markdown {
+            return None;
+        }
+        let outline = tab.document.outline();
+        let index = outline_row_at(
+            y,
+            self.tab_bar_height(),
+            self.tree_scroll,
+            self.sidebar_style.row_height,
+            outline.len(),
+        )?;
+        outline.get(index).map(|item| item.block)
+    }
+
+    /// Scroll so that the top-level block `index` is visible near the top.
+    fn scroll_to_block(&mut self, index: usize) {
+        let Some(id) = self.tabs.active_id() else {
+            return;
+        };
+        let width = self.content_size().0;
+        let Some(tab) = self.tabs.tab(id) else {
+            return;
+        };
+        let Some(renderer) = self.renderers.get_mut(&id) else {
+            return;
+        };
+        let top = renderer.block_top(&tab.document, index, width, &self.theme);
+        if let Some(top) = top {
+            self.clear_selection();
+            if let Some(tab) = self.tabs.active_mut() {
+                tab.scroll_y = (top - 8.0).max(0.0);
+            }
+            self.clamp_scroll();
+        }
+    }
+
+    /// Scroll to an in-document anchor (`#slug` or a `#fn-N` footnote).
+    fn scroll_to_fragment(&mut self, fragment: &str) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        let target = if let Some(number) = fragment.strip_prefix("fn-") {
+            number
+                .parse::<usize>()
+                .ok()
+                .and_then(|number| tab.document.footnote_index(number))
+        } else {
+            tab.document.find_heading(fragment)
+        };
+        if let Some(index) = target {
+            self.scroll_to_block(index);
+        }
+    }
+
+    /// Link destination under a window-space point (logical pixels).
+    fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        let id = self.tabs.active_id()?;
+        self.renderers.get(&id)?.link_at(x, y)
     }
 
     fn clamp_tree_scroll(&mut self) {
@@ -1087,6 +1202,12 @@ impl WindowState {
         let search_rect = self.search_rect();
         let sidebar_selected = self.sidebar.selected().map(Path::to_path_buf);
         let tree_scroll = self.tree_scroll;
+        let sidebar_mode = self.sidebar_mode;
+        let outline_rows = if sidebar_mode == SidebarMode::Outline {
+            self.outline_rows()
+        } else {
+            Vec::new()
+        };
         let search_status = self.search.status();
         let search_text = self.search.query();
         let preedit = self.search.preedit.as_str();
@@ -1181,16 +1302,28 @@ impl WindowState {
                 splitter_rect.height,
                 self.theme.splitter,
             );
-            draw_sidebar(
-                fonts,
-                pixmap,
-                self.sidebar.rows(),
-                sidebar_selected.as_deref(),
-                tree_scroll,
-                sidebar_rect,
-                &self.theme,
-                self.sidebar_style,
-            );
+            match sidebar_mode {
+                SidebarMode::Tree => draw_sidebar(
+                    fonts,
+                    pixmap,
+                    self.sidebar.rows(),
+                    sidebar_selected.as_deref(),
+                    tree_scroll,
+                    sidebar_rect,
+                    &self.theme,
+                    self.sidebar_style,
+                ),
+                SidebarMode::Outline => draw_outline(
+                    fonts,
+                    pixmap,
+                    &outline_rows,
+                    tree_scroll,
+                    sidebar_rect,
+                    &self.theme,
+                    self.sidebar_style,
+                    "アウトラインなし",
+                ),
+            }
             if self.search.open {
                 draw_search_bar(
                     fonts,
@@ -1839,30 +1972,70 @@ impl App {
             return;
         }
 
-        let Some(state) = self.windows.get_mut(&window_id) else {
-            return;
-        };
-        let sidebar_width = state.clamped_sidebar_width();
-        if x < sidebar_width {
-            let path = state.sidebar_click(y);
-            state.request_redraw();
-            if let Some(path) = path {
-                self.open_tree_file(window_id, path);
-            }
-            return;
-        }
-        if x < sidebar_width + SPLITTER_WIDTH {
-            state.splitter_drag = true;
-            return;
-        }
-        if state.search.open {
-            let (_, height) = state.logical_size();
-            if y >= height - state.search_bar_height() {
+        let mut open_path = None;
+        let mut follow_link = None;
+        {
+            let Some(state) = self.windows.get_mut(&window_id) else {
                 return;
+            };
+            let sidebar_width = state.clamped_sidebar_width();
+            if x < sidebar_width {
+                match state.sidebar_mode {
+                    SidebarMode::Tree => {
+                        open_path = state.sidebar_click(y);
+                        state.request_redraw();
+                    }
+                    SidebarMode::Outline => {
+                        if let Some(block) = state.outline_block_at(y) {
+                            state.scroll_to_block(block);
+                            state.request_redraw();
+                        }
+                    }
+                }
+            } else if x < sidebar_width + SPLITTER_WIDTH {
+                state.splitter_drag = true;
+            } else if state.search.open && y >= state.logical_size().1 - state.search_bar_height() {
+                // The search bar consumes clicks inside its strip.
+            } else if let Some(url) = state.link_at(x, y) {
+                follow_link = Some(url);
+            } else {
+                state.begin_selection(x, y);
+                state.request_redraw();
             }
         }
-        state.begin_selection(x, y);
-        state.request_redraw();
+        if let Some(path) = open_path {
+            self.open_tree_file(window_id, path);
+        }
+        if let Some(url) = follow_link {
+            self.follow_link(window_id, url);
+        }
+    }
+
+    /// Act on a clicked Markdown link: anchor, relative file or external URL.
+    fn follow_link(&mut self, window_id: WindowId, url: String) {
+        let base = self
+            .windows
+            .get(&window_id)
+            .and_then(|state| state.tabs.active())
+            .and_then(|tab| tab.path.as_deref())
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        match classify_link(&url, &base) {
+            LinkTarget::Anchor(fragment) => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.scroll_to_fragment(&fragment);
+                    state.request_redraw();
+                }
+            }
+            LinkTarget::File(path) => self.open_path_in_window(window_id, path),
+            LinkTarget::External(url) => {
+                if let Err(e) = open::that(&url) {
+                    eprintln!("qmdv: failed to open {url}: {e}");
+                }
+            }
+            LinkTarget::None => {}
+        }
     }
 
     fn handle_key(
@@ -2065,6 +2238,13 @@ impl App {
                 self.new_window_for(event_loop, window_id);
             }
             KeyCode::KeyT => self.new_tab(window_id),
+            KeyCode::KeyO if modifiers.shift_key() => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.toggle_sidebar_mode();
+                    state.clamp_tree_scroll();
+                    state.request_redraw();
+                }
+            }
             KeyCode::KeyO => self.open_dialog(window_id),
             KeyCode::KeyW => self.close_active_tab(event_loop, window_id),
             KeyCode::KeyF => self.open_search(window_id),
@@ -2355,6 +2535,10 @@ impl ApplicationHandler<UserEvent> for App {
                     state.splitter_drag = false;
                     state.selecting = false;
                     state.modifiers = ModifiersState::default();
+                    if state.hover_link {
+                        state.hover_link = false;
+                        state.window.set_cursor(CursorIcon::Default);
+                    }
                     state.request_redraw();
                 }
             }
@@ -2380,6 +2564,21 @@ impl ApplicationHandler<UserEvent> for App {
                     } else if state.selecting {
                         state.update_selection(logical.0, logical.1);
                         state.request_redraw();
+                    } else {
+                        let rect = state.content_rect();
+                        let inside = logical.0 >= rect.x
+                            && logical.0 <= rect.x + rect.width
+                            && logical.1 >= rect.y
+                            && logical.1 <= rect.y + rect.height;
+                        let hovering = inside && state.link_at(logical.0, logical.1).is_some();
+                        if hovering != state.hover_link {
+                            state.hover_link = hovering;
+                            state.window.set_cursor(if hovering {
+                                CursorIcon::Pointer
+                            } else {
+                                CursorIcon::Default
+                            });
+                        }
                     }
                 }
             }

@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 3a（コード閲覧 + 遅延ロード型シンタックスハイライト）完了 → Phase 3b 待ち**
+- 現在フェーズ: **Phase 3b-1（GFM フル対応: テーブル・タスクリスト・脚注・Alerts・アンカー/リンク・TOC・インラインコード背景）完了 → Phase 3b-2（HTML/画像）待ち**
 
 ## 全体進捗チェックリスト
 
@@ -18,7 +18,8 @@
 - [x] Phase 2.5a: Phase 2 レビュー Critical 4 件の修正（ホイール符号・複数行バイト位置・検索メモリ・パス正規化）
 - [x] Phase 2.5b: Phase 2 レビュー Major 8 件 + 関連 Minor の修正
 - [x] Phase 3a: コード閲覧（ガター・折り返し・横スクロール）+ 遅延ロード型シンタックスハイライト
-- [ ] Phase 3b: GFM/HTML/画像の GitHub 互換フル対応（テーブル整列・Alerts・画像・脚注・アンカー等）
+- [x] Phase 3b-1: GFM フル対応（テーブル整列・タスクリスト・脚注・GitHub Alerts・見出しアンカー/リンク遷移・TOC アウトライン・インラインコード背景）
+- [ ] Phase 3b-2: HTML タグ表示の GitHub 互換化 + 画像の非同期デコード（共通 LRU 10MB）
 - [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
@@ -78,11 +79,23 @@
   - フィクスチャ: `fixtures/sample_code.rs`（395 行・日本語コメント）、`fixtures/large_code.rs`（1,407 行 / 36.5KB、`fixtures/generate_large_code.ps1` で再生成）。20,000 行の仮想スクロール回帰テストは `qmdv-render` 内で生成。
   - テスト **119 件 → 143 件**（core 74 / render 51 / highlight 9 / app 7 / 他 2）。`build / test / clippy -D warnings / fmt` クリーン。起動計測は sample.md 3 回でテキスト初回 82.0〜86.1ms / RAM 26.2MB、sample_code.rs 3 回で 53.0〜65.1ms / RAM 25.0MB。ハイライトロード後の定常 RAM は 40.0MB（sample_code）/ 38.6MB（2.34MB・40,000 行のチェックポイントモード）。
 
+- 2026-12-01: **Phase 3b-1 完了（GFM フル対応）**。
+  - `qmdv-core/doc.rs`: `Options::ENABLE_FOOTNOTES` を有効化。`Inline::FootnoteReference { name, number }`（参照順の連番）+ `Footnote` / `Document::footnotes` / `footnote_index()`。定義は文書末尾に「脚注」見出し + 番号付きリストとして自動追加（選択・検索・スクロールがそのまま効く）。見出し slug の重複連番（`-1`, `-2`）、`Document::outline()` / `heading_count()` / `find_heading()`、`AlertKind::label()/is_alert()` を追加。テーブルの `alignments` を描画で使用。
+  - `qmdv-core/links.rs`（新規）: `classify_link(url, base_dir) -> LinkTarget`（`Anchor` / `File` / `External` / `None`）。`%XX` デコード、`./`・`../` の正規化、Windows ドライブレター除外、`#fragment`/`?query` 除去。テスト 5 件。
+  - `qmdv-render/layout.rs`: `Line.decorations: Vec<Decoration>`（角丸対応の矩形）と `Fragment.link` を追加。**テーブル**: 実測自然幅 + 列ごと最小幅（ヘッダ・短い数値セルが折り返さない）で比例縮小する純関数 `table_column_widths` / `table_column_widths_min`、セル内インライン Markdown、列揃え（左/中央/右）、セル内折り返し、行高 = セル最大高、ヘッダ背景 + GitHub 風グリッド、セル単位の選択/検索。**タスクリスト**: `☑`/`☐` マーカー + theme 色（選択コピー対象外）。**Alerts**: 左バー + 淡色背景 + アイコン付きタイトル行、本文は通常色。**脚注参照**: Unicode 上付き数字 + リンク色（`#fn-N`）。**インラインコード**: 角丸背景。**リンク**: `Fragment.link` を共有 run に伝播。
+  - `qmdv-render/selection.rs`: `link_at(lines, x, y)`（純関数、リンク断片のヒットテスト）。`Renderer::link_at()` を追加。
+  - `qmdv-render/sidebar.rs`: `OutlineRow` / `draw_outline` / `outline_row_at`（見出しレベルでインデント、空なら「アウトラインなし」）。
+  - `qmdv-render/theme.rs`: `table_header_bg` / `table_border` / `inline_code_bg` / `inline_code_fg` / `task_checked` / `task_unchecked` / 5 種の alert 色（ライト/ダーク両方）+ `alert_color()` / `alert_bg()` / `table_pad_*()`。
+  - `qmdv-app`: `Ctrl+Shift+O` でサイドバーをツリー ⇔ アウトライン切替（ウィンドウ別）。アウトラインクリックで見出しへスクロール。本文リンククリックで `#slug`/`#fn-N` スクロール、相対パスを新規/既存タブで開く、`http(s)`/`mailto` は `open` クレートで OS ブラウザ。リンク上でカーソルを Pointer に変更。
+  - フィクスチャ `fixtures/sample3.md` を追加（整列違いテーブル・タスクリスト・脚注・5 種 Alerts・内部アンカー・相対リンク・インラインコード・日本語見出し）。
+  - テスト **143 件 → 168 件**（core 85 / render 65 / highlight 9 / app 7 / 他 2）。`build / test / clippy -D warnings / fmt` クリーン。最終ウォーム計測は sample.md 51.1〜79.4ms / 26.38MB、sample3.md 47.0〜47.9ms / 26.72MB。`qmdv fixtures/sample3.md` の 4 秒生存と定常 27.8MB を確認。
+
 ## 次に着手すべきタスク（優先順）
 
-1. **Phase 3b: GFM/HTML/画像の GitHub 互換フル対応**（担当: `general` + Flash）
-   - 2b の `Fragment.byte_range` / `Glyph.byte` / `selection` 基盤と、3a のコード行レイアウトを流用できる。
-   - テーブル整列描画（`BlockKind::Table` の `alignments` は取得済み）、インラインコード背景、画像読み込み（非同期＋共通 LRU 10MB）、HTML 表示、脚注、見出しアンカー/スラグ重複連番、Alerts の色・アイコンを実装する。
+1. **Phase 3b-2: HTML タグ表示の GitHub 互換化 + 画像の非同期デコード**（担当: `general` + Flash）
+   - 3b-1 の `Decoration` / `Fragment.link` / リンク遷移基盤、2b の `Fragment.byte_range` / `selection` を流用できる。
+   - 画像: 非同期読み込み + 共通 LRU 10MB（バイト数ベース）、初回描画後にデコード、`Inline::Image` の alt 表示を画像に置換。壊れた画像は alt + 枠。
+   - HTML: インライン/ブロック HTML の安全な簡易レンダリング（許可タグのみ、テキスト保持）。`BlockKind::RawHtml` / `Inline::RawHtml` を拡張する。
 2. Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 3. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
@@ -117,8 +130,11 @@
 | 2026-12-01 | — | — | 40.03 (WS) / 24.04 (Private) | fixtures/sample_code.rs | 起動 4 秒後・ハイライトロード後 |
 | 2026-12-01 | — | — | 38.7 → 38.7 (WS) | 2.34MB / 40,000 行（一時生成） | 2MB 超チェックポイントモード。PageDown 25 回スクロール前後で RAM 増加なし |
 | 2026-12-01 | — | — | 39.30 (WS) / 23.57 (Private) | fixtures/large_code.rs | 1,407 行・起動 4 秒後 |
+| 2026-12-01 | 27.20〜44.32 | 51.05〜79.36 | 26.30〜26.38 | fixtures/sample.md | Phase 3b-1 最終ウォーム 3 回（レンジ） |
+| 2026-12-01 | 24.07〜24.75 | 47.01〜47.91 | 26.68〜26.72 | fixtures/sample3.md | Phase 3b-1 最終ウォーム 3 回（テーブル/Alerts/脚注含む） |
+| 2026-12-01 | — | — | 27.82 (WS) | fixtures/sample3.md | 起動 4 秒後（ハイライトロード後） |
 
-- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3a 最終ウォーム: sample.md 82.0〜86.1ms / 26.2MB、sample_code.rs 53.0〜65.1ms / 25.0MB）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動してハイライトをロードした定常状態でも WS 38.6〜40.0MB（上限 50MB 内）。release ビルド直後のコールド実行ではフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因）。
+- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3b-1 最終ウォーム: sample.md 51.1〜79.4ms / 26.38MB、sample3.md 47.0〜47.9ms / 26.72MB）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動してハイライトをロードした定常状態でも WS 38.6〜40.0MB（コード）/ 27.8MB（sample3.md）、上限 50MB 内。release ビルド直後のコールド実行ではフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因。3b-1 ビルド直後は最大 120ms を観測、数回のウォーム後は 47〜79ms）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
 
 ## 設計上の決定事項
@@ -135,17 +151,25 @@
 - テーマ / ズーム: 各 `WindowState` が `Theme`・`dark`・`manual_theme`・`zoom` を保持。初回は `Window::theme()`、以後 `WindowEvent::ThemeChanged` に追従（手動切替後は追従停止）。テーマ/ズーム変更時は全 Renderer を reset し、ズームは `theme.base_font_size` に掛けて `LayoutKey` 経由で高さキャッシュを自動無効化。スクロールは文書中央の比率でアンカー補正。
 - シンタックスハイライト（Phase 3a）: `qmdv-highlight` が `syntect` の SyntaxSet/ThemeSet を `OnceLock` で遅延ロード。起動パスには載せず、最初のテキストフレーム後にワーカースレッドでウォームアップする。コードタブのジョブは (WindowId, TabId, content_hash, path) で照合し、古い結果は破棄。RAM 上限: 2MiB 以下は全行 span、2MiB 超は 100 行ごとの ParseState/HighlightState チェックポイントのみ保持して可視範囲をオンデマンド計算、16MiB 超はプレーン表示。Markdown コードブロックは 256KiB 以下なら全行 span、2MiB 以下ならチェックポイント、超はプレーン。
 - コードビュー（Phase 3a）: `qmdv-render::code` が `LineSource` の可視行だけを `cosmic-text` でシェイプする。行高は幅・折り返し・フォントごとに `CodeMetrics` へキャッシュし、20000 行でも可視 80 行未満のシェイプで済む。行番号ガターは本文と別描画で固定（水平スクロールの影響を受けない）。`Fragment.text` / `Glyph.byte` はタブ展開後の論理行ローカル座標に統一し、選択・検索・コピーを既存基盤で処理する（タブはスペースとしてコピーされる）。折り返しは `Wrap::Glyph`、オフ時は `Wrap::None` + タブ別の水平オフセット。
+- GFM 拡張（Phase 3b-1）: テーブルはセルごとに `Line` を持たせ、`Fragment`/`Glyph` のバイト位置をセル内テキストとして既存の選択・検索基盤にそのまま載せる。背景・罫線・角丸は `Line.decorations`（document X、line 相対 Y）としてレイアウトが生成し、draw がグリフより先に塗る。列幅は「実測自然幅 + 列ごと最小幅」の純関数で決め、収まらなければ比例縮小 → セル内折り返し。脚注は AST で参照番号を参照順に確定し、定義を文書末尾の番号付きリストとして自動挿入する（レイアウト・検索・選択の特別扱いを不要にするため）。Alerts は背景 + 左バー + タイトル行で表現し、本文色は変えない。リンクは `Fragment.link` に URL を伝播し、`qmdv-core::links::classify_link` がアンカー / 相対ファイル / 外部 URL を純粋に分類、app がスクロール・タブオープン・`open` クレートへ振り分ける。
 
 ## 既知の課題・ブロッカー
 
-- **Phase 3b への引継ぎ**: テーブル整列描画、インラインコード背景、画像（非同期＋共通 LRU 10MB）、HTML 表示、脚注、見出しアンカー遷移（重複スラグの連番）、Alert 種別ごとの色/アイコンが未対応。`BlockKind::Table` の `alignments`、`AlertKind`、`Heading::slug` は AST に取得済み。
+- **Phase 3b-2 への引継ぎ**: 画像（非同期デコード + 共通 LRU 10MB）と HTML タグ表示が未対応。3b-1 でテーブル整列/セル内 Markdown・タスクリスト・脚注・Alerts・見出しアンカー/リンク遷移・TOC アウトライン・インラインコード背景は実装済み。
+- **Phase 3b-1 の既知 TODO**:
+  - テーブルは可視ブロック内の全行を毎フレーム整形する（行単位の仮想化なし）。巨大テーブルは Phase 5 で行高キャッシュ + 行仮想化を検討。自然幅の測定でもう一度セルを整形するため、可視テーブルはセル数×2 回のシェイプになる。
+  - アウトラインは `Ctrl+Shift+O` 表示中に毎フレーム `Document::outline()` を再構築する。数百見出し級では許容範囲だが、Phase 5 でタブ単位キャッシュ候補。アクティブ見出しの強調は未実装。
+  - リンクのホバー色変更は未実装（カーソルの Pointer 変化のみ）。リンククリックはマウス押下時。
+  - 脚注参照は Unicode 上付き数字で描画するため、検索投影テキスト（`1`）と表示断片（`¹`）が一致しない。脚注参照のコピーも上付き数字になる。
+  - アンカー/脚注へのスクロールは `Renderer::block_top` の推定高さを使うため、未測定ブロックが多い巨大文書では着地点が数行ずれることがある。
+  - タスクリストの `☑`/`☐` は OS のフォント（カラー絵文字）に依存する環境があり、その場合はテーマ色ではなくフォント内蔵色で描画される（レイアウト・コピー対象外の挙動は不変）。
 - Phase 3a のコードビュー: 16MiB 超のファイルはハイライト無効（プレーン）。折り返し時の検索結果スクロールは行高推定ベースで近似。コードの折り返し位置ではバイトオフセットが行ローカル表示座標のため、タブはコピー時にスペース展開される。コードタブの現在一致強調はタブ展開や折り返しがある行で部分的にしか出ないことがある（全一致ハイライトは表示断片単位で動作）。`Alt+Z` はコードタブのみ有効。横スクロール量は Shift+ホイール/Shift+矢印の固定ステップ。
 - Markdown コードブロックのハイライトジョブは、ウォームアップ完了後に最初に可視になった時点で UI スレッド上に構築する（256KiB 以下は全行 span。巨大ブロックはチェックポイント作成分だけ一度コストがかかる）。
-- テーブルは MVP では「セルを `|` で連結したテキスト」として簡易表示（整列表示は Phase 3b。ヘッダ/ボディは AST 上で分離済み）。
+- テーブルは Phase 3b-1 で整列描画に置き換え済み（旧 MVP の `|` 連結表示は廃止）。
 - フォント走査は初回フレーム後に遅延する。`--bench-startup` は「背景初回フレーム」と「テキスト初回描画」を両方計測する。計測ウィンドウは OS の `RedrawRequested` 都合で可視（2 フレームで自動終了）。
-- 引用内テキスト色は Phase 2.5b で `theme.quote_text` に対応済み（リンク・インラインコード色は維持）。
+- 引用内テキスト色は Phase 2.5b で `theme.quote_text` に対応済み（リンク・インラインコード色は維持）。Alerts は本文を通常色のまま、左バーと淡色背景で区別する。
 - DPI スケーリングは論理解像度で描画→ニアレスト拡大。サブピクセル精度のネイティブスケール描画は Phase 5。
-- インラインコードの背景ボックス・画像・数式・Mermaid・フットノートは未対応（Phase 3/4）。インライン HTML はテキストとして保持・表示。
+- インラインコード背景は Phase 3b-1 で対応済み。画像・数式・Mermaid・HTML タグの解釈は未対応（Phase 3b-2 / 4）。インライン HTML はテキストとして保持・表示。
 - **Phase 2a の既知 TODO**:
   - タブのドラッグ＆ドロップによる切り離し（別ウィンドウ化）・ウィンドウ間のタブ移動は未実装。`Ctrl+Shift+N` がアクティブファイルを新ウィンドウで開き直す代替（Phase 5）。
   - `notify` が利用できない環境では自動リロードが無効（mtime ポーリングへのフォールバックは未実装）。watcher 生成失敗は stderr にログ出力。

@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Wrap};
-use qmdv_core::doc::{Block, BlockKind, Document, Inline};
+use qmdv_core::doc::{AlertKind, Align, Block, BlockKind, Document, Inline};
 use qmdv_core::lines::LineSource;
 use qmdv_highlight::{HighlightJob, Highlighter};
 
@@ -75,7 +75,47 @@ pub struct Fragment {
     /// `0..text.len()`).
     pub byte_range: Range<usize>,
     pub style: TextStyle,
+    /// Destination URL when this fragment belongs to a Markdown link.
+    pub link: Option<String>,
     pub glyphs: Vec<Glyph>,
+}
+
+/// A painted rectangle attached to a line (table cells / grid, inline code
+/// backgrounds). `x` is in document coordinates, `y` is relative to
+/// [`Line::y`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Decoration {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub color: Color,
+    /// Corner radius for rounded fills (0 for plain rectangles / grid lines).
+    pub radius: f32,
+}
+
+impl Decoration {
+    pub fn fill(x: f32, y: f32, w: f32, h: f32, color: Color) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            color,
+            radius: 0.0,
+        }
+    }
+
+    pub fn rounded(x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            color,
+            radius,
+        }
+    }
 }
 
 /// A list-marker (bullet / number / checkbox) attached to the first visual
@@ -115,12 +155,15 @@ pub struct Line {
     /// Draw a horizontal rule through this line.
     pub rule: bool,
     pub marker: Option<Marker>,
+    /// Table grid/cell fills and inline-code backgrounds drawn under the text.
+    pub decorations: Vec<Decoration>,
 }
 
 /// An internal styled text run (post-flatten).
 struct Run {
     text: String,
     style: TextStyle,
+    link: Option<String>,
 }
 
 /// Layout parameters that invalidate cached measurements when they change.
@@ -491,7 +534,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             start,
             items,
         } => layout_list(ctx, *ordered, *start, items, area, out),
-        BlockKind::Quote { blocks, .. } => layout_quote(ctx, blocks, area, out),
+        BlockKind::Quote { kind, blocks } => layout_quote(ctx, *kind, blocks, area, out),
         BlockKind::CodeBlock { text, lang } => layout_code_block(ctx, text, lang, area, out),
         BlockKind::Rule => {
             let height = ctx.theme.line_height_for(ctx.theme.base_font_size);
@@ -507,6 +550,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                     left_bars: Vec::new(),
                     rule: true,
                     marker: None,
+                    decorations: Vec::new(),
                 },
                 &ctx.y_range,
             );
@@ -522,34 +566,13 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             },
             out,
         ),
-        BlockKind::Table { header, rows, .. } => {
-            // MVP: render table rows as pipe-separated text (alignment in Phase 3).
-            let text = header
-                .iter()
-                .chain(rows.iter())
-                .map(|row| table_row_text(row))
-                .collect::<Vec<_>>()
-                .join("\n");
-            shape_plain_text(
-                ctx,
-                &text,
-                area,
-                TextSpec {
-                    font_size: ctx.theme.base_font_size,
-                    color: ctx.theme.text,
-                },
-                out,
-            )
-        }
+        BlockKind::Table {
+            alignments,
+            header,
+            rows,
+        } => layout_table(ctx, alignments, header, rows, area, out),
     };
     content + ctx.theme.block_gap
-}
-
-fn table_row_text(row: &[Vec<Inline>]) -> String {
-    row.iter()
-        .map(|cell| inline_text(cell))
-        .collect::<Vec<_>>()
-        .join(" | ")
 }
 
 /// Layout a list, virtualizing across items using height estimates.
@@ -593,6 +616,11 @@ fn layout_list(
             .get(before)
             .is_some_and(|line| (line.y - cur_y).abs() < 0.5);
         if first_is_item_start {
+            let marker_color = match item.checked {
+                Some(true) => ctx.theme.task_checked,
+                Some(false) => ctx.theme.task_unchecked,
+                None => ctx.theme.marker,
+            };
             let marker = Marker {
                 text: marker_text.clone(),
                 x: area.x,
@@ -603,7 +631,7 @@ fn layout_list(
                     cur_y,
                     TextSpec {
                         font_size: ctx.theme.base_font_size,
-                        color: ctx.theme.marker,
+                        color: marker_color,
                     },
                 ),
             };
@@ -617,32 +645,93 @@ fn layout_list(
     cur_y - area.y
 }
 
-/// Layout a block quote, virtualizing across inner blocks.
-fn layout_quote(ctx: &mut Ctx, blocks: &[Block], area: Area, out: &mut Vec<Line>) -> f32 {
+/// Layout a block quote / GitHub alert, virtualizing across inner blocks.
+fn layout_quote(
+    ctx: &mut Ctx,
+    kind: AlertKind,
+    blocks: &[Block],
+    area: Area,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let alert = kind.is_alert();
     let inner_x = area.x + INDENT_STEP;
     let inner_width = (area.width - INDENT_STEP).max(1.0);
     let before = out.len();
+    let mut content_y = area.y;
+
+    if alert {
+        let color = ctx.theme.alert_color(kind);
+        let mut runs = Vec::new();
+        push_run(
+            &mut runs,
+            alert_icon(kind),
+            TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            },
+            None,
+        );
+        push_run(&mut runs, "  ", TextStyle::default(), None);
+        push_run(
+            &mut runs,
+            kind.label(),
+            TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            },
+            None,
+        );
+        let font_size = ctx.theme.base_font_size;
+        content_y += shape_runs(
+            ctx,
+            &runs,
+            Area {
+                x: inner_x,
+                y: content_y,
+                width: inner_width,
+            },
+            TextSpec { font_size, color },
+            out,
+        );
+    }
+
     let h = layout_blocks(
         ctx,
         blocks,
         Area {
             x: inner_x,
-            y: area.y,
+            y: content_y,
             width: inner_width,
         },
         out,
     );
+
     let bar = LeftBar {
-        x: (area.x + 8.0).max(0.0),
+        x: if alert {
+            area.x.max(0.0)
+        } else {
+            (area.x + 8.0).max(0.0)
+        },
         thickness: 4.0,
-        color: ctx.theme.quote_bar,
+        color: ctx.theme.alert_color(kind),
     };
     // Muted quote text: recolor normal prose/headings/markers, but keep the
-    // distinct link and inline-code colors readable inside quotes.
+    // distinct link and inline-code colors readable inside quotes. Alerts use
+    // the normal text color and only tint the background.
     let quote_text = ctx.theme.quote_text;
     let body = [ctx.theme.text, ctx.theme.heading, ctx.theme.marker];
+    let alert_bg = alert.then(|| ctx.theme.alert_bg(kind));
     for line in &mut out[before..] {
         line.left_bars.push(bar);
+        if let Some(bg) = alert_bg {
+            line.decorations.insert(
+                0,
+                Decoration::fill(area.x, 0.0, area.width, line.height, bg),
+            );
+        }
+        if alert {
+            continue;
+        }
         for fragment in &mut line.fragments {
             for glyph in &mut fragment.glyphs {
                 if body.contains(&glyph.color) {
@@ -658,7 +747,330 @@ fn layout_quote(ctx: &mut Ctx, blocks: &[Block], area: Area, out: &mut Vec<Line>
             }
         }
     }
-    h
+    content_y - area.y + h
+}
+
+fn alert_icon(kind: AlertKind) -> &'static str {
+    match kind {
+        AlertKind::Plain | AlertKind::Note => "\u{24d8}", // ⓘ
+        AlertKind::Tip => "\u{2605}",                     // ★
+        AlertKind::Important => "\u{2757}",               // ❗
+        AlertKind::Warning => "\u{26a0}",                 // ⚠
+        AlertKind::Caution => "\u{2716}",                 // ✖
+    }
+}
+
+/// Layout a GFM table: measured column widths, per-cell wrapping, alignment,
+/// header background and a GitHub-style cell grid.
+fn layout_table(
+    ctx: &mut Ctx,
+    alignments: &[Align],
+    header: &[Vec<Vec<Inline>>],
+    rows: &[Vec<Vec<Inline>>],
+    area: Area,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let font_size = ctx.theme.base_font_size;
+    let line_height = ctx.theme.line_height_for(font_size);
+    let pad_x = ctx.theme.table_pad_x();
+    let pad_y = ctx.theme.table_pad_y();
+    let cols = alignments
+        .len()
+        .max(header.iter().map(Vec::len).max().unwrap_or(0))
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if cols == 0 {
+        return 0.0;
+    }
+
+    // Natural width = widest cell in the column + horizontal cell padding.
+    // The minimum keeps header text and short body values (numbers, dates)
+    // from wrapping when the table has to shrink.
+    let mut natural = vec![0.0f32; cols];
+    let mut minimums = vec![font_size * 1.5 + pad_x * 2.0; cols];
+    for row in header.iter() {
+        for (column, cell) in row.iter().enumerate().take(cols) {
+            let runs = flatten(cell);
+            let width = measure_runs_width(ctx, &runs, font_size) + pad_x * 2.0;
+            natural[column] = natural[column].max(width);
+            minimums[column] = minimums[column].max(width);
+        }
+    }
+    let short_value = font_size * 6.0 + pad_x * 2.0;
+    for row in rows.iter() {
+        for (column, cell) in row.iter().enumerate().take(cols) {
+            let runs = flatten(cell);
+            let width = measure_runs_width(ctx, &runs, font_size) + pad_x * 2.0;
+            natural[column] = natural[column].max(width);
+            minimums[column] = minimums[column].max(width.min(short_value));
+        }
+    }
+    let widths = table_column_widths_min(&natural, &minimums, area.width);
+    let total_width: f32 = widths.iter().sum();
+    let table_x = area.x;
+    let border = ctx.theme.table_border;
+    let header_bg = ctx.theme.table_header_bg;
+    let mut column_x = Vec::with_capacity(cols + 1);
+    {
+        let mut x = table_x;
+        column_x.push(x);
+        for width in &widths {
+            x += *width;
+            column_x.push(x);
+        }
+    }
+
+    let mut cur_y = area.y;
+    for (row_index, row) in header.iter().chain(rows.iter()).enumerate() {
+        let is_header = row_index < header.len();
+        let row_start = cur_y;
+        let mut content_height = 0.0f32;
+        let mut shaped: Vec<(usize, Vec<Line>)> = Vec::with_capacity(cols);
+        for column in 0..cols {
+            let inner_width = (widths[column] - pad_x * 2.0).max(1.0);
+            let Some(cell) = row.get(column) else {
+                continue;
+            };
+            let mut runs = flatten(cell);
+            if is_header {
+                for run in &mut runs {
+                    run.style.bold = true;
+                }
+            }
+            if runs.is_empty() {
+                continue;
+            }
+            let (mut lines, height) = shape_runs_all(
+                ctx,
+                &runs,
+                Area {
+                    x: 0.0,
+                    y: row_start + pad_y,
+                    width: inner_width,
+                },
+                TextSpec {
+                    font_size,
+                    color: ctx.theme.text,
+                },
+            );
+            let align = alignments.get(column).copied().unwrap_or(Align::None);
+            for line in &mut lines {
+                if let Some((left, right)) = line_content_bounds(line) {
+                    let remaining = (inner_width - (right - left)).max(0.0);
+                    let offset = match align {
+                        Align::Center => remaining * 0.5,
+                        Align::Right => remaining,
+                        _ => 0.0,
+                    };
+                    let target = column_x[column] + pad_x + offset;
+                    shift_line_x(line, (target - left).round());
+                }
+            }
+            content_height = content_height.max(height);
+            shaped.push((column, lines));
+        }
+
+        let row_height = content_height.max(line_height) + pad_y * 2.0;
+        let row_bottom = row_start + row_height;
+        let before = out.len();
+        for (_, lines) in shaped {
+            for line in lines {
+                push_line(out, line, &ctx.y_range);
+            }
+        }
+
+        // Cell backgrounds and the grid. The first visible line of a row
+        // carries the full-row band and vertical edges; the bottom separator is
+        // drawn when the row's last visual line is visible.
+        let total = out.len();
+        let visible = total - before;
+        for (offset, line) in out[before..total].iter_mut().enumerate() {
+            let row_offset = row_start - line.y;
+            // One opaque header band per row (the first visible line carries
+            // it); per-cell bands would paint over the other cells' text.
+            if is_header && offset == 0 {
+                line.decorations.insert(
+                    0,
+                    Decoration::fill(table_x, row_offset, total_width, row_height, header_bg),
+                );
+            }
+            if offset == 0 {
+                for boundary in &column_x {
+                    line.decorations.push(Decoration::fill(
+                        *boundary, row_offset, 1.0, row_height, border,
+                    ));
+                }
+                // Top separator: only the table's leading edge (each row's
+                // bottom edge already separates it from the following row).
+                if row_index == 0 {
+                    line.decorations.push(Decoration::fill(
+                        table_x,
+                        row_offset,
+                        total_width,
+                        1.0,
+                        border,
+                    ));
+                }
+            }
+            // Bottom separator, at the row's real bottom (below the padding).
+            let last_line_of_row =
+                offset + 1 == visible && (line.y + line.height + pad_y - row_bottom).abs() < 0.5;
+            if last_line_of_row {
+                line.decorations.push(Decoration::fill(
+                    table_x,
+                    row_bottom - line.y - 1.0,
+                    total_width,
+                    1.0,
+                    border,
+                ));
+            }
+        }
+
+        cur_y = row_bottom;
+    }
+
+    cur_y - area.y
+}
+
+/// Pure column-width solver for tables.
+///
+/// `natural` are the content+padding widths, `available` the viewport width.
+/// When everything fits the natural widths are kept (GitHub tables do not
+/// stretch). Otherwise columns shrink proportionally with a `min` floor; if the
+/// floor does not fit either, the result is scaled to the available width.
+pub fn table_column_widths(natural: &[f32], available: f32, min: f32) -> Vec<f32> {
+    let minimums = vec![min.max(1.0); natural.len()];
+    table_column_widths_min(natural, &minimums, available)
+}
+
+/// Like [`table_column_widths`], with a per-column minimum width.
+pub fn table_column_widths_min(natural: &[f32], minimums: &[f32], available: f32) -> Vec<f32> {
+    let count = natural.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let natural: Vec<f32> = natural.iter().map(|w| w.max(0.0)).collect();
+    let minimums: Vec<f32> = (0..count)
+        .map(|i| minimums.get(i).copied().unwrap_or(1.0).max(0.0))
+        .collect();
+    let total: f32 = natural.iter().sum();
+    let available = available.max(1.0);
+    if total <= available {
+        return natural;
+    }
+    let mut widths = vec![0.0f32; count];
+    let mut free: Vec<usize> = (0..count).collect();
+    loop {
+        if free.is_empty() {
+            break;
+        }
+        let free_total: f32 = free.iter().map(|&i| natural[i]).sum();
+        let reserved: f32 = (0..count)
+            .filter(|index| !free.contains(index))
+            .map(|index| minimums[index])
+            .sum();
+        let budget = (available - reserved).max(0.0);
+        if free_total <= 0.0 {
+            let each = budget / free.len() as f32;
+            for &index in &free {
+                widths[index] = each.max(minimums[index]);
+            }
+            break;
+        }
+        let scale = budget / free_total;
+        let small: Vec<usize> = free
+            .iter()
+            .copied()
+            .filter(|&i| natural[i] * scale < minimums[i])
+            .collect();
+        if small.is_empty() {
+            for &index in &free {
+                widths[index] = natural[index] * scale;
+            }
+            break;
+        }
+        for &index in &small {
+            widths[index] = minimums[index];
+        }
+        free.retain(|index| !small.contains(index));
+    }
+    for (index, width) in widths.iter_mut().enumerate() {
+        *width = width.max(minimums[index]);
+    }
+    let sum: f32 = widths.iter().sum();
+    if sum > available && sum > 0.0 {
+        let scale = available / sum;
+        for width in &mut widths {
+            *width *= scale;
+        }
+    }
+    widths
+}
+
+/// Horizontal extent of the glyphs on a shaped line (document coordinates).
+fn line_content_bounds(line: &Line) -> Option<(f32, f32)> {
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    for fragment in &line.fragments {
+        for glyph in &fragment.glyphs {
+            left = left.min(glyph.x as f32);
+            right = right.max(glyph.x as f32 + glyph.w.max(1.0));
+        }
+    }
+    (left.is_finite() && right.is_finite()).then_some((left, right))
+}
+
+/// Translate a shaped line horizontally (glyphs and decorations).
+fn shift_line_x(line: &mut Line, dx: f32) {
+    if dx == 0.0 {
+        return;
+    }
+    let dx_int = dx.round() as i32;
+    line.x += dx;
+    for fragment in &mut line.fragments {
+        for glyph in &mut fragment.glyphs {
+            glyph.x += dx_int;
+        }
+    }
+    for decoration in &mut line.decorations {
+        decoration.x += dx;
+    }
+}
+
+/// Measured width of styled runs without wrapping.
+fn measure_runs_width(ctx: &mut Ctx, runs: &[Run], font_size: f32) -> f32 {
+    if runs.is_empty() {
+        return 0.0;
+    }
+    let metrics = Metrics::new(font_size, ctx.theme.line_height_for(font_size));
+    let mut buffer = Buffer::new_empty(metrics);
+    {
+        let fs = ctx.fonts.font_system_mut();
+        buffer.set_wrap(fs, Wrap::None);
+        buffer.set_size(fs, None, None);
+        let spans: Vec<(String, Attrs<'static>)> = runs
+            .iter()
+            .enumerate()
+            .map(|(i, run)| {
+                (
+                    run.text.clone(),
+                    attrs_for(run.style, ctx.theme.text, i + 1, ctx.theme),
+                )
+            })
+            .collect();
+        buffer.set_rich_text(
+            fs,
+            spans
+                .iter()
+                .map(|(text, attrs)| (text.as_str(), attrs.clone())),
+            &Attrs::new(),
+            Shaping::Advanced,
+            None,
+        );
+    }
+    buffer
+        .layout_runs()
+        .map(|run| run.line_w)
+        .fold(0.0f32, f32::max)
 }
 
 /// Layout a code block with a full-width background and no wrapping.
@@ -735,6 +1147,16 @@ fn code_line_count(text: &str) -> usize {
 
 /// Shape a sequence of styled runs (a paragraph/heading) into visual lines.
 fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut Vec<Line>) -> f32 {
+    let (lines, total) = shape_runs_all(ctx, runs, area, spec);
+    for line in lines {
+        push_line(out, line, &ctx.y_range);
+    }
+    total
+}
+
+/// Shape runs without the viewport filter (used by table cells, which are
+/// placed afterwards) and return every produced line.
+fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (Vec<Line>, f32) {
     let metrics = Metrics::new(spec.font_size, ctx.theme.line_height_for(spec.font_size));
     let mut spans = Vec::with_capacity(runs.len());
     for (i, run) in runs.iter().enumerate() {
@@ -756,6 +1178,7 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
             None,
         );
     }
+    let mut lines = Vec::new();
     let mut total = 0.0;
     for run in buffer.layout_runs() {
         let line_top = area.y + run.line_top;
@@ -801,24 +1224,63 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
                 fragments.push(fragment);
             }
         }
-        push_line(
-            out,
-            Line {
-                y: line_top,
-                height: run.line_height,
-                x: area.x,
-                block: ctx.block,
-                fragments,
-                background: None,
-                left_bars: Vec::new(),
-                rule: false,
-                marker: None,
-            },
-            &ctx.y_range,
-        );
+        let decorations =
+            inline_code_decorations(&fragments, run.line_height, spec.font_size, ctx.theme);
+        lines.push(Line {
+            y: line_top,
+            height: run.line_height,
+            x: area.x,
+            block: ctx.block,
+            fragments,
+            background: None,
+            left_bars: Vec::new(),
+            rule: false,
+            marker: None,
+            decorations,
+        });
         total += run.line_height;
     }
-    total
+    (lines, total)
+}
+
+/// Rounded backgrounds behind inline `` `code` `` fragments on one line.
+fn inline_code_decorations(
+    fragments: &[Fragment],
+    line_height: f32,
+    font_size: f32,
+    theme: &Theme,
+) -> Vec<Decoration> {
+    let mut decorations = Vec::new();
+    let pad = (font_size * 0.12).max(1.0);
+    for fragment in fragments {
+        if !fragment.style.code || fragment.glyphs.is_empty() {
+            continue;
+        }
+        let left = fragment
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.x as f32)
+            .fold(f32::INFINITY, f32::min);
+        let right = fragment
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.x as f32 + glyph.w.max(1.0))
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !left.is_finite() || !right.is_finite() || right <= left {
+            continue;
+        }
+        let height = (font_size * 1.35).min(line_height).max(1.0);
+        let y = (line_height - height) * 0.5;
+        decorations.push(Decoration::rounded(
+            left - pad,
+            y,
+            (right - left) + pad * 2.0,
+            height,
+            (font_size * 0.18).clamp(2.0, 5.0),
+            theme.inline_code_bg,
+        ));
+    }
+    decorations
 }
 
 /// Build a line-local fragment for one run, rebasing glyph offsets so they are
@@ -843,10 +1305,12 @@ fn line_fragment(
         glyph.byte_end = glyph.byte_end.clamp(first, last) - first;
     }
     let style = runs.get(id).map(|r| r.style).unwrap_or_default();
+    let link = runs.get(id).and_then(|r| r.link.clone());
     Some(Fragment {
         text: line_text[first..last].to_owned(),
         byte_range: 0..(last - first),
         style,
+        link,
         glyphs,
     })
 }
@@ -870,6 +1334,7 @@ fn shape_plain_text(
     let runs = vec![Run {
         text: text.to_owned(),
         style: TextStyle::default(),
+        link: None,
     }];
     shape_runs(ctx, &runs, area, spec, out)
 }
@@ -880,6 +1345,7 @@ fn shape_marker(ctx: &mut Ctx, text: &str, x: f32, y: f32, spec: TextSpec) -> Ve
     let runs = vec![Run {
         text: text.to_owned(),
         style: TextStyle::default(),
+        link: None,
     }];
     shape_runs(
         ctx,
@@ -950,12 +1416,18 @@ fn estimate_into(block: &Block, width: f32, theme: &Theme, estimates: &mut Vec<f
                 .map(|b| estimate_into(b, item_width, theme, estimates))
                 .sum()
         }
-        BlockKind::Quote { blocks, .. } => {
+        BlockKind::Quote { kind, blocks } => {
             let inner_width = (width - INDENT_STEP).max(1.0);
-            blocks
-                .iter()
-                .map(|b| estimate_into(b, inner_width, theme, estimates))
-                .sum()
+            let title = if kind.is_alert() {
+                theme.line_height_for(theme.base_font_size)
+            } else {
+                0.0
+            };
+            title
+                + blocks
+                    .iter()
+                    .map(|b| estimate_into(b, inner_width, theme, estimates))
+                    .sum::<f32>()
         }
         BlockKind::CodeBlock { text, .. } => {
             theme.line_height_for(theme.base_font_size) * code_line_count(text) as f32
@@ -965,7 +1437,27 @@ fn estimate_into(block: &Block, width: f32, theme: &Theme, estimates: &mut Vec<f
             theme.line_height_for(theme.base_font_size) * text.lines().count().max(1) as f32
         }
         BlockKind::Table { header, rows, .. } => {
-            theme.line_height_for(theme.base_font_size) * (header.len() + rows.len()).max(1) as f32
+            let line_height = theme.line_height_for(theme.base_font_size);
+            let padding = theme.table_pad_x() * 2.0;
+            let columns = header
+                .iter()
+                .map(Vec::len)
+                .chain(rows.iter().map(Vec::len))
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let column_width = ((width - padding * columns as f32) / columns as f32).max(1.0);
+            let char_width = (theme.base_font_size * 0.6).max(1.0);
+            let mut total = 0.0;
+            for row in header.iter().chain(rows.iter()) {
+                let mut lines = 1.0f32;
+                for cell in row {
+                    let units = inline_units(cell) as f32;
+                    lines = lines.max((units * char_width / column_width).ceil().max(1.0));
+                }
+                total += lines * line_height + theme.table_pad_y() * 2.0;
+            }
+            total
         }
     };
     let height = content + theme.block_gap;
@@ -986,7 +1478,7 @@ fn attrs_for(style: TextStyle, color: Color, metadata: usize, theme: &Theme) -> 
     let color = if style.link {
         theme.link
     } else if style.code {
-        theme.code_text
+        theme.inline_code_fg
     } else {
         color
     };
@@ -1015,8 +1507,8 @@ fn push_line(out: &mut Vec<Line>, line: Line, y_range: &Range<f32>) {
 
 fn marker_text(ordered: bool, number: u64, checked: Option<bool>) -> String {
     match checked {
-        Some(true) => "[x]".to_owned(),
-        Some(false) => "[ ]".to_owned(),
+        Some(true) => "\u{2611}".to_owned(),  // ☑
+        Some(false) => "\u{2610}".to_owned(), // ☐
         None if ordered => format!("{number}."),
         None => "\u{2022}".to_owned(),
     }
@@ -1026,57 +1518,93 @@ fn marker_text(ordered: bool, number: u64, checked: Option<bool>) -> String {
 fn flatten(inlines: &[Inline]) -> Vec<Run> {
     let mut out = Vec::new();
     let mut style = TextStyle::default();
-    flatten_inlines(inlines, &mut out, &mut style);
+    let mut link: Option<String> = None;
+    flatten_inlines(inlines, &mut out, &mut style, &mut link);
     out
 }
 
-fn flatten_inlines(inlines: &[Inline], out: &mut Vec<Run>, style: &mut TextStyle) {
+fn flatten_inlines(
+    inlines: &[Inline],
+    out: &mut Vec<Run>,
+    style: &mut TextStyle,
+    link: &mut Option<String>,
+) {
     for inline in inlines {
         match inline {
-            Inline::Text(t) => push_run(out, t, *style),
+            Inline::Text(t) => push_run(out, t, *style, link.clone()),
             Inline::Code(t) => {
                 let mut s = *style;
                 s.code = true;
-                push_run(out, t, s);
+                push_run(out, t, s, link.clone());
             }
             Inline::Strong(children) => {
                 let previous = style.bold;
                 style.bold = true;
-                flatten_inlines(children, out, style);
+                flatten_inlines(children, out, style, link);
                 style.bold = previous;
             }
             Inline::Emphasis(children) => {
                 let previous = style.italic;
                 style.italic = true;
-                flatten_inlines(children, out, style);
+                flatten_inlines(children, out, style, link);
                 style.italic = previous;
             }
             Inline::Strikethrough(children) => {
                 let previous = style.strike;
                 style.strike = true;
-                flatten_inlines(children, out, style);
+                flatten_inlines(children, out, style, link);
                 style.strike = previous;
             }
-            Inline::Link { children, .. } => {
+            Inline::Link { url, children, .. } => {
                 let previous = style.link;
+                let previous_url = link.replace(url.clone());
                 style.link = true;
-                flatten_inlines(children, out, style);
+                flatten_inlines(children, out, style, link);
                 style.link = previous;
+                *link = previous_url;
             }
-            Inline::Image { alt, .. } => push_run(out, alt, *style),
-            Inline::SoftBreak => push_run(out, " ", *style),
-            Inline::HardBreak => push_run(out, "\n", *style),
-            Inline::RawHtml(t) => push_run(out, t, *style),
+            Inline::Image { alt, .. } => push_run(out, alt, *style, link.clone()),
+            Inline::SoftBreak => push_run(out, " ", *style, link.clone()),
+            Inline::HardBreak => push_run(out, "\n", *style, link.clone()),
+            Inline::FootnoteReference { number, .. } => {
+                let mut s = *style;
+                s.link = true;
+                let text = superscript_number(*number);
+                push_run(out, &text, s, Some(format!("#fn-{number}")));
+            }
+            Inline::RawHtml(t) => push_run(out, t, *style, link.clone()),
         }
     }
 }
 
-fn push_run(out: &mut Vec<Run>, text: &str, style: TextStyle) {
+/// Unicode superscript digits for footnote reference markers.
+fn superscript_number(number: usize) -> String {
+    let mut out = String::new();
+    for ch in number.to_string().chars() {
+        let sup = match ch {
+            '0' => '\u{2070}',
+            '1' => '\u{00b9}',
+            '2' => '\u{00b2}',
+            '3' => '\u{00b3}',
+            '4' => '\u{2074}',
+            '5' => '\u{2075}',
+            '6' => '\u{2076}',
+            '7' => '\u{2077}',
+            '8' => '\u{2078}',
+            '9' => '\u{2079}',
+            other => other,
+        };
+        out.push(sup);
+    }
+    out
+}
+
+fn push_run(out: &mut Vec<Run>, text: &str, style: TextStyle, link: Option<String>) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = out.last_mut() {
-        if last.style == style {
+        if last.style == style && last.link == link {
             last.text.push_str(text);
             return;
         }
@@ -1084,24 +1612,8 @@ fn push_run(out: &mut Vec<Run>, text: &str, style: TextStyle) {
     out.push(Run {
         text: text.to_owned(),
         style,
+        link,
     });
-}
-
-/// Visible text of a nested inline sequence (used for table cells).
-fn inline_text(inlines: &[Inline]) -> String {
-    let mut out = String::new();
-    for inline in inlines {
-        match inline {
-            Inline::Text(t) | Inline::Code(t) | Inline::RawHtml(t) => out.push_str(t),
-            Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => {
-                out.push_str(&inline_text(c));
-            }
-            Inline::Link { children, .. } => out.push_str(&inline_text(children)),
-            Inline::Image { alt, .. } => out.push_str(alt),
-            Inline::SoftBreak | Inline::HardBreak => out.push(' '),
-        }
-    }
-    out
 }
 
 /// Approximate visual width of nested inline content without allocating.
@@ -1116,6 +1628,9 @@ fn inline_units(inlines: &[Inline]) -> usize {
             }
             Inline::Link { children, .. } => units += inline_units(children),
             Inline::Image { alt, .. } => units += text_units(alt),
+            Inline::FootnoteReference { number, .. } => {
+                units += number.to_string().chars().count();
+            }
             Inline::SoftBreak | Inline::HardBreak => units += 1,
         }
     }
@@ -1439,11 +1954,16 @@ mod tests {
         let doc = Document::parse("| a | b |\n| - | - |\n| 1 | 2 |\n\nfirst line  \nsecond line\n");
         let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
 
-        let table_line = lines
+        // Table cells are shaped as individual line-local fragments.
+        let cell_line = lines
             .iter()
-            .position(|line| line.fragments.iter().any(|f| f.text == "a | b"))
-            .expect("table header row");
-        let header = &lines[table_line].fragments[0];
+            .position(|line| {
+                line.fragments.len() == 1
+                    && line.fragments[0].text == "a"
+                    && line.fragments[0].style.bold
+            })
+            .expect("table header cell");
+        let header = &lines[cell_line].fragments[0];
         assert_eq!(header.byte_range, 0..header.text.len());
         assert!(header
             .glyphs
@@ -1451,8 +1971,8 @@ mod tests {
             .all(|g| g.byte_end <= header.text.len()));
         let body_line = lines
             .iter()
-            .position(|line| line.fragments.iter().any(|f| f.text == "1 | 2"))
-            .expect("table body row");
+            .position(|line| line.fragments.len() == 1 && line.fragments[0].text == "2")
+            .expect("table body cell");
         let body = &lines[body_line].fragments[0];
         assert_eq!(body.byte_range, 0..body.text.len());
         let query = qmdv_core::search::SearchQuery::new("2");
@@ -1460,6 +1980,20 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(&body.text[hits[0].clone()], "2");
         assert!(body.glyphs.iter().any(|g| g.byte == hits[0].start));
+        // Selection copying works per cell.
+        let selection = Selection::new(
+            TextPos {
+                line: body_line,
+                frag: 0,
+                byte: 0,
+            },
+            TextPos {
+                line: body_line,
+                frag: 0,
+                byte: body.text.len(),
+            },
+        );
+        assert_eq!(text_for(&lines, &selection), "2");
 
         let first = lines
             .iter()
@@ -1514,5 +2048,334 @@ mod tests {
                     .all(|g| g.byte_end <= fragment.text.len()));
             }
         }
+    }
+
+    // --- Phase 3b: tables, task lists, alerts, links, footnotes, code bg ---
+
+    #[test]
+    fn table_column_widths_fit_shrink_and_respect_the_minimum() {
+        // Fits: natural widths are kept.
+        assert_eq!(
+            table_column_widths(&[80.0, 120.0], 400.0, 30.0),
+            vec![80.0, 120.0]
+        );
+        // Shrinks proportionally and fills the available width.
+        let widths = table_column_widths(&[300.0, 300.0], 400.0, 20.0);
+        assert!((widths.iter().sum::<f32>() - 400.0).abs() < 0.5);
+        assert!((widths[0] - widths[1]).abs() < 0.5);
+        // Narrow columns are clamped to the minimum; the wide one absorbs it.
+        let widths = table_column_widths(&[1000.0, 10.0], 400.0, 40.0);
+        assert!(widths[1] >= 40.0);
+        assert!(widths[0] > widths[1]);
+        assert!(widths.iter().sum::<f32>() <= 400.5);
+        // Min widths that do not fit are scaled down instead of overflowing.
+        let widths = table_column_widths(&[100.0, 100.0, 100.0], 120.0, 60.0);
+        assert!((widths.iter().sum::<f32>() - 120.0).abs() < 0.5);
+        assert!(table_column_widths(&[], 100.0, 10.0).is_empty());
+    }
+
+    #[test]
+    fn per_column_minimums_keep_short_cells_from_wrapping() {
+        let widths = table_column_widths_min(&[600.0, 10.0], &[80.0, 50.0], 300.0);
+        assert!(widths[1] >= 49.99, "minimum not respected: {widths:?}");
+        assert!(widths[0] >= 79.99);
+        assert!((widths.iter().sum::<f32>() - 300.0).abs() < 0.5);
+    }
+
+    fn glyph_bounds(line: &Line) -> (f32, f32) {
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        for fragment in &line.fragments {
+            for glyph in &fragment.glyphs {
+                left = left.min(glyph.x as f32);
+                right = right.max(glyph.x as f32 + glyph.w.max(1.0));
+            }
+        }
+        (left, right)
+    }
+
+    /// Table column boundaries, recovered from the 1px vertical grid fills.
+    fn table_boundaries(lines: &[Line]) -> Vec<f32> {
+        let mut boundaries: Vec<f32> = lines
+            .iter()
+            .flat_map(|line| &line.decorations)
+            .filter(|decoration| decoration.w <= 1.5 && decoration.h > 3.0)
+            .map(|decoration| decoration.x)
+            .collect();
+        boundaries.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        boundaries.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        boundaries
+    }
+
+    #[test]
+    fn table_cells_are_aligned_per_column() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("| L | C | R |\n| :-- | :-: | --: |\n| aaa | bbb | ccc |\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+        let find = |text: &str| {
+            lines
+                .iter()
+                .position(|line| line.fragments.iter().any(|f| f.text == text))
+                .unwrap_or_else(|| panic!("cell {text:?}"))
+        };
+        let a = &lines[find("aaa")];
+        let b = &lines[find("bbb")];
+        let c = &lines[find("ccc")];
+        let (a_left, _) = glyph_bounds(a);
+        let (b_left, b_right) = glyph_bounds(b);
+        let (c_left, c_right) = glyph_bounds(c);
+        assert!(a_left < b_left && b_left < c_left, "column order");
+
+        let boundaries = table_boundaries(&lines);
+        assert!(
+            boundaries.len() >= 4,
+            "expected a 3-column grid: {boundaries:?}"
+        );
+        let table_left = boundaries[0];
+        let table_right = *boundaries.last().unwrap();
+        let pad = theme.table_pad_x();
+        // Left-aligned first column hugs the left padding.
+        assert!((a_left - (table_left + pad)).abs() <= 1.5);
+        // Right-aligned last column hugs the right padding.
+        assert!((c_right - (table_right - pad)).abs() <= 1.5);
+        // Centered middle column is centered between its two boundaries.
+        let middle = (b_left + b_right) * 0.5;
+        let column_center = (boundaries[1] + boundaries[2]) * 0.5;
+        assert!((middle - column_center).abs() <= 1.5);
+        assert!(!a.fragments[0].style.bold);
+    }
+
+    #[test]
+    fn narrow_table_cells_wrap_and_raise_the_row_height() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let text = "one two three four five six seven eight nine ten";
+        let doc = Document::parse(&format!(
+            "| header | other |\n| - | - |\n| {text} | short |\n"
+        ));
+        let lines = layout_lines(&mut fonts, &doc, 0.0..1200.0, 220.0, &theme);
+        // The long cell is split into several visual lines in its column.
+        let cell_rows = lines
+            .iter()
+            .filter(|line| {
+                line.fragments
+                    .iter()
+                    .all(|f| f.text.split_whitespace().all(|w| text.contains(w)))
+                    && line.fragments.iter().any(|f| !f.text.is_empty())
+            })
+            .count();
+        assert!(cell_rows > 3, "expected the long cell to wrap: {cell_rows}");
+        let header_line = lines
+            .iter()
+            .find(|line| line.fragments.iter().any(|f| f.text == "header"))
+            .expect("header");
+        assert!(header_line.fragments[0].style.bold);
+    }
+
+    #[test]
+    fn task_list_checkboxes_are_drawn_as_markers_only() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("- [x] done\n- [ ] todo\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 400.0, &theme);
+        let checked = lines
+            .iter()
+            .find(|line| {
+                line.marker
+                    .as_ref()
+                    .is_some_and(|m| m.text.starts_with('\u{2611}'))
+            })
+            .expect("checked checkbox");
+        let unchecked = lines
+            .iter()
+            .find(|line| {
+                line.marker
+                    .as_ref()
+                    .is_some_and(|m| m.text.starts_with('\u{2610}'))
+            })
+            .expect("unchecked checkbox");
+        let checked_marker = checked.marker.as_ref().unwrap();
+        assert!(checked_marker
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.color == theme.task_checked));
+        let unchecked_marker = unchecked.marker.as_ref().unwrap();
+        assert!(unchecked_marker
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.color == theme.task_unchecked));
+        // The marker text is not part of the selectable fragments.
+        for line in &lines {
+            for fragment in &line.fragments {
+                assert!(!fragment.text.contains("[x]"));
+                assert!(!fragment.text.contains("[ ]"));
+            }
+        }
+        let text = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .map(|fragment| fragment.text.as_str())
+            .collect::<String>();
+        assert!(text.contains("done"));
+        assert!(text.contains("todo"));
+    }
+
+    #[test]
+    fn alerts_render_a_colored_title_and_background() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let md = "> [!NOTE]\n> note body\n\n> [!TIP]\n> tip body\n\n> [!IMPORTANT]\n> important body\n\n\
+                  > [!WARNING]\n> warning body\n\n> [!CAUTION]\n> caution body\n";
+        let doc = Document::parse(md);
+        let lines = layout_lines(&mut fonts, &doc, 0.0..2000.0, 600.0, &theme);
+        for (label, kind, body) in [
+            ("NOTE", AlertKind::Note, "note body"),
+            ("TIP", AlertKind::Tip, "tip body"),
+            ("IMPORTANT", AlertKind::Important, "important body"),
+            ("WARNING", AlertKind::Warning, "warning body"),
+            ("CAUTION", AlertKind::Caution, "caution body"),
+        ] {
+            let title = lines
+                .iter()
+                .find(|line| {
+                    line.fragments
+                        .iter()
+                        .any(|fragment| fragment.text.contains(label))
+                })
+                .unwrap_or_else(|| panic!("missing {label} title"));
+            let title_glyphs: Vec<_> = title
+                .fragments
+                .iter()
+                .flat_map(|fragment| &fragment.glyphs)
+                .collect();
+            assert!(title_glyphs
+                .iter()
+                .any(|glyph| glyph.color == theme.alert_color(kind)));
+            let body_line = lines
+                .iter()
+                .find(|line| {
+                    line.fragments
+                        .iter()
+                        .any(|fragment| fragment.text.contains(body))
+                })
+                .unwrap_or_else(|| panic!("missing {label} body"));
+            assert!(body_line
+                .decorations
+                .iter()
+                .any(|decoration| decoration.color == theme.alert_bg(kind)));
+            assert!(body_line
+                .left_bars
+                .iter()
+                .any(|bar| bar.color == theme.alert_color(kind)));
+        }
+    }
+
+    #[test]
+    fn inline_code_gets_a_rounded_background() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("before `code` after\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 500.0, &theme);
+        let line = lines
+            .iter()
+            .find(|line| line.fragments.iter().any(|f| f.style.code))
+            .expect("code fragment");
+        let code = line
+            .fragments
+            .iter()
+            .find(|f| f.style.code)
+            .expect("code fragment");
+        assert_eq!(code.text, "code");
+        let background = line
+            .decorations
+            .iter()
+            .find(|decoration| decoration.color == theme.inline_code_bg)
+            .expect("inline code background");
+        assert!(background.radius > 0.0);
+        let (left, right) = glyph_bounds(line);
+        // The box spans the code run, with a little horizontal padding.
+        let code_left = code.glyphs.first().unwrap().x as f32;
+        let code_right = code
+            .glyphs
+            .last()
+            .map(|g| g.x as f32 + g.w)
+            .unwrap_or(code_left);
+        assert!(background.x <= code_left);
+        assert!(background.x + background.w >= code_right);
+        assert!(left <= code_left && right >= code_right);
+    }
+
+    #[test]
+    fn link_fragments_carry_their_destination() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("see [the docs](https://example.com/a) now\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 600.0, &theme);
+        let line = lines
+            .iter()
+            .find(|line| line.fragments.iter().any(|f| f.link.is_some()))
+            .expect("link line");
+        let fragment = line
+            .fragments
+            .iter()
+            .find(|f| f.link.is_some())
+            .expect("link fragment");
+        assert_eq!(fragment.link.as_deref(), Some("https://example.com/a"));
+        let glyph = fragment.glyphs.first().expect("glyph");
+        let hit =
+            crate::selection::link_at(&lines, glyph.x as f32 + 1.0, line.y + line.height * 0.5);
+        assert_eq!(hit, Some("https://example.com/a"));
+        // A point on plain text is not a link.
+        let plain = lines
+            .iter()
+            .find(|line| line.fragments.iter().any(|f| f.text.contains("see")))
+            .expect("plain text line");
+        assert!(crate::selection::link_at(&lines, 1.0, plain.y + 1.0).is_none());
+    }
+
+    #[test]
+    fn footnote_references_are_superscript_and_definitions_are_appended() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("body[^a]\n\n[^a]: the note text\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..1200.0, 600.0, &theme);
+        let reference = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .find(|fragment| fragment.text.contains('\u{00b9}'))
+            .expect("superscript reference");
+        assert_eq!(reference.link.as_deref(), Some("#fn-1"));
+        let glyph = reference.glyphs.first().expect("reference glyph");
+        assert_eq!(glyph.color, theme.link);
+        let heading = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .any(|fragment| fragment.text == "脚注");
+        assert!(heading, "missing footnote section heading");
+        let definition = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .any(|fragment| fragment.text.contains("the note text"));
+        assert!(definition, "missing footnote definition body");
+        let marker = lines
+            .iter()
+            .filter_map(|line| line.marker.as_ref())
+            .any(|marker| marker.text == "1.");
+        assert!(marker, "missing definition number");
     }
 }

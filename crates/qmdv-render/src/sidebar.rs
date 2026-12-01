@@ -158,6 +158,136 @@ pub fn draw_sidebar(
     );
 }
 
+/// One row of the outline (table of contents) sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineRow {
+    pub text: String,
+    /// Zero-based heading level (`h1` = 0).
+    pub depth: u8,
+    pub active: bool,
+}
+
+/// Index of the outline row at window-space `y` (before clipping/scroll).
+pub fn outline_row_at(
+    y: f32,
+    rect_y: f32,
+    scroll_y: f32,
+    row_height: f32,
+    rows: usize,
+) -> Option<usize> {
+    if !y.is_finite() || !scroll_y.is_finite() || row_height <= 0.0 {
+        return None;
+    }
+    let local = y - rect_y + scroll_y;
+    if local < 0.0 {
+        return None;
+    }
+    let index = (local / row_height).floor() as usize;
+    (index < rows).then_some(index)
+}
+
+/// Draw the outline rows in the same sidebar rectangle the tree uses.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_outline(
+    fonts: &mut Fonts,
+    pixmap: &mut Pixmap,
+    rows: &[OutlineRow],
+    scroll_y: f32,
+    rect: Rect,
+    theme: &Theme,
+    style: SidebarStyle,
+    empty_text: &str,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let clip = Clip::from_rect(rect, pixmap);
+    fill_rect(
+        pixmap,
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        theme.sidebar_bg,
+        &clip,
+    );
+
+    let text_height = (style.font_size * 1.4).max(1.0);
+    if rows.is_empty() {
+        let y = rect.y + style.padding;
+        draw_text(
+            fonts,
+            pixmap,
+            UiText {
+                text: empty_text,
+                x: rect.x + style.padding,
+                y,
+                font_size: style.font_size,
+                color: theme.sidebar_dir,
+                clip: Rect::new(
+                    rect.x + style.padding,
+                    y,
+                    (rect.width - style.padding * 2.0).max(1.0),
+                    text_height,
+                ),
+            },
+        );
+    }
+
+    for (index, row) in rows.iter().enumerate() {
+        let top = rect.y + index as f32 * style.row_height - scroll_y;
+        if top + style.row_height < rect.y || top > rect.y + rect.height {
+            continue;
+        }
+        if row.active {
+            fill_rect(
+                pixmap,
+                rect.x,
+                top,
+                rect.width,
+                style.row_height,
+                theme.sidebar_selected_bg,
+                &clip,
+            );
+        }
+        let row_top = top.max(rect.y);
+        let row_bottom = (top + style.row_height).min(rect.y + rect.height);
+        if row_bottom <= row_top {
+            continue;
+        }
+        let indent = style.padding + row.depth as f32 * style.indent;
+        let text_x = rect.x + indent;
+        let text_y = top + (style.row_height - text_height) * 0.5;
+        let width = (rect.x + rect.width - style.padding - text_x).max(0.0);
+        draw_text(
+            fonts,
+            pixmap,
+            UiText {
+                text: &row.text,
+                x: text_x,
+                y: text_y,
+                font_size: style.font_size,
+                color: if row.depth == 0 {
+                    theme.sidebar_text
+                } else {
+                    theme.sidebar_dir
+                },
+                clip: Rect::new(text_x, row_top, width, row_bottom - row_top),
+            },
+        );
+    }
+
+    fill_rect(
+        pixmap,
+        rect.x + rect.width - 1.0,
+        rect.y,
+        1.0,
+        rect.height,
+        theme.sidebar_border,
+        &clip,
+    );
+}
+
 fn row_icon(row: &TreeRow) -> &'static str {
     if row.is_dir {
         if row.expanded {
@@ -239,6 +369,71 @@ mod tests {
                 assert_eq!(px, [0, 255, 0, 255], "pixel ({x},{y}) leaked outside");
             }
         }
+    }
+
+    #[test]
+    fn outline_rows_hit_test_against_their_scroll_offset() {
+        let row = 22.0;
+        assert_eq!(outline_row_at(10.0, 0.0, 0.0, row, 5), Some(0));
+        assert_eq!(outline_row_at(45.0, 0.0, 0.0, row, 5), Some(2));
+        assert_eq!(outline_row_at(10.0, 0.0, 22.0, row, 5), Some(1));
+        assert_eq!(outline_row_at(10.0, 40.0, 22.0, row, 5), None);
+        assert_eq!(outline_row_at(10.0, 0.0, 22.0, row, 1), None);
+        assert_eq!(outline_row_at(-5.0, 0.0, 0.0, row, 5), None);
+        assert_eq!(outline_row_at(f32::NAN, 0.0, 0.0, row, 5), None);
+        assert_eq!(outline_row_at(10.0, 0.0, 0.0, 0.0, 5), None);
+    }
+
+    #[test]
+    fn outline_draws_indented_rows_and_an_empty_message() {
+        let mut fonts = Fonts::new();
+        fonts.load_system_fonts();
+        if fonts.db().is_empty() {
+            return;
+        }
+        let theme = Theme::light();
+        let mut pixmap = Pixmap::new(120, 80).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        let rows = vec![
+            OutlineRow {
+                text: "Title".into(),
+                depth: 0,
+                active: true,
+            },
+            OutlineRow {
+                text: "Section".into(),
+                depth: 1,
+                active: false,
+            },
+        ];
+        draw_outline(
+            &mut fonts,
+            &mut pixmap,
+            &rows,
+            0.0,
+            Rect::new(0.0, 0.0, 60.0, 60.0),
+            &theme,
+            SidebarStyle::default(),
+            "アウトラインなし",
+        );
+        // Outside the sidebar rect stays untouched.
+        for y in 0..80u32 {
+            for x in 60..120u32 {
+                let idx = (y * 120 + x) as usize * 4;
+                assert_eq!(&pixmap.data()[idx..idx + 4], [0, 255, 0, 255]);
+            }
+        }
+        // Empty outlines draw the placeholder without panicking.
+        draw_outline(
+            &mut fonts,
+            &mut pixmap,
+            &[],
+            0.0,
+            Rect::new(0.0, 0.0, 60.0, 60.0),
+            &theme,
+            SidebarStyle::default(),
+            "アウトラインなし",
+        );
     }
 
     #[test]

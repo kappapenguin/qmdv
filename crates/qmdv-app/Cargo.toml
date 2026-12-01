@@ -20,6 +20,7 @@ tiny-skia = "0.12"
 notify = "9"
 rfd = "0.18"
 arboard = "3"
+open = "5"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

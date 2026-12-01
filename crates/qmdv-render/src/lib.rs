@@ -23,8 +23,8 @@ pub use crate::code::{CodeView, TAB_WIDTH};
 pub use crate::draw::{draw, Rect, Viewport};
 pub use crate::fonts::Fonts;
 pub use crate::layout::{
-    content_height, layout_lines, CodeBlockStyles, Fragment, Glyph, HeightCache, LayoutKey,
-    LeftBar, Line, Marker, TextStyle,
+    content_height, layout_lines, table_column_widths, CodeBlockStyles, Decoration, Fragment,
+    Glyph, HeightCache, LayoutKey, LeftBar, Line, Marker, TextStyle,
 };
 pub use crate::selection::{CurrentMatch, Highlights, Selection, TextPos};
 pub use crate::theme::{Color, Theme};
@@ -158,6 +158,19 @@ impl Renderer {
             Some(snapshot) => selection::text_for(&snapshot.lines, selection),
             None => String::new(),
         }
+    }
+
+    /// Link destination under a device-space point (for click navigation).
+    ///
+    /// Clicks on a code view's gutter or on non-link text return `None`.
+    pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot.gutter_right.is_some_and(|right| x < right) {
+            return None;
+        }
+        let doc_x = x - snapshot.origin.0;
+        let doc_y = y - snapshot.origin.1 + snapshot.scroll_y;
+        selection::link_at(&snapshot.lines, doc_x, doc_y).map(str::to_owned)
     }
 
     /// Selection covering the currently laid-out lines.
@@ -674,6 +687,110 @@ mod tests {
             },
         );
         assert!((height - rendered).abs() < 0.01);
+    }
+
+    #[test]
+    fn table_header_text_is_visible_in_every_column() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse(
+            "| 項目 | 数量 | 単価 | メモ |\n| - | - | - | - |\n| a | b | c | d |\n",
+        );
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(640, 200).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 640.0,
+                height: 200.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let snapshot = renderer.snapshot().expect("snapshot");
+        let header = snapshot
+            .lines
+            .iter()
+            .find(|line| line.fragments.iter().any(|f| f.text == "項目"))
+            .expect("header line");
+        let mut boundaries: Vec<f32> = header
+            .decorations
+            .iter()
+            .filter(|decoration| decoration.w <= 1.5 && decoration.h > 3.0)
+            .map(|decoration| decoration.x)
+            .collect();
+        boundaries.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        boundaries.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(boundaries.len() >= 5, "missing grid: {boundaries:?}");
+        let y0 = header.y.round() as u32 + 2;
+        let y1 = ((header.y + header.height).round() as u32).saturating_sub(2);
+        for pair in boundaries.windows(2) {
+            let x0 = (pair[0] as u32).saturating_add(3);
+            let x1 = (pair[1] as u32).saturating_sub(3);
+            let mut dark = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let index = ((y * pixmap.width() + x) as usize) * 4;
+                    let pixel = &pixmap.data()[index..index + 4];
+                    if pixel[0] < 96 && pixel[1] < 96 && pixel[2] < 96 {
+                        dark += 1;
+                    }
+                }
+            }
+            assert!(
+                dark > 0,
+                "header column {x0}..{x1} has no visible text (background painted over it?)"
+            );
+        }
+    }
+
+    #[test]
+    fn renderer_link_at_maps_device_points_through_origin() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("intro\n\n[the link](https://example.com/page)\n");
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(420, 180).expect("pixmap");
+        let origin = (30.0, 50.0);
+        renderer.render_in(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 420.0,
+                height: 180.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+            origin,
+            Some(Rect::new(30.0, 50.0, 390.0, 130.0)),
+        );
+        let snapshot = renderer.snapshot().expect("snapshot");
+        let line = snapshot
+            .lines
+            .iter()
+            .find(|line| line.fragments.iter().any(|f| f.link.is_some()))
+            .expect("link line");
+        let fragment = line
+            .fragments
+            .iter()
+            .find(|f| f.link.is_some())
+            .expect("link fragment");
+        let glyph = fragment.glyphs.first().expect("glyph");
+        let x = origin.0 + glyph.x as f32 + 1.0;
+        let y = origin.1 + line.y + line.height * 0.5;
+        assert_eq!(
+            renderer.link_at(x, y).as_deref(),
+            Some("https://example.com/page")
+        );
+        // Device points outside the link (or the content) return nothing.
+        assert!(renderer.link_at(origin.0 + 2.0, origin.1 + 2.0).is_none());
     }
 
     #[test]

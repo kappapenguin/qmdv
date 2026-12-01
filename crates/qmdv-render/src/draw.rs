@@ -125,6 +125,34 @@ fn draw_line(
         );
     }
 
+    // Cell fills, table grid and inline-code backgrounds sit under the text.
+    for decoration in &line.decorations {
+        let x = origin_x + decoration.x;
+        let y = top + decoration.y;
+        if decoration.radius > 0.5 {
+            fill_round_rect(
+                pixmap,
+                x,
+                y,
+                decoration.w,
+                decoration.h,
+                decoration.radius,
+                decoration.color,
+                clip,
+            );
+        } else {
+            fill_rect(
+                pixmap,
+                x,
+                y,
+                decoration.w,
+                decoration.h,
+                decoration.color,
+                clip,
+            );
+        }
+    }
+
     // Selection and search highlights are painted under the glyphs.
     draw_highlights(
         pixmap, line, line_index, top, origin_x, theme, highlights, clip,
@@ -439,6 +467,44 @@ pub(crate) fn fill_rect(
         for xx in x0..x1 {
             blend_pixel(pixmap, xx, yy, clip, color, 255);
         }
+    }
+}
+
+/// Fill a rounded rectangle (used by inline-code backgrounds). Corners are
+/// approximated row by row; the radius is clamped to half the box.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_round_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: Color,
+    clip: &Clip,
+) {
+    let radius = radius.max(0.0).min(w.abs() * 0.5).min(h.abs() * 0.5);
+    if radius <= 0.5 || w <= 0.0 || h <= 0.0 {
+        fill_rect(pixmap, x, y, w, h, color, clip);
+        return;
+    }
+    let rows = h.ceil().max(1.0) as i32;
+    for row in 0..rows {
+        let fy = row as f32 + 0.5;
+        let dy = if fy < radius {
+            radius - fy
+        } else if fy > h - radius {
+            fy - (h - radius)
+        } else {
+            0.0
+        };
+        let inset = if dy > 0.0 {
+            radius - (radius * radius - dy * dy).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        let width = (w - inset * 2.0).max(1.0);
+        fill_rect(pixmap, x + inset, y + row as f32, width, 1.0, color, clip);
     }
 }
 

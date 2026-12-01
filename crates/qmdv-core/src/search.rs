@@ -223,6 +223,9 @@ fn append_inline_text(inlines: &[Inline], out: &mut String) {
             | Inline::Strikethrough(children) => append_inline_text(children, out),
             Inline::Link { children, .. } => append_inline_text(children, out),
             Inline::Image { alt, .. } => out.push_str(alt),
+            Inline::FootnoteReference { number, .. } => {
+                out.push_str(&number.to_string());
+            }
             Inline::SoftBreak | Inline::HardBreak => out.push(' '),
         }
     }

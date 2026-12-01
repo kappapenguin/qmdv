@@ -5,6 +5,7 @@
 //! the 1-based source line range it came from and a stable, dense `id` that the
 //! renderer uses as a height-cache key.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -13,6 +14,30 @@ use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag,
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Document {
     pub blocks: Vec<Block>,
+    /// Footnote definitions in reference order.
+    pub footnotes: Vec<Footnote>,
+    /// `(number, top-level block index)` of each definition rendered at the end
+    /// of [`Document::blocks`]; used to scroll a footnote reference to it.
+    pub footnote_targets: Vec<(usize, usize)>,
+}
+
+/// A GFM footnote definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Footnote {
+    pub name: String,
+    /// 1-based number assigned in order of first reference.
+    pub number: usize,
+    pub blocks: Vec<Block>,
+}
+
+/// A heading extracted from the document, for the table of contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineItem {
+    pub level: u8,
+    pub text: String,
+    pub slug: String,
+    /// Index into [`Document::blocks`].
+    pub block: usize,
 }
 
 /// A block-level element together with its 1-based source line range
@@ -108,6 +133,25 @@ pub enum AlertKind {
     Caution,
 }
 
+impl AlertKind {
+    /// Whether this quote is a GitHub alert.
+    pub fn is_alert(self) -> bool {
+        self != AlertKind::Plain
+    }
+
+    /// Upper-case title shown in the alert header (empty for plain quotes).
+    pub fn label(self) -> &'static str {
+        match self {
+            AlertKind::Plain => "",
+            AlertKind::Note => "NOTE",
+            AlertKind::Tip => "TIP",
+            AlertKind::Important => "IMPORTANT",
+            AlertKind::Warning => "WARNING",
+            AlertKind::Caution => "CAUTION",
+        }
+    }
+}
+
 /// Inline-level element kinds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
@@ -128,6 +172,11 @@ pub enum Inline {
     },
     SoftBreak,
     HardBreak,
+    /// A `[^label]` reference. `number` is assigned in first-reference order.
+    FootnoteReference {
+        name: String,
+        number: usize,
+    },
     /// Raw inline HTML kept as text.
     RawHtml(String),
 }
@@ -140,6 +189,7 @@ impl Document {
         options.insert(Options::ENABLE_TABLES);
         options.insert(Options::ENABLE_STRIKETHROUGH);
         options.insert(Options::ENABLE_TASKLISTS);
+        options.insert(Options::ENABLE_FOOTNOTES);
         options.insert(Options::ENABLE_GFM);
 
         let line_starts = line_starts(markdown);
@@ -149,6 +199,67 @@ impl Document {
             parser.feed(event, range);
         }
         parser.finish()
+    }
+
+    /// Number of top-level headings (cheap; no allocation).
+    pub fn heading_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|block| matches!(block.kind, BlockKind::Heading { .. }))
+            .count()
+    }
+
+    /// Top-level headings in document order (table of contents).
+    ///
+    /// Synthetic footnote headings are included, so the outline also lists the
+    /// appended definition section.
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        let mut items = Vec::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            if let BlockKind::Heading {
+                level,
+                inlines,
+                slug,
+            } = &block.kind
+            {
+                items.push(OutlineItem {
+                    level: *level,
+                    text: flatten_text(inlines),
+                    slug: slug.clone(),
+                    block: index,
+                });
+            }
+        }
+        items
+    }
+
+    /// Top-level block index of the heading whose anchor is `fragment`.
+    ///
+    /// Accepts a leading `#` and compares both the raw slug and its
+    /// GitHub-normalized form (case-insensitive).
+    pub fn find_heading(&self, fragment: &str) -> Option<usize> {
+        let fragment = fragment.trim_start_matches('#');
+        if fragment.is_empty() {
+            return None;
+        }
+        let normalized = slugify(fragment);
+        let lower = fragment.to_lowercase();
+        for (index, block) in self.blocks.iter().enumerate() {
+            if let BlockKind::Heading { slug, .. } = &block.kind {
+                if slug == fragment || *slug == normalized || slug.to_lowercase() == lower {
+                    return Some(index);
+                }
+            }
+        }
+        None
+    }
+
+    /// Top-level block index of the definition for footnote `number`.
+    pub fn footnote_index(&self, number: usize) -> Option<usize> {
+        self.footnote_targets
+            .iter()
+            .find(|(n, _)| *n == number)
+            .map(|(_, index)| *index)
     }
 }
 
@@ -214,6 +325,10 @@ enum Frame {
         in_head: bool,
         start_line: usize,
     },
+    Footnote {
+        name: String,
+        blocks: Vec<Block>,
+    },
 }
 
 /// A nested inline element being collected.
@@ -247,6 +362,10 @@ struct ParserState<'a> {
     stack: Vec<Frame>,
     leaf: Option<Leaf>,
     inline_stack: Vec<InlineBuilder>,
+    /// Footnote name (lower-cased) -> number, assigned in reference order.
+    footnote_numbers: HashMap<String, usize>,
+    next_footnote: usize,
+    footnotes: Vec<Footnote>,
 }
 
 impl<'a> ParserState<'a> {
@@ -259,6 +378,9 @@ impl<'a> ParserState<'a> {
             stack: Vec::new(),
             leaf: None,
             inline_stack: Vec::new(),
+            footnote_numbers: HashMap::new(),
+            next_footnote: 0,
+            footnotes: Vec::new(),
         }
     }
 
@@ -305,7 +427,20 @@ impl<'a> ParserState<'a> {
             }
             // Not produced with the options we enable, but keep the text so no
             // content is ever silently dropped.
-            Event::FootnoteReference(s) => self.push_inline(Inline::Text(s.into_string()), start),
+            Event::FootnoteReference(s) => {
+                let name = s.into_string();
+                let key = name.to_lowercase();
+                let number = match self.footnote_numbers.get(&key) {
+                    Some(number) => *number,
+                    None => {
+                        self.next_footnote += 1;
+                        let number = self.next_footnote;
+                        self.footnote_numbers.insert(key, number);
+                        number
+                    }
+                };
+                self.push_inline(Inline::FootnoteReference { name, number }, start);
+            }
             Event::InlineMath(s) | Event::DisplayMath(s) => {
                 self.push_inline(Inline::Code(s.into_string()), start);
             }
@@ -451,8 +586,14 @@ impl<'a> ParserState<'a> {
                 });
             }
             // Definition lists / metadata blocks are not enabled; ignore.
-            Tag::FootnoteDefinition(_)
-            | Tag::DefinitionList
+            Tag::FootnoteDefinition(name) => {
+                self.close_leaf(offset);
+                self.stack.push(Frame::Footnote {
+                    name: name.into_string(),
+                    blocks: Vec::new(),
+                });
+            }
+            Tag::DefinitionList
             | Tag::DefinitionListTitle
             | Tag::DefinitionListDefinition
             | Tag::MetadataBlock(_)
@@ -561,8 +702,20 @@ impl<'a> ParserState<'a> {
             | TagEnd::Strikethrough
             | TagEnd::Link
             | TagEnd::Image => self.close_inline(offset),
-            TagEnd::FootnoteDefinition
-            | TagEnd::DefinitionList
+            TagEnd::FootnoteDefinition => {
+                self.close_leaf(offset);
+                let frame = self.stack.pop().expect("balanced FootnoteDefinition");
+                let (name, blocks) = match frame {
+                    Frame::Footnote { name, blocks, .. } => (name, blocks),
+                    _ => unreachable!(),
+                };
+                self.footnotes.push(Footnote {
+                    name,
+                    number: 0, // assigned in `finish`
+                    blocks,
+                });
+            }
+            TagEnd::DefinitionList
             | TagEnd::DefinitionListTitle
             | TagEnd::DefinitionListDefinition
             | TagEnd::MetadataBlock(_)
@@ -687,9 +840,9 @@ impl<'a> ParserState<'a> {
 
     fn push_block(&mut self, block: Block) {
         match self.stack.last_mut() {
-            Some(Frame::Quote { blocks, .. }) | Some(Frame::Item { blocks, .. }) => {
-                blocks.push(block)
-            }
+            Some(Frame::Quote { blocks, .. })
+            | Some(Frame::Item { blocks, .. })
+            | Some(Frame::Footnote { blocks, .. }) => blocks.push(block),
             Some(_) => {} // Table / List frames do not directly hold blocks.
             None => self.root.push(block),
         }
@@ -701,7 +854,109 @@ impl<'a> ParserState<'a> {
         self.close_leaf(self.text_len.saturating_sub(1));
         debug_assert!(self.inline_stack.is_empty());
         debug_assert!(self.leaf.is_none());
-        Document { blocks: self.root }
+        finish_document(
+            std::mem::take(&mut self.root),
+            std::mem::take(&mut self.footnotes),
+            &self.footnote_numbers,
+            &mut self.next_footnote,
+            &mut self.next_id,
+        )
+    }
+}
+
+fn finish_document(
+    mut root: Vec<Block>,
+    mut footnotes: Vec<Footnote>,
+    footnote_numbers: &HashMap<String, usize>,
+    next_footnote: &mut usize,
+    next_id: &mut usize,
+) -> Document {
+    let mut used = HashSet::new();
+    dedupe_slugs(&mut root, &mut used);
+
+    for def in footnotes.iter_mut() {
+        match footnote_numbers.get(&def.name.to_lowercase()) {
+            Some(number) => def.number = *number,
+            None => {
+                *next_footnote += 1;
+                def.number = *next_footnote;
+            }
+        }
+    }
+    footnotes.sort_by_key(|def| def.number);
+
+    let mut footnote_targets = Vec::new();
+    if !footnotes.is_empty() {
+        let slug = dedupe_slug("脚注", &mut used);
+        root.push(Block::new(
+            *next_id,
+            BlockKind::Heading {
+                level: 2,
+                inlines: vec![Inline::Text("脚注".to_owned())],
+                slug,
+            },
+            0,
+            0,
+        ));
+        *next_id += 1;
+        for def in footnotes.iter() {
+            let index = root.len();
+            root.push(Block::new(
+                *next_id,
+                BlockKind::List {
+                    ordered: true,
+                    start: def.number as u64,
+                    items: vec![ListItem {
+                        blocks: def.blocks.clone(),
+                        checked: None,
+                    }],
+                },
+                0,
+                0,
+            ));
+            *next_id += 1;
+            footnote_targets.push((def.number, index));
+        }
+    }
+
+    Document {
+        blocks: root,
+        footnotes,
+        footnote_targets,
+    }
+}
+
+/// GitHub-style unique anchor slug: the first occurrence keeps its slug and
+/// later duplicates become `slug-1`, `slug-2`, …
+fn dedupe_slug(slug: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(slug.to_owned()) {
+        return slug.to_owned();
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{slug}-{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn dedupe_slugs(blocks: &mut [Block], used: &mut HashSet<String>) {
+    for block in blocks {
+        match &mut block.kind {
+            BlockKind::Heading { slug, .. } => {
+                let base = slug.clone();
+                *slug = dedupe_slug(&base, used);
+            }
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    dedupe_slugs(&mut item.blocks, used);
+                }
+            }
+            BlockKind::Quote { blocks, .. } => dedupe_slugs(blocks, used),
+            _ => {}
+        }
     }
 }
 
@@ -764,6 +1019,7 @@ fn flatten_text(inlines: &[Inline]) -> String {
             | Inline::Strikethrough(children) => out.push_str(&flatten_text(children)),
             Inline::Link { children, .. } => out.push_str(&flatten_text(children)),
             Inline::Image { alt, .. } => out.push_str(alt),
+            Inline::FootnoteReference { number, .. } => out.push_str(&number.to_string()),
             Inline::SoftBreak | Inline::HardBreak => out.push(' '),
         }
     }
@@ -1028,5 +1284,129 @@ mod tests {
     #[test]
     fn empty_document_parses_to_no_blocks() {
         assert!(parse("").blocks.is_empty());
+    }
+
+    // --- Phase 3b: footnotes, slugs, outline, alerts ---
+
+    fn paragraph_inlines(kind: &BlockKind) -> &[Inline] {
+        match kind {
+            BlockKind::Paragraph { inlines } => inlines,
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_footnote_reference_and_definition() {
+        let doc = parse("text[^note]\n\n[^note]: the definition\n");
+        let inlines = paragraph_inlines(&doc.blocks[0].kind);
+        assert!(matches!(
+            inlines[1],
+            Inline::FootnoteReference { number: 1, .. }
+        ));
+        assert_eq!(doc.footnotes.len(), 1);
+        assert_eq!(doc.footnotes[0].name, "note");
+        assert_eq!(doc.footnotes[0].number, 1);
+        assert!(matches!(
+            doc.footnotes[0].blocks[0].kind,
+            BlockKind::Paragraph { .. }
+        ));
+
+        // The definitions are rendered at the end as a "脚注" section + list.
+        let heading = doc
+            .blocks
+            .iter()
+            .position(
+                |block| matches!(&block.kind, BlockKind::Heading { slug, .. } if slug == "脚注"),
+            )
+            .expect("footnote heading");
+        let list_index = doc.footnote_index(1).expect("footnote target");
+        assert_eq!(list_index, heading + 1);
+        match &doc.blocks[list_index].kind {
+            BlockKind::List { ordered, start, .. } => {
+                assert!(ordered);
+                assert_eq!(*start, 1);
+            }
+            other => panic!("expected footnote list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn footnote_numbers_follow_reference_order() {
+        let doc = parse("first[^b] second[^a]\n\n[^a]: A\n[^b]: B\n");
+        let numbers: Vec<usize> = doc.footnotes.iter().map(|def| def.number).collect();
+        assert_eq!(numbers, vec![1, 2]);
+        assert_eq!(doc.footnotes[0].name, "b");
+        assert_eq!(doc.footnotes[1].name, "a");
+        // Repeated references keep the first number.
+        let doc = parse("a[^x] b[^x]\n\n[^x]: X\n");
+        for block in &doc.blocks {
+            if let BlockKind::Paragraph { inlines } = &block.kind {
+                for inline in inlines {
+                    if let Inline::FootnoteReference { number, .. } = inline {
+                        assert_eq!(*number, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_heading_slugs_get_numeric_suffixes() {
+        let kinds = blocks("# Intro\n\n## Intro\n\n### Intro\n");
+        let slugs: Vec<String> = kinds
+            .iter()
+            .filter_map(|kind| match kind {
+                BlockKind::Heading { slug, .. } => Some(slug.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slugs, vec!["intro", "intro-1", "intro-2"]);
+    }
+
+    #[test]
+    fn outline_lists_levels_text_and_slugs() {
+        let doc = parse("# Title\n\ntext\n\n## 日本語の節\n\n### Deep\n");
+        let outline = doc.outline();
+        assert_eq!(outline.len(), 3);
+        assert_eq!(outline[0].level, 1);
+        assert_eq!(outline[0].text, "Title");
+        assert_eq!(outline[0].slug, "title");
+        assert_eq!(outline[1].level, 2);
+        assert_eq!(outline[1].text, "日本語の節");
+        assert_eq!(outline[1].slug, "日本語の節");
+        assert_eq!(outline[1].block, 2);
+        assert_eq!(outline[2].level, 3);
+    }
+
+    #[test]
+    fn find_heading_accepts_hash_and_normalized_slugs() {
+        let doc = parse("# Hello, World!\n");
+        assert_eq!(doc.find_heading("#hello-world"), Some(0));
+        assert_eq!(doc.find_heading("Hello World"), Some(0));
+        assert_eq!(doc.find_heading("#missing"), None);
+    }
+
+    #[test]
+    fn alert_kinds_are_case_insensitive_and_first_line_only() {
+        for (text, expected) in [
+            ("> [!note]\n> body\n", AlertKind::Note),
+            ("> [!Note]\n> body\n", AlertKind::Note),
+            ("> [!TIP]\n> body\n", AlertKind::Tip),
+            ("> [!Important]\n> body\n", AlertKind::Important),
+            ("> [!WARNING]\n> body\n", AlertKind::Warning),
+            ("> [!caution]\n> body\n", AlertKind::Caution),
+        ] {
+            let kinds = blocks(text);
+            match &kinds[0] {
+                BlockKind::Quote { kind, .. } => assert_eq!(*kind, expected, "{text:?}"),
+                other => panic!("expected quote, got {other:?}"),
+            }
+        }
+        // A marker that is not on the first line stays a plain quote.
+        let kinds = blocks("> body\n> [!NOTE]\n");
+        match &kinds[0] {
+            BlockKind::Quote { kind, .. } => assert_eq!(*kind, AlertKind::Plain),
+            other => panic!("expected quote, got {other:?}"),
+        }
     }
 }

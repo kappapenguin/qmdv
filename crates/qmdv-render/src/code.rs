@@ -387,6 +387,7 @@ fn make_fragment(
             code: true,
             link: false,
         },
+        link: None,
         glyphs,
     })
 }
@@ -534,6 +535,7 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
             left_bars: Vec::new(),
             rule: false,
             marker: None,
+            decorations: Vec::new(),
         });
     }
 
@@ -549,6 +551,7 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
             left_bars: Vec::new(),
             rule: false,
             marker: None,
+            decorations: Vec::new(),
         });
         rows = 1;
     }

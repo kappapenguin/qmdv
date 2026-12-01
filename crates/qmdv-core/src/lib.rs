@@ -6,6 +6,7 @@
 
 pub mod doc;
 pub mod lines;
+pub mod links;
 pub mod search;
 pub mod tabs;
 pub mod tree;

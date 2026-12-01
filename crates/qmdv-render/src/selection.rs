@@ -148,6 +148,35 @@ fn snap_boundary(text: &str, mut byte: usize) -> usize {
     byte
 }
 
+/// Destination URL of the link fragment under document-space `(x, y)`.
+pub fn link_at(lines: &[Line], x: f32, y: f32) -> Option<&str> {
+    if lines.is_empty() {
+        return None;
+    }
+    let line_index = lines
+        .iter()
+        .position(|line| y < line.y + line.height)
+        .unwrap_or(lines.len() - 1);
+    let line = &lines[line_index];
+    for fragment in &line.fragments {
+        let Some(url) = fragment.link.as_deref() else {
+            continue;
+        };
+        let Some(first) = fragment.glyphs.first() else {
+            continue;
+        };
+        let right = fragment
+            .glyphs
+            .last()
+            .map(|g| g.x as f32 + g.w.max(1.0))
+            .unwrap_or(first.x as f32);
+        if x >= first.x as f32 - 1.0 && x <= right + 1.0 {
+            return Some(url);
+        }
+    }
+    None
+}
+
 /// Byte span selected inside `fragment` at `line` / `frag`, or `None`.
 ///
 /// The span is clamped to the fragment's [`Fragment::byte_range`].
