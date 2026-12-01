@@ -27,6 +27,21 @@
         app:showAsAction="ifRoom" />
 
     <item
+        android:id="@+id/action_theme_system"
+        android:title="システムテーマに戻す"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_zoom_in"
+        android:title="文字を大きく"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_zoom_out"
+        android:title="文字を小さく"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/action_close_tab"
         android:title="タブを閉じる"
         app:showAsAction="never" />

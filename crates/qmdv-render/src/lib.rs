@@ -20,6 +20,7 @@ pub mod mermaid;
 pub mod scrollbar;
 pub mod searchbar;
 pub mod selection;
+pub mod settings_panel;
 pub mod sidebar;
 pub mod tabs;
 mod theme;

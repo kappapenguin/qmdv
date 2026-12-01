@@ -49,7 +49,9 @@ pub(crate) fn draw_text(fonts: &mut Fonts, pixmap: &mut Pixmap, text: UiText<'_>
         buffer.set_text(
             font_system,
             text.text,
-            &Attrs::new().color(text.color.to_cosmic()),
+            &Attrs::new()
+                .color(text.color.to_cosmic())
+                .weight(cosmic_text::Weight(400)),
             Shaping::Advanced,
             None,
         );

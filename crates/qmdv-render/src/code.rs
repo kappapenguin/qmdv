@@ -89,6 +89,7 @@ pub(crate) struct GutterEntry {
 struct CodeMetricKey {
     width: f32,
     base_font_size: f32,
+    font_weight: u16,
     line_height_factor: f32,
     wrap: bool,
     tab_width: usize,
@@ -123,6 +124,7 @@ impl CodeMetrics {
         let key = CodeMetricKey {
             width,
             base_font_size: theme.base_font_size,
+            font_weight: theme.font_weight,
             line_height_factor: theme.line_height_factor,
             wrap,
             tab_width: TAB_WIDTH,
@@ -242,6 +244,7 @@ pub(crate) fn layout_code(
                     top: cursor_y,
                     width: text_width,
                     font_size,
+                    font_weight: theme.font_weight,
                     line_height,
                     wrap: view.wrap,
                     default_color: theme.code_text,
@@ -288,6 +291,8 @@ pub(crate) struct CodeRowSpec<'a> {
     pub top: f32,
     pub width: f32,
     pub font_size: f32,
+    /// Base weight for plain code text (highlight-bold adds 300).
+    pub font_weight: u16,
     pub line_height: f32,
     pub wrap: bool,
     pub default_color: Color,
@@ -313,15 +318,23 @@ fn highlight_color(style: HighlightStyle) -> Color {
     Color::rgb(style.fg.r, style.fg.g, style.fg.b)
 }
 
-fn attrs_for_style(style: HighlightStyle, metadata: usize) -> (Attrs<'static>, RowRunStyle) {
+fn attrs_for_style(
+    style: HighlightStyle,
+    metadata: usize,
+    base_weight: u16,
+) -> (Attrs<'static>, RowRunStyle) {
     let color = highlight_color(style);
+    let weight = if style.bold {
+        u32::from(base_weight) + u32::from(qmdv_core::settings::BOLD_WEIGHT_DELTA)
+    } else {
+        u32::from(base_weight)
+    }
+    .min(900) as u16;
     let mut attrs = Attrs::new()
         .family(Family::Monospace)
         .color(color.to_cosmic())
-        .metadata(metadata);
-    if style.bold {
-        attrs = attrs.weight(cosmic_text::Weight::BOLD);
-    }
+        .metadata(metadata)
+        .weight(cosmic_text::Weight(weight));
     if style.italic {
         attrs = attrs.style(cosmic_text::Style::Italic);
     }
@@ -335,12 +348,13 @@ fn attrs_for_style(style: HighlightStyle, metadata: usize) -> (Attrs<'static>, R
     )
 }
 
-fn plain_attrs(color: Color, metadata: usize) -> (Attrs<'static>, RowRunStyle) {
+fn plain_attrs(color: Color, metadata: usize, base_weight: u16) -> (Attrs<'static>, RowRunStyle) {
     (
         Attrs::new()
             .family(Family::Monospace)
             .color(color.to_cosmic())
-            .metadata(metadata),
+            .metadata(metadata)
+            .weight(cosmic_text::Weight(base_weight.clamp(100, 900))),
         RowRunStyle {
             color,
             bold: false,
@@ -427,7 +441,7 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
         let start = snap_boundary(spec.text, span.range.start.max(covered));
         let end = snap_boundary(spec.text, span.range.end.max(start));
         if start > covered {
-            let (attrs, style) = plain_attrs(spec.default_color, spans.len() + 1);
+            let (attrs, style) = plain_attrs(spec.default_color, spans.len() + 1, spec.font_weight);
             push_piece(
                 &mut spans,
                 &mut styles,
@@ -437,7 +451,7 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
             );
         }
         if end > start {
-            let (attrs, style) = attrs_for_style(span.style, spans.len() + 1);
+            let (attrs, style) = attrs_for_style(span.style, spans.len() + 1, spec.font_weight);
             push_piece(
                 &mut spans,
                 &mut styles,
@@ -449,11 +463,11 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
         covered = covered.max(end);
     }
     if covered < spec.text.len() {
-        let (attrs, style) = plain_attrs(spec.default_color, spans.len() + 1);
+        let (attrs, style) = plain_attrs(spec.default_color, spans.len() + 1, spec.font_weight);
         push_piece(&mut spans, &mut styles, &spec.text[covered..], attrs, style);
     }
     if spans.is_empty() {
-        let (attrs, style) = plain_attrs(spec.default_color, 1);
+        let (attrs, style) = plain_attrs(spec.default_color, 1, spec.font_weight);
         push_piece(&mut spans, &mut styles, spec.text, attrs, style);
     }
 

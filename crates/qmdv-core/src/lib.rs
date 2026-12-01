@@ -9,6 +9,7 @@ pub mod html;
 pub mod lines;
 pub mod links;
 pub mod search;
+pub mod settings;
 pub mod tabs;
 pub mod tree;
 pub mod version;

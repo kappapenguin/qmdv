@@ -156,6 +156,10 @@ pub struct Theme {
 
     /// Base body font size in logical pixels.
     pub base_font_size: f32,
+    /// Base body font weight (100..=900, multiples of 100 recommended).
+    /// Strong text uses `weight + 300` and headings `weight + 200`, clamped to
+    /// 900 so hierarchy survives heavy body weights.
+    pub font_weight: u16,
     /// Line height as a multiple of the font size.
     pub line_height_factor: f32,
     /// Font size multipliers for heading levels 1..=6.
@@ -267,6 +271,7 @@ impl Theme {
             search_highlight: Color::rgba(0xff, 0xd5, 0x00, 0x8c),
             search_highlight_current: Color::rgba(0xff, 0x96, 0x00, 0xd0),
             base_font_size: 16.0,
+            font_weight: 400,
             line_height_factor: 1.5,
             heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
             block_gap: 8.0,
@@ -367,6 +372,7 @@ impl Theme {
             search_highlight: Color::rgba(0xbb, 0x80, 0x09, 0x8c),
             search_highlight_current: Color::rgba(0xf0, 0x88, 0x3e, 0xd0),
             base_font_size: 16.0,
+            font_weight: 400,
             line_height_factor: 1.5,
             heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
             block_gap: 8.0,

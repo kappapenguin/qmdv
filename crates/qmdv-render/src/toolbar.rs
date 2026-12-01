@@ -29,6 +29,7 @@ pub enum ToolbarAction {
     ZoomReset,
     ZoomIn,
     ToggleWrap,
+    Settings,
 }
 
 impl ToolbarAction {
@@ -62,6 +63,7 @@ impl ToolbarAction {
             ToolbarAction::ZoomReset => "1:1",
             ToolbarAction::ZoomIn => "\u{ff0b}", // ＋
             ToolbarAction::ToggleWrap => "Wrap",
+            ToolbarAction::Settings => "\u{2699}", // ⚙
         }
     }
 }
@@ -134,7 +136,7 @@ impl ToolbarStyle {
 }
 
 /// Toolbar slots from left to right.
-const SLOTS: [(ToolbarItemKind, ToolbarAction); 12] = [
+const SLOTS: [(ToolbarItemKind, ToolbarAction); 13] = [
     (ToolbarItemKind::Button, ToolbarAction::ToggleSidebar),
     (ToolbarItemKind::Button, ToolbarAction::OpenFile),
     (ToolbarItemKind::Button, ToolbarAction::OpenFolder),
@@ -147,11 +149,12 @@ const SLOTS: [(ToolbarItemKind, ToolbarAction); 12] = [
     (ToolbarItemKind::Button, ToolbarAction::ZoomIn),
     (ToolbarItemKind::Button, ToolbarAction::ZoomReset),
     (ToolbarItemKind::Button, ToolbarAction::ToggleWrap),
+    (ToolbarItemKind::Button, ToolbarAction::Settings),
 ];
 
 /// Clickable actions in display order (the zoom label is excluded).
 #[cfg(test)]
-const ACTIONS: [ToolbarAction; 11] = [
+const ACTIONS: [ToolbarAction; 12] = [
     ToolbarAction::ToggleSidebar,
     ToolbarAction::OpenFile,
     ToolbarAction::OpenFolder,
@@ -163,6 +166,7 @@ const ACTIONS: [ToolbarAction; 11] = [
     ToolbarAction::ZoomIn,
     ToolbarAction::ZoomReset,
     ToolbarAction::ToggleWrap,
+    ToolbarAction::Settings,
 ];
 
 /// Computed toolbar layout for one frame.

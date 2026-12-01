@@ -18,6 +18,10 @@ use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use qmdv_core::links::{classify_link, LinkTarget};
 use qmdv_core::search::{text_index, SearchState, TextIndex};
+use qmdv_core::settings::{
+    parse_hex_color, BaseTheme, KeySpec, Settings, ThemeMode, FONT_SIZE_MAX, FONT_SIZE_MIN,
+    FONT_WEIGHT_MAX, FONT_WEIGHT_MIN, SCROLL_LINES_MAX, SCROLL_LINES_MIN,
+};
 use qmdv_core::tabs::{TabId, TabKind, TabSet};
 use qmdv_core::tree::{path_key as normalize_path_key, path_starts_with, TreeState};
 use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_FULL_FILE_BYTES};
@@ -26,6 +30,7 @@ use qmdv_render::context_menu::{
 };
 use qmdv_render::scrollbar::{draw_scrollbar, in_hover_zone, ScrollbarGeometry, ScrollbarHit};
 use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
+use qmdv_render::settings_panel::{draw_settings_panel, SettingsAction, SettingsPanel};
 use qmdv_render::sidebar::{
     draw_outline, draw_sidebar, outline_row_at, sidebar_content_rect, sidebar_tab_hit, OutlineRow,
     SidebarMode, SidebarStyle,
@@ -44,7 +49,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Theme as WindowTheme, Window, WindowId};
 
 const USAGE: &str = "usage: qmdv [<file>|<dir> ...] [--bench-startup <file>] [--help] [--version]";
@@ -71,6 +76,7 @@ qmdv は Markdown とコードの**閲覧に特化した**軽量ビューアで�
 | テーマ切替 | `Ctrl+Shift+P` |
 | ズーム | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
 | コードの折り返し | `Alt+Z` |
+| 設定パネル（テーマ / フォント / ショートカット） | `Ctrl+,` |
 
 左のツリーからファイルを選ぶと、タブで開きます。
 "#;
@@ -87,6 +93,13 @@ const ZOOM_STEP: f32 = 0.1;
 const RELOAD_DEBOUNCE_MS: u64 = 80;
 /// Keep the overlay scrollbar visible this long after a wheel/key scroll.
 const SCROLLBAR_LINGER_MS: u64 = 700;
+/// Coalesce rapid settings edits (font/weight/scroll buttons, typing) into one
+/// write.
+const SETTINGS_SAVE_DEBOUNCE_MS: u64 = 200;
+/// Coalesce filesystem events for one external settings edit.
+const SETTINGS_RELOAD_DEBOUNCE_MS: u64 = 150;
+/// Ignore watcher echoes of our own save for this long.
+const SETTINGS_SAVE_ECHO_MS: u64 = 400;
 
 /// An in-progress overlay-scrollbar drag.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,6 +135,8 @@ enum UserEvent {
     WebIpc {
         body: String,
     },
+    /// `settings.json` was created/modified outside the app.
+    SettingsChanged,
 }
 
 /// Syntactically parsed command line (no filesystem access).
@@ -377,7 +392,21 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
 
-    let mut app = App::new(initial_tabs, Some(tree_root), cli.bench, started, proxy);
+    let (settings, settings_warning) = qmdv_core::settings::load_default();
+    if let Some(warning) = settings_warning {
+        eprintln!("qmdv: {warning}");
+    }
+    let settings_path = qmdv_core::settings::config_path();
+
+    let mut app = App::new(
+        initial_tabs,
+        Some(tree_root),
+        cli.bench,
+        started,
+        proxy,
+        settings,
+        settings_path,
+    );
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("qmdv: event loop error: {e}");
         std::process::exit(1);
@@ -413,6 +442,293 @@ fn sidebar_scroll_delta(dy: f32, row_height: f32) -> f32 {
     } else {
         dy.signum() * row_height * 3.0
     }
+}
+
+/// Effective light/dark choice for a theme mode.
+fn resolve_theme_dark(
+    mode: ThemeMode,
+    custom: &qmdv_core::settings::CustomTheme,
+    os_dark: bool,
+) -> bool {
+    match mode {
+        ThemeMode::System => os_dark,
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::Custom => custom.base == BaseTheme::Dark,
+    }
+}
+
+/// Build the render theme for the current settings + zoom.
+fn build_theme(settings: &Settings, os_dark: bool, zoom: f32) -> Theme {
+    let dark = resolve_theme_dark(settings.theme, &settings.custom_theme, os_dark);
+    let mut theme = Theme::for_dark(dark);
+    if settings.theme == ThemeMode::Custom {
+        apply_custom_colors(&mut theme, &settings.custom_theme);
+    }
+    theme.font_weight = settings.font_weight;
+    theme.base_font_size = settings.font_size * zoom;
+    theme
+}
+
+/// Overlay the custom-theme color map onto a base palette. Unknown keys and
+/// unparsable values are ignored.
+fn apply_custom_colors(theme: &mut Theme, custom: &qmdv_core::settings::CustomTheme) {
+    fn color(custom: &qmdv_core::settings::CustomTheme, key: &str) -> Option<qmdv_render::Color> {
+        custom
+            .colors
+            .get(key)
+            .and_then(|value| parse_hex_color(value))
+            .map(|(r, g, b, a)| qmdv_render::Color::rgba(r, g, b, a))
+    }
+    macro_rules! apply {
+        ($($key:literal => $field:ident),* $(,)?) => {
+            $(
+                if let Some(value) = color(custom, $key) {
+                    theme.$field = value;
+                }
+            )*
+        };
+    }
+    apply!(
+        "background" => background,
+        "text" => text,
+        "heading" => heading,
+        "link" => link,
+        "code_text" => code_text,
+        "code_bg" => code_bg,
+        "inline_code_bg" => inline_code_bg,
+        "inline_code_fg" => inline_code_fg,
+        "code_line_number" => code_line_number,
+        "quote_text" => quote_text,
+        "quote_bar" => quote_bar,
+        "rule" => rule,
+        "marker" => marker,
+        "table_header_bg" => table_header_bg,
+        "table_border" => table_border,
+        "task_checked" => task_checked,
+        "task_unchecked" => task_unchecked,
+        "kbd_bg" => kbd_bg,
+        "kbd_border" => kbd_border,
+        "kbd_text" => kbd_text,
+        "image_bg" => image_bg,
+        "image_border" => image_border,
+        "image_text" => image_text,
+        "details_marker" => details_marker,
+        "tab_bar_bg" => tab_bar_bg,
+        "tab_active_bg" => tab_active_bg,
+        "tab_inactive_bg" => tab_inactive_bg,
+        "tab_text" => tab_text,
+        "tab_active_text" => tab_active_text,
+        "tab_border" => tab_border,
+        "tab_close" => tab_close,
+        "tab_updated" => tab_updated,
+        "tab_error" => tab_error,
+        "toolbar_bg" => toolbar_bg,
+        "toolbar_border" => toolbar_border,
+        "toolbar_text" => toolbar_text,
+        "toolbar_icon" => toolbar_text,
+        "toolbar_active_text" => toolbar_active_text,
+        "toolbar_disabled" => toolbar_disabled,
+        "toolbar_hover_bg" => toolbar_hover_bg,
+        "toolbar_active_bg" => toolbar_active_bg,
+        "sidebar_tab_bg" => sidebar_tab_bg,
+        "sidebar_tab_active_bg" => sidebar_tab_active_bg,
+        "sidebar_tab_text" => sidebar_tab_text,
+        "sidebar_tab_active_text" => sidebar_tab_active_text,
+        "scrollbar_track" => scrollbar_track,
+        "scrollbar_thumb" => scrollbar_thumb,
+        "scrollbar_thumb_hover" => scrollbar_thumb_hover,
+        "menu_bg" => menu_bg,
+        "menu_border" => menu_border,
+        "menu_text" => menu_text,
+        "menu_disabled" => menu_disabled,
+        "menu_hover_bg" => menu_hover_bg,
+        "sidebar_bg" => sidebar_bg,
+        "sidebar_text" => sidebar_text,
+        "sidebar_dir" => sidebar_dir,
+        "sidebar_selected_bg" => sidebar_selected_bg,
+        "sidebar_border" => sidebar_border,
+        "splitter" => splitter,
+        "search_bar_bg" => search_bar_bg,
+        "search_bar_text" => search_bar_text,
+        "search_bar_border" => search_bar_border,
+        "selection_bg" => selection_bg,
+        "search_highlight" => search_highlight,
+        "search_highlight_current" => search_highlight_current,
+    );
+}
+
+/// Canonical key spec -> command id. Duplicate bindings keep the first
+/// command (the panel unbinds the loser when a key is reassigned).
+fn build_shortcut_index(settings: &Settings) -> HashMap<String, String> {
+    let mut index = HashMap::new();
+    for info in qmdv_core::settings::COMMANDS.iter() {
+        let Some(value) = settings.shortcuts.get(info.id) else {
+            continue;
+        };
+        if value.trim().is_empty() {
+            continue;
+        }
+        if let Ok(spec) = KeySpec::parse(value) {
+            index
+                .entry(spec.canonical())
+                .or_insert_with(|| info.id.to_owned());
+        }
+    }
+    index
+}
+
+/// Whether two settings snapshots require a full layout/glyph reset.
+fn settings_appearance_differs(a: &Settings, b: &Settings) -> bool {
+    a.theme != b.theme
+        || a.custom_theme != b.custom_theme
+        || a.font_size != b.font_size
+        || a.font_weight != b.font_weight
+}
+
+/// The earlier of two optional deadlines.
+fn min_deadline(current: Option<Instant>, candidate: Option<Instant>) -> Option<Instant> {
+    match (current, candidate) {
+        (Some(current), Some(candidate)) => Some(current.min(candidate)),
+        (current, None) => current,
+        (None, candidate) => candidate,
+    }
+}
+
+/// Convert a `winit` key event into a normalized [`KeySpec`].
+fn event_key_spec(event: &winit::event::KeyEvent, modifiers: ModifiersState) -> Option<KeySpec> {
+    let key = event_key_name(event)?;
+    KeySpec::new(
+        modifiers.control_key(),
+        modifiers.shift_key(),
+        modifiers.alt_key(),
+        modifiers.super_key(),
+        &key,
+    )
+}
+
+/// Normalized key name for a `winit` event.
+///
+/// Logical characters win (layout aware); named keys cover function keys and
+/// navigation; the physical code is only a fallback for dead/composition keys.
+fn event_key_name(event: &winit::event::KeyEvent) -> Option<String> {
+    if let Key::Character(text) = &event.logical_key {
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            return Some(ch.to_lowercase().collect());
+        }
+    }
+    if let Key::Named(named) = event.logical_key {
+        if let Some(name) = named_key_name(named) {
+            return Some(name.to_owned());
+        }
+    }
+    physical_key_name(event.physical_key)
+}
+
+fn named_key_name(key: NamedKey) -> Option<&'static str> {
+    Some(match key {
+        NamedKey::Escape => "escape",
+        NamedKey::Enter => "enter",
+        NamedKey::Tab => "tab",
+        NamedKey::Space => "space",
+        NamedKey::Backspace => "backspace",
+        NamedKey::Delete => "delete",
+        NamedKey::Insert => "insert",
+        NamedKey::Home => "home",
+        NamedKey::End => "end",
+        NamedKey::PageUp => "pageup",
+        NamedKey::PageDown => "pagedown",
+        NamedKey::ArrowUp => "up",
+        NamedKey::ArrowDown => "down",
+        NamedKey::ArrowLeft => "left",
+        NamedKey::ArrowRight => "right",
+        NamedKey::Pause => "pause",
+        NamedKey::PrintScreen => "printscreen",
+        NamedKey::F1 => "f1",
+        NamedKey::F2 => "f2",
+        NamedKey::F3 => "f3",
+        NamedKey::F4 => "f4",
+        NamedKey::F5 => "f5",
+        NamedKey::F6 => "f6",
+        NamedKey::F7 => "f7",
+        NamedKey::F8 => "f8",
+        NamedKey::F9 => "f9",
+        NamedKey::F10 => "f10",
+        NamedKey::F11 => "f11",
+        NamedKey::F12 => "f12",
+        NamedKey::F13 => "f13",
+        NamedKey::F14 => "f14",
+        NamedKey::F15 => "f15",
+        NamedKey::F16 => "f16",
+        NamedKey::F17 => "f17",
+        NamedKey::F18 => "f18",
+        NamedKey::F19 => "f19",
+        NamedKey::F20 => "f20",
+        NamedKey::F21 => "f21",
+        NamedKey::F22 => "f22",
+        NamedKey::F23 => "f23",
+        NamedKey::F24 => "f24",
+        _ => return None,
+    })
+}
+
+/// Physical fallback for keys whose logical value is dead/unidentified.
+fn physical_key_name(key: PhysicalKey) -> Option<String> {
+    let PhysicalKey::Code(code) = key else {
+        return None;
+    };
+    let name = match code {
+        KeyCode::KeyA => "a",
+        KeyCode::KeyB => "b",
+        KeyCode::KeyC => "c",
+        KeyCode::KeyD => "d",
+        KeyCode::KeyE => "e",
+        KeyCode::KeyF => "f",
+        KeyCode::KeyG => "g",
+        KeyCode::KeyH => "h",
+        KeyCode::KeyI => "i",
+        KeyCode::KeyJ => "j",
+        KeyCode::KeyK => "k",
+        KeyCode::KeyL => "l",
+        KeyCode::KeyM => "m",
+        KeyCode::KeyN => "n",
+        KeyCode::KeyO => "o",
+        KeyCode::KeyP => "p",
+        KeyCode::KeyQ => "q",
+        KeyCode::KeyR => "r",
+        KeyCode::KeyS => "s",
+        KeyCode::KeyT => "t",
+        KeyCode::KeyU => "u",
+        KeyCode::KeyV => "v",
+        KeyCode::KeyW => "w",
+        KeyCode::KeyX => "x",
+        KeyCode::KeyY => "y",
+        KeyCode::KeyZ => "z",
+        KeyCode::Digit0 => "0",
+        KeyCode::Digit1 => "1",
+        KeyCode::Digit2 => "2",
+        KeyCode::Digit3 => "3",
+        KeyCode::Digit4 => "4",
+        KeyCode::Digit5 => "5",
+        KeyCode::Digit6 => "6",
+        KeyCode::Digit7 => "7",
+        KeyCode::Digit8 => "8",
+        KeyCode::Digit9 => "9",
+        KeyCode::Comma => ",",
+        KeyCode::Period => ".",
+        KeyCode::Semicolon => ";",
+        KeyCode::Quote => "'",
+        KeyCode::Slash => "/",
+        KeyCode::Backslash => "\\",
+        KeyCode::BracketLeft => "[",
+        KeyCode::BracketRight => "]",
+        KeyCode::Minus => "-",
+        KeyCode::Equal => "=",
+        KeyCode::Backquote => "`",
+        _ => return None,
+    };
+    Some(name.to_owned())
 }
 
 /// Scroll offset that keeps the document fraction at the viewport center
@@ -584,8 +900,15 @@ struct WindowState {
     code_highlights: HashMap<TabId, Arc<HighlightJob>>,
     theme: Theme,
     dark: bool,
-    /// The user toggled the theme manually; stop following the OS theme.
-    manual_theme: bool,
+    /// Theme mode from the user settings (System follows the OS theme).
+    theme_mode: ThemeMode,
+    custom_theme: qmdv_core::settings::CustomTheme,
+    /// OS dark-mode preference reported by the window.
+    os_dark: bool,
+    font_size: f32,
+    font_weight: u16,
+    /// Wheel notches scroll this many text lines.
+    scroll_lines: f32,
     zoom: f32,
     toolbar_style: ToolbarStyle,
     tab_style: TabBarStyle,
@@ -623,6 +946,12 @@ struct WindowState {
     /// The menu and the tab its actions apply to.
     context_menu: Option<(ContextMenu, TabId)>,
 
+    // Settings panel overlay.
+    settings_open: bool,
+    settings_scroll: f32,
+    /// Command id waiting for the next key press.
+    settings_capture: Option<String>,
+
     // Search.
     search: SearchUi,
 
@@ -641,6 +970,7 @@ impl WindowState {
         tabs: TabSet,
         dark: bool,
         tree_root: Option<PathBuf>,
+        settings: &Settings,
     ) -> Result<Self, String> {
         let context = softbuffer::Context::new(window.clone())
             .map_err(|e| format!("failed to create softbuffer context: {e}"))?;
@@ -653,7 +983,7 @@ impl WindowState {
             renderers.insert(tab.id, Renderer::new());
         }
 
-        let theme = Theme::for_dark(dark);
+        let theme = build_theme(settings, dark, 1.0);
         // An explicit launch root (directory argument / current dir) wins,
         // then the active file's parent, then the process working directory.
         let root = tree_root
@@ -682,7 +1012,12 @@ impl WindowState {
             code_highlights: HashMap::new(),
             theme,
             dark,
-            manual_theme: false,
+            theme_mode: settings.theme,
+            custom_theme: settings.custom_theme.clone(),
+            os_dark: dark,
+            font_size: settings.font_size,
+            font_weight: settings.font_weight,
+            scroll_lines: settings.scroll_lines,
             zoom: 1.0,
             toolbar_style: ToolbarStyle::from_theme(&theme),
             tab_style: TabBarStyle::from_theme(&theme),
@@ -708,6 +1043,9 @@ impl WindowState {
             scrollbar_visible_until: Instant::now(),
             scrollbar_drawn: false,
             context_menu: None,
+            settings_open: false,
+            settings_scroll: 0.0,
+            settings_capture: None,
             search: SearchUi::default(),
             selection: None,
             whole_document_selected: false,
@@ -1208,8 +1546,13 @@ impl WindowState {
     }
 
     fn apply_theme(&mut self) {
+        self.dark = resolve_theme_dark(self.theme_mode, &self.custom_theme, self.os_dark);
         let mut theme = Theme::for_dark(self.dark);
-        theme.base_font_size *= self.zoom;
+        if self.theme_mode == ThemeMode::Custom {
+            apply_custom_colors(&mut theme, &self.custom_theme);
+        }
+        theme.font_weight = self.font_weight;
+        theme.base_font_size = self.font_size * self.zoom;
         let dark_changed = self.theme.dark != theme.dark;
         self.theme = theme;
         self.toolbar_style = ToolbarStyle::from_theme(&theme);
@@ -1230,18 +1573,49 @@ impl WindowState {
         self.clamp_tree_scroll();
     }
 
-    fn toggle_theme(&mut self) {
-        self.manual_theme = true;
-        self.dark = !self.dark;
-        self.apply_theme();
+    /// Adopt new settings values (the app owns the canonical copy).
+    ///
+    /// `appearance` is false for changes that do not affect layout or colors
+    /// (e.g. the wheel scroll amount) so the expensive cache reset is skipped.
+    fn set_settings(&mut self, settings: &Settings, appearance: bool) {
+        self.scroll_lines = settings.scroll_lines;
+        let dark = resolve_theme_dark(settings.theme, &settings.custom_theme, self.os_dark);
+        let changed = appearance
+            || self.theme_mode != settings.theme
+            || self.custom_theme != settings.custom_theme
+            || (self.font_size - settings.font_size).abs() > f32::EPSILON
+            || self.font_weight != settings.font_weight
+            || self.dark != dark;
+        self.theme_mode = settings.theme;
+        self.custom_theme = settings.custom_theme.clone();
+        self.font_size = settings.font_size;
+        self.font_weight = settings.font_weight;
+        if changed {
+            self.apply_theme();
+        }
     }
 
     fn apply_os_theme(&mut self, dark: bool) {
-        if self.manual_theme || self.dark == dark {
-            return;
+        self.os_dark = dark;
+        if self.theme_mode == ThemeMode::System && self.dark != dark {
+            self.apply_theme();
         }
-        self.dark = dark;
-        self.apply_theme();
+    }
+
+    /// Open/close the settings overlay.
+    fn toggle_settings_panel(&mut self) {
+        self.settings_open = !self.settings_open;
+        self.settings_capture = None;
+        self.context_menu = None;
+        if self.settings_open {
+            self.settings_scroll = 0.0;
+            self.clear_selection();
+        }
+    }
+
+    fn settings_panel(&self, settings: &Settings) -> SettingsPanel {
+        let (width, height) = self.logical_size();
+        SettingsPanel::compute(width, height, &self.theme, settings, self.settings_scroll)
     }
 
     /// Apply a new zoom, keeping the document fraction at the viewport center.
@@ -1599,7 +1973,13 @@ impl WindowState {
     // Drawing
     // ------------------------------------------------------------------
 
-    fn redraw(&mut self, fonts: &mut Fonts, fonts_loaded: bool) {
+    fn redraw(
+        &mut self,
+        fonts: &mut Fonts,
+        fonts_loaded: bool,
+        settings: &Settings,
+        status: Option<&str>,
+    ) {
         let scale = self.window.scale_factor() as f32;
         let size = self.window.inner_size();
         self.scale = scale;
@@ -1662,6 +2042,12 @@ impl WindowState {
         let toolbar_hover = self.toolbar_hover;
         let menu_style = ContextMenuStyle::from_theme(&self.theme);
         let context_menu = self.context_menu.clone();
+        // Computed before the pixmap borrow: the panel geometry needs `self`.
+        let settings_panel = if self.settings_open {
+            Some(self.settings_panel(settings))
+        } else {
+            None
+        };
 
         let needs_pixmap = self
             .pixmap
@@ -1818,6 +2204,21 @@ impl WindowState {
             }
         }
 
+        // The settings panel is the topmost overlay.
+        if fonts_loaded {
+            if let Some(panel) = settings_panel.as_ref() {
+                draw_settings_panel(
+                    fonts,
+                    pixmap,
+                    panel,
+                    settings,
+                    self.settings_capture.as_deref(),
+                    status,
+                    &self.theme,
+                );
+            }
+        }
+
         let surface = &mut self.surface;
         let Some(w) = NonZeroU32::new(self.physical_w) else {
             return;
@@ -1931,6 +2332,22 @@ struct App {
     /// Requests waiting for the lazily created WebView.
     web_mermaid_queue: Vec<MermaidRequest>,
     web_math_queue: Vec<MathRequest>,
+
+    // Settings (one global model shared by every window).
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    /// Canonical key spec -> command id, rebuilt when shortcuts change.
+    shortcut_index: HashMap<String, String>,
+    /// A settings write is scheduled for this time (debounced).
+    settings_save_at: Option<Instant>,
+    /// When the last save finished (to ignore our own watcher echo).
+    settings_saved_at: Option<Instant>,
+    /// A settings reload is scheduled for this time (debounced).
+    settings_reload_at: Option<Instant>,
+    /// Status line shown in the settings panel (save errors / warnings).
+    settings_status: Option<String>,
+    /// Watches the directory containing `settings.json`.
+    settings_watcher: Option<RecommendedWatcher>,
 }
 
 impl App {
@@ -1940,9 +2357,12 @@ impl App {
         bench: bool,
         started: Instant,
         proxy: EventLoopProxy<UserEvent>,
+        settings: Settings,
+        settings_path: Option<PathBuf>,
     ) -> Self {
         let image_senders = Self::spawn_image_workers(&proxy);
-        Self {
+        let shortcut_index = build_shortcut_index(&settings);
+        let mut app = Self {
             windows: HashMap::new(),
             fonts: Fonts::new(),
             fonts_loaded: false,
@@ -1969,7 +2389,363 @@ impl App {
             web_failed: false,
             web_mermaid_queue: Vec::new(),
             web_math_queue: Vec::new(),
+            settings,
+            settings_path,
+            shortcut_index,
+            settings_save_at: None,
+            settings_saved_at: None,
+            settings_reload_at: None,
+            settings_status: None,
+            settings_watcher: None,
+        };
+        if !bench {
+            app.start_settings_watcher();
         }
+        app
+    }
+
+    /// Watch the directory holding `settings.json` so external edits are
+    /// picked up. Failures are non-fatal: the app just keeps its current
+    /// values.
+    fn start_settings_watcher(&mut self) {
+        if self.settings_watcher.is_some() {
+            return;
+        }
+        let Some(path) = self.settings_path.clone() else {
+            return;
+        };
+        let Some(dir) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        // Do not create the config directory just to watch it: it appears with
+        // the first save (and the watcher starts then).
+        if !dir.is_dir() {
+            return;
+        }
+        match build_settings_watcher(self.proxy.clone(), &dir) {
+            Ok(watcher) => self.settings_watcher = Some(watcher),
+            Err(error) => eprintln!("qmdv: settings watcher unavailable: {error}"),
+        }
+    }
+
+    /// Push the current settings into every window and reset layout caches
+    /// when the appearance changed.
+    fn apply_settings(&mut self, appearance: bool) {
+        let settings = self.settings.clone();
+        for state in self.windows.values_mut() {
+            state.set_settings(&settings, appearance);
+        }
+        self.shortcut_index = build_shortcut_index(&self.settings);
+        if appearance {
+            self.fonts.clear_glyph_cache();
+        }
+        self.request_redraw_all();
+    }
+
+    /// Apply + schedule the debounced write after a user edit.
+    fn commit_settings(&mut self, appearance: bool) {
+        self.apply_settings(appearance);
+        self.settings_save_at =
+            Some(Instant::now() + Duration::from_millis(SETTINGS_SAVE_DEBOUNCE_MS));
+    }
+
+    /// Write the settings now (debounce deadline / app exit).
+    fn flush_settings(&mut self) {
+        self.settings_save_at = None;
+        let Some(path) = self.settings_path.clone() else {
+            self.settings_status = Some("設定ファイルの保存先を特定できません".to_owned());
+            return;
+        };
+        match self.settings.clone().sanitized().save(&path) {
+            Ok(()) => {
+                self.settings_saved_at = Some(Instant::now());
+                // The first save creates the config directory; start watching
+                // it now so later external edits are picked up.
+                self.start_settings_watcher();
+            }
+            Err(error) => {
+                self.settings_status = Some(format!("設定を保存できません: {error}"));
+            }
+        }
+        self.request_redraw_all();
+    }
+
+    /// Reload `settings.json` after an external edit. Parse errors keep the
+    /// current values (unlike startup, which falls back to the defaults).
+    fn reload_settings(&mut self) {
+        self.settings_reload_at = None;
+        if self.settings_save_at.is_some() {
+            // A local edit is about to be written; it wins.
+            return;
+        }
+        let Some(path) = self.settings_path.clone() else {
+            return;
+        };
+        match Settings::try_load(&path) {
+            Ok(settings) => {
+                if settings == self.settings {
+                    return;
+                }
+                let appearance = settings_appearance_differs(&self.settings, &settings);
+                self.settings = settings;
+                self.apply_settings(appearance);
+                self.settings_status = None;
+            }
+            Err(error) => {
+                self.settings_status = Some(format!("設定を再読み込みできません: {error}"));
+                self.request_redraw_all();
+            }
+        }
+    }
+
+    /// Watcher event for `settings.json`: debounce, then reload on the next
+    /// event-loop tick.
+    fn on_settings_changed(&mut self) {
+        if self
+            .settings_saved_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(SETTINGS_SAVE_ECHO_MS))
+        {
+            // Our own save; the in-memory settings already match the file.
+            return;
+        }
+        self.settings_reload_at =
+            Some(Instant::now() + Duration::from_millis(SETTINGS_RELOAD_DEBOUNCE_MS));
+    }
+
+    /// Bind `spec` to `command`. The new binding wins: any other command that
+    /// used the same key is unbound and reported in the returned warning.
+    fn assign_shortcut(&mut self, command: &str, spec: &KeySpec) -> Option<String> {
+        let canonical = spec.canonical();
+        let mut released = Vec::new();
+        for (id, current) in self.settings.shortcuts.iter_mut() {
+            if id == command || current.trim().is_empty() {
+                continue;
+            }
+            if KeySpec::parse(current)
+                .map(|parsed| parsed.canonical())
+                .ok()
+                .as_deref()
+                == Some(canonical.as_str())
+            {
+                released.push(qmdv_core::settings::command_label(id).to_owned());
+                *current = String::new();
+            }
+        }
+        self.settings
+            .shortcuts
+            .insert(command.to_owned(), spec.to_string());
+        self.shortcut_index = build_shortcut_index(&self.settings);
+        self.settings_save_at =
+            Some(Instant::now() + Duration::from_millis(SETTINGS_SAVE_DEBOUNCE_MS));
+        self.request_redraw_all();
+        if released.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{} と重複していたため、その割当を解除しました",
+                released.join("、")
+            ))
+        }
+    }
+
+    /// Command id triggered by a key event, if any.
+    fn match_shortcut(
+        &self,
+        event: &winit::event::KeyEvent,
+        modifiers: ModifiersState,
+    ) -> Option<String> {
+        let spec = event_key_spec(event, modifiers)?;
+        self.shortcut_index.get(&spec.canonical()).cloned()
+    }
+
+    /// Scroll the settings panel by `delta` logical pixels.
+    fn scroll_settings_panel(&mut self, window_id: WindowId, delta: f32) {
+        let next = {
+            let Some(state) = self.windows.get(&window_id) else {
+                return;
+            };
+            if !state.settings_open {
+                return;
+            }
+            let panel = state.settings_panel(&self.settings);
+            panel.scrolled_by(delta)
+        };
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            state.settings_scroll = next;
+            state.request_redraw();
+        }
+    }
+
+    /// Execute a settings-panel click.
+    fn run_settings_action(&mut self, window_id: WindowId, action: SettingsAction) {
+        match action {
+            SettingsAction::None => {}
+            SettingsAction::SetTheme(mode) => {
+                if self.settings.theme != mode {
+                    self.settings.theme = mode;
+                    self.commit_settings(true);
+                }
+            }
+            SettingsAction::ScrollDelta(delta) => {
+                let value =
+                    (self.settings.scroll_lines + delta).clamp(SCROLL_LINES_MIN, SCROLL_LINES_MAX);
+                if (value - self.settings.scroll_lines).abs() > f32::EPSILON {
+                    self.settings.scroll_lines = value;
+                    self.commit_settings(false);
+                }
+            }
+            SettingsAction::FontSizeDelta(delta) => {
+                let value = (self.settings.font_size + delta).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+                if (value - self.settings.font_size).abs() > f32::EPSILON {
+                    self.settings.font_size = value;
+                    self.commit_settings(true);
+                }
+            }
+            SettingsAction::WeightDelta(delta) => {
+                let raw = (i32::from(self.settings.font_weight) + delta)
+                    .clamp(i32::from(FONT_WEIGHT_MIN), i32::from(FONT_WEIGHT_MAX));
+                let rounded = ((raw as f32 / 100.0).round() as i32 * 100)
+                    .clamp(i32::from(FONT_WEIGHT_MIN), i32::from(FONT_WEIGHT_MAX))
+                    as u16;
+                if rounded != self.settings.font_weight {
+                    self.settings.font_weight = rounded;
+                    self.commit_settings(true);
+                }
+            }
+            SettingsAction::BeginCapture(command) => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.settings_capture = Some(command);
+                    state.request_redraw();
+                }
+            }
+            SettingsAction::OpenConfig => self.open_settings_file(),
+            SettingsAction::Close => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.settings_open = false;
+                    state.settings_capture = None;
+                    state.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// Open `settings.json` with the OS handler, writing it first if needed.
+    fn open_settings_file(&mut self) {
+        let Some(path) = self.settings_path.clone() else {
+            self.settings_status = Some("設定ファイルの保存先を特定できません".to_owned());
+            self.request_redraw_all();
+            return;
+        };
+        if !path.exists() {
+            if let Err(error) = self.settings.clone().sanitized().save(&path) {
+                self.settings_status = Some(format!("設定を保存できません: {error}"));
+                self.request_redraw_all();
+                return;
+            }
+            self.settings_saved_at = Some(Instant::now());
+        }
+        match open::that_detached(&path) {
+            Ok(()) => {
+                self.settings_status = None;
+            }
+            Err(error) => {
+                self.settings_status = Some(format!("設定ファイルを開けません: {error}"));
+            }
+        }
+        self.request_redraw_all();
+    }
+
+    /// Open/close the settings overlay and clear stale status text when it is
+    /// opened again.
+    fn toggle_settings_panel(&mut self, window_id: WindowId) {
+        let opened = {
+            let Some(state) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            state.toggle_settings_panel();
+            state.request_redraw();
+            state.settings_open
+        };
+        if opened {
+            self.settings_status = None;
+        }
+    }
+
+    /// Toggle light/dark explicitly (leaves `System` mode).
+    fn toggle_theme_mode(&mut self, window_id: WindowId) {
+        let dark = self
+            .windows
+            .get(&window_id)
+            .map(|state| state.dark)
+            .unwrap_or(false);
+        let mode = if dark {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        if self.settings.theme != mode {
+            self.settings.theme = mode;
+            self.commit_settings(true);
+        }
+    }
+
+    /// Execute a command bound through the settings shortcuts.
+    fn run_shortcut_command(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        command: &str,
+    ) -> bool {
+        match command {
+            "open_file" => self.open_dialog(window_id),
+            "open_folder" => self.open_folder_dialog(window_id),
+            "new_tab" => self.new_tab(window_id),
+            "close_tab" => self.close_active_tab(event_loop, window_id),
+            "new_window" => self.new_window_for(event_loop, window_id),
+            "next_tab" => self.switch_tab(window_id, true),
+            "prev_tab" => self.switch_tab(window_id, false),
+            "search" => self.open_search(window_id),
+            "find_next" | "find_prev" => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.search_step_lazy(command == "find_next");
+                    state.request_redraw();
+                }
+            }
+            "copy" => self.copy_to_clipboard(window_id),
+            "select_all" => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.select_all_document();
+                    state.request_redraw();
+                }
+            }
+            "toggle_theme" => self.toggle_theme_mode(window_id),
+            "zoom_in" => self.apply_zoom_command(window_id, 1),
+            "zoom_out" => self.apply_zoom_command(window_id, -1),
+            "zoom_reset" => self.apply_zoom_command(window_id, 0),
+            "toggle_sidebar" => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.toggle_sidebar();
+                    state.request_redraw();
+                }
+            }
+            "toggle_outline" => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.toggle_sidebar_mode();
+                    state.clamp_tree_scroll();
+                    state.request_redraw();
+                }
+            }
+            "toggle_wrap" => {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    if state.toggle_code_wrap() {
+                        state.request_redraw();
+                    }
+                }
+            }
+            "settings" => self.toggle_settings_panel(window_id),
+            _ => return false,
+        }
+        true
     }
 
     /// Load the (large) syntax/theme dumps on a worker thread after the first
@@ -2322,7 +3098,7 @@ impl App {
             }
         };
         let dark = matches!(window.theme(), Some(WindowTheme::Dark));
-        let state = match WindowState::new(window, tabs, dark, tree_root) {
+        let state = match WindowState::new(window, tabs, dark, tree_root, &self.settings) {
             Ok(state) => state,
             Err(e) => {
                 eprintln!("qmdv: {e}");
@@ -2375,9 +3151,15 @@ impl App {
             self.fonts.tick_frame();
         }
         {
-            let App { windows, fonts, .. } = self;
+            let App {
+                windows,
+                fonts,
+                settings,
+                settings_status,
+                ..
+            } = self;
             if let Some(state) = windows.get_mut(&id) {
-                state.redraw(fonts, fonts_loaded);
+                state.redraw(fonts, fonts_loaded, settings, settings_status.as_deref());
             }
         }
         self.schedule_image_decodes(id);
@@ -2689,12 +3471,7 @@ impl App {
             ToolbarAction::NewTab => self.new_tab(window_id),
             ToolbarAction::NewWindow => self.new_window_for(event_loop, window_id),
             ToolbarAction::Search => self.open_search(window_id),
-            ToolbarAction::ToggleTheme => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.toggle_theme();
-                    state.request_redraw();
-                }
-            }
+            ToolbarAction::ToggleTheme => self.toggle_theme_mode(window_id),
             ToolbarAction::ZoomOut => self.apply_zoom_command(window_id, -1),
             ToolbarAction::ZoomReset => self.apply_zoom_command(window_id, 0),
             ToolbarAction::ZoomIn => self.apply_zoom_command(window_id, 1),
@@ -2705,11 +3482,20 @@ impl App {
                     }
                 }
             }
+            ToolbarAction::Settings => self.toggle_settings_panel(window_id),
         }
     }
 
     /// Open the right-click menu for the tab bar (over a tab) or the body.
     fn open_context_menu(&mut self, window_id: WindowId, x: f32, y: f32) {
+        // The settings overlay is modal: no context menu behind it.
+        if self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| state.settings_open)
+        {
+            return;
+        }
         let target = {
             let Some(state) = self.windows.get(&window_id) else {
                 return;
@@ -2900,9 +3686,34 @@ impl App {
     }
 
     fn handle_click(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, x: f32, y: f32) {
-        // Priority: context menu -> toolbar -> sidebar tabs -> scrollbar ->
-        // tab bar -> sidebar/splitter -> body.
+        // Priority: settings panel -> context menu -> toolbar -> sidebar tabs ->
+        // scrollbar -> tab bar -> sidebar/splitter -> body.
         //
+        // 0. Settings panel modal: every click is consumed while it is open.
+        let panel_hit = {
+            let Some(state) = self.windows.get(&window_id) else {
+                return;
+            };
+            if state.settings_open {
+                let panel = state.settings_panel(&self.settings);
+                Some((panel.contains(x, y), panel.hit_test(x, y)))
+            } else {
+                None
+            }
+        };
+        if let Some((inside, action)) = panel_hit {
+            if inside {
+                self.run_settings_action(window_id, action);
+            } else if let Some(state) = self.windows.get_mut(&window_id) {
+                // Clicking outside dismisses the overlay (this is also how the
+                // toolbar gear closes it, since the card never covers it).
+                state.settings_open = false;
+                state.settings_capture = None;
+                state.request_redraw();
+            }
+            return;
+        }
+
         // 1. Context menu: any click closes it; an enabled row runs its action.
         if self
             .windows
@@ -3133,6 +3944,62 @@ impl App {
             .map(|state| state.modifiers)
             .unwrap_or_default();
 
+        // Settings panel routing: the overlay is modal for the keyboard.
+        let panel_state = self
+            .windows
+            .get(&window_id)
+            .map(|state| (state.settings_open, state.settings_capture.clone()));
+        if let Some((true, capture)) = panel_state {
+            if let Some(command) = capture {
+                if matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
+                    if let Some(state) = self.windows.get_mut(&window_id) {
+                        state.settings_capture = None;
+                        state.request_redraw();
+                    }
+                    return;
+                }
+                if let Some(spec) = event_key_spec(&event, modifiers) {
+                    self.settings_status = self.assign_shortcut(&command, &spec);
+                    if let Some(state) = self.windows.get_mut(&window_id) {
+                        state.settings_capture = None;
+                        state.request_redraw();
+                    }
+                    self.request_redraw_all();
+                }
+                return;
+            }
+            if matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
+                if let Some(state) = self.windows.get_mut(&window_id) {
+                    state.settings_open = false;
+                    state.request_redraw();
+                }
+                return;
+            }
+            if let Some(command) = self.match_shortcut(&event, modifiers) {
+                if command == "settings" {
+                    self.run_shortcut_command(event_loop, window_id, "settings");
+                    return;
+                }
+            }
+            // Wheel-less scrolling for keyboard users.
+            let step = self
+                .windows
+                .get(&window_id)
+                .map(|state| state.theme.line_height_for(state.theme.base_font_size))
+                .unwrap_or(24.0);
+            let delta = match event.physical_key {
+                PhysicalKey::Code(KeyCode::ArrowDown) => Some(step),
+                PhysicalKey::Code(KeyCode::ArrowUp) => Some(-step),
+                PhysicalKey::Code(KeyCode::PageDown) => Some(step * 10.0),
+                PhysicalKey::Code(KeyCode::PageUp) => Some(-step * 10.0),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                self.scroll_settings_panel(window_id, delta);
+            }
+            return;
+        }
+
         // The context menu closes on Esc (consumed) and on any other key while
         // the key itself still performs its normal action.
         if let Some(state) = self.windows.get_mut(&window_id) {
@@ -3145,6 +4012,23 @@ impl App {
                 state.context_menu = None;
                 state.request_redraw();
             }
+        }
+
+        // Settings shortcuts run before the document and the search input, so
+        // a remapped command works everywhere. Plain characters never match a
+        // binding, so typing in the search bar is unaffected.
+        if let Some(command) = self.match_shortcut(&event, modifiers) {
+            if self.run_shortcut_command(event_loop, window_id, &command) {
+                return;
+            }
+        }
+
+        // Ctrl+1..9 select a tab by position (not rebindable).
+        if self.handle_command(window_id, event.physical_key) {
+            return;
+        }
+        if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
+            return;
         }
 
         // Search input mode: typed characters edit the query, Enter/F3 move
@@ -3197,29 +4081,6 @@ impl App {
                     }
                 }
             }
-        }
-
-        // Alt+Z toggles soft wrapping for the active code tab.
-        if modifiers.alt_key() && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyZ)) {
-            if let Some(state) = self.windows.get_mut(&window_id) {
-                if state.toggle_code_wrap() {
-                    state.request_redraw();
-                }
-            }
-            return;
-        }
-
-        if self.handle_command(
-            event_loop,
-            window_id,
-            event.physical_key,
-            &event.logical_key,
-            modifiers,
-        ) {
-            return;
-        }
-        if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
-            return;
         }
 
         // Function keys for search navigation outside the search bar.
@@ -3298,76 +4159,13 @@ impl App {
         }
     }
 
-    /// Handle Ctrl/Cmd-based commands. Returns `true` when the key was used.
-    fn handle_command(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        window_id: WindowId,
-        physical: PhysicalKey,
-        logical: &Key,
-        modifiers: ModifiersState,
-    ) -> bool {
-        let command = modifiers.control_key() || modifiers.super_key();
-        if !command {
-            return false;
-        }
-        // Layout-independent zoom keys: JIS keyboards produce `+` as
-        // Shift+`;`, which has no `Equal` physical code, so look at the
-        // logical character first.
-        if let Key::Character(text) = logical {
-            let zoom = match text.as_str() {
-                "+" | "=" => Some(1),
-                "-" | "_" => Some(-1),
-                "0" => Some(0),
-                _ => None,
-            };
-            if let Some(step) = zoom {
-                self.apply_zoom_command(window_id, step);
-                return true;
-            }
-        }
+    /// Handle the remaining hard-coded commands (`Ctrl+1..9` tab selection).
+    /// Everything else is driven by the configurable shortcut table.
+    fn handle_command(&mut self, window_id: WindowId, physical: PhysicalKey) -> bool {
         let PhysicalKey::Code(code) = physical else {
             return false;
         };
         match code {
-            KeyCode::KeyK if modifiers.shift_key() => self.open_folder_dialog(window_id),
-            KeyCode::KeyN if modifiers.shift_key() => {
-                self.new_window_for(event_loop, window_id);
-            }
-            KeyCode::KeyT => self.new_tab(window_id),
-            KeyCode::KeyO if modifiers.shift_key() => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.toggle_sidebar_mode();
-                    state.clamp_tree_scroll();
-                    state.request_redraw();
-                }
-            }
-            KeyCode::KeyO => self.open_dialog(window_id),
-            KeyCode::KeyW => self.close_active_tab(event_loop, window_id),
-            KeyCode::KeyF => self.open_search(window_id),
-            KeyCode::KeyB => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.toggle_sidebar();
-                    state.request_redraw();
-                }
-            }
-            KeyCode::KeyC => self.copy_to_clipboard(window_id),
-            KeyCode::KeyA => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.select_all_document();
-                    state.request_redraw();
-                }
-            }
-            KeyCode::KeyP if modifiers.shift_key() => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.toggle_theme();
-                    state.request_redraw();
-                }
-            }
-            KeyCode::Equal | KeyCode::NumpadAdd => self.apply_zoom_command(window_id, 1),
-            KeyCode::Minus | KeyCode::NumpadSubtract => self.apply_zoom_command(window_id, -1),
-            KeyCode::Digit0 | KeyCode::Numpad0 => self.apply_zoom_command(window_id, 0),
-            KeyCode::Tab => self.switch_tab(window_id, !modifiers.shift_key()),
             KeyCode::Digit1 => self.select_tab(window_id, 0),
             KeyCode::Digit2 => self.select_tab(window_id, 1),
             KeyCode::Digit3 => self.select_tab(window_id, 2),
@@ -3564,6 +4362,35 @@ impl App {
     }
 }
 
+/// Watch the directory containing `settings.json` (non-recursively).
+fn build_settings_watcher(
+    proxy: EventLoopProxy<UserEvent>,
+    dir: &Path,
+) -> notify::Result<RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let Ok(event) = result else {
+            return;
+        };
+        let interesting = matches!(
+            event.kind,
+            EventKind::Modify(_)
+                | EventKind::Create(_)
+                | EventKind::Remove(_)
+                | EventKind::Access(AccessKind::Close(AccessMode::Write))
+        );
+        if !interesting {
+            return;
+        }
+        for path in event.paths {
+            if path.file_name().is_some_and(|name| name == "settings.json") {
+                let _ = proxy.send_event(UserEvent::SettingsChanged);
+            }
+        }
+    })?;
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
 fn build_watcher(proxy: EventLoopProxy<UserEvent>) -> notify::Result<RecommendedWatcher> {
     notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         let Ok(event) = result else {
@@ -3605,6 +4432,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Flush a debounced settings write before the process exits.
+        if self.settings_save_at.is_some() {
+            self.flush_settings();
+        }
         // Drop the WebView while the event loop is still alive.
         self.web = None;
         self.web_mermaid_queue.clear();
@@ -3843,6 +4674,31 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                // The settings overlay captures the wheel while it is open.
+                let panel_scroll = {
+                    let Some(state) = self.windows.get(&id) else {
+                        return;
+                    };
+                    if !state.settings_open {
+                        None
+                    } else {
+                        let line = state.theme.line_height_for(state.theme.base_font_size);
+                        let dy = match delta {
+                            MouseScrollDelta::LineDelta(_, y) => -y * line,
+                            MouseScrollDelta::PixelDelta(pos) => {
+                                -pos.y as f32 / state.scale.max(0.1)
+                            }
+                        };
+                        Some(state.settings_panel(&self.settings).scrolled_by(dy))
+                    }
+                };
+                if let Some(scroll) = panel_scroll {
+                    if let Some(state) = self.windows.get_mut(&id) {
+                        state.settings_scroll = scroll;
+                        state.request_redraw();
+                    }
+                    return;
+                }
                 if let Some(state) = self.windows.get_mut(&id) {
                     // A wheel scroll dismisses the context menu.
                     state.context_menu = None;
@@ -3854,7 +4710,7 @@ impl ApplicationHandler<UserEvent> for App {
                         && logical_y >= state.body_top();
                     let line = state.theme.line_height_for(state.theme.base_font_size);
                     let dy = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => -y * line,
+                        MouseScrollDelta::LineDelta(_, y) => -y * line * state.scroll_lines,
                         MouseScrollDelta::PixelDelta(pos) => -pos.y as f32 / scale,
                     };
                     let code_horizontal = state.modifiers.shift_key()
@@ -3899,13 +4755,27 @@ impl ApplicationHandler<UserEvent> for App {
                 self.request_redraw_all();
             }
             UserEvent::WebIpc { body } => self.on_web_ipc(&body),
+            UserEvent::SettingsChanged => self.on_settings_changed(),
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.ensure_web(event_loop);
         self.process_pending_reloads();
+        let now = Instant::now();
+        if let Some(due) = self.settings_save_at {
+            if due <= now {
+                self.flush_settings();
+            }
+        }
+        if let Some(due) = self.settings_reload_at {
+            if due <= now {
+                self.reload_settings();
+            }
+        }
         let mut next = self.pending_reloads.iter().map(|pending| pending.due).min();
+        next = min_deadline(next, self.settings_save_at);
+        next = min_deadline(next, self.settings_reload_at);
         // Hide overlay scrollbars when their linger timer expires.
         for state in self.windows.values_mut() {
             if let Some(deadline) = state.scrollbar_tick() {
@@ -4171,6 +5041,110 @@ mod tests {
         assert_eq!(
             normalize_path_key(Path::new("C:/a/B.md")),
             normalize_path_key(Path::new(r"c:\A\b.md"))
+        );
+    }
+
+    #[test]
+    fn shortcut_index_uses_canonical_specs_and_skips_unbound_commands() {
+        let mut settings = Settings::default();
+        // Default zoom-in is Ctrl++ but the app accepts the "=" spelling too.
+        let spec = KeySpec::parse("Ctrl+=").expect("spec");
+        assert_eq!(
+            build_shortcut_index(&settings).get(&spec.canonical()),
+            Some(&"zoom_in".to_owned())
+        );
+        settings.shortcuts.insert("copy".to_owned(), String::new());
+        settings
+            .shortcuts
+            .insert("new_tab".to_owned(), "NotARealKey".to_owned());
+        let index = build_shortcut_index(&settings);
+        assert!(!index.values().any(|id| id == "copy"));
+        assert!(!index.values().any(|id| id == "new_tab"));
+        assert_eq!(index.len(), Settings::default().shortcuts.len() - 2);
+    }
+
+    #[test]
+    fn appearance_changes_are_limited_to_visual_settings() {
+        let base = Settings::default();
+        let mut scroll = base.clone();
+        scroll.scroll_lines = 8.0;
+        assert!(!settings_appearance_differs(&base, &scroll));
+
+        let mut size = base.clone();
+        size.font_size = 20.0;
+        assert!(settings_appearance_differs(&base, &size));
+
+        let mut weight = base.clone();
+        weight.font_weight = 600;
+        assert!(settings_appearance_differs(&base, &weight));
+
+        let mut theme = base.clone();
+        theme.theme = ThemeMode::Dark;
+        assert!(settings_appearance_differs(&base, &theme));
+
+        let mut keys = base.clone();
+        keys.shortcuts
+            .insert("search".to_owned(), "Ctrl+G".to_owned());
+        assert!(!settings_appearance_differs(&base, &keys));
+    }
+
+    #[test]
+    fn custom_colors_override_known_theme_keys_only() {
+        let mut custom = qmdv_core::settings::CustomTheme::default();
+        custom
+            .colors
+            .insert("background".to_owned(), "#101820".to_owned());
+        custom
+            .colors
+            .insert("toolbar_icon".to_owned(), "#abcdef".to_owned());
+        custom
+            .colors
+            .insert("not_a_theme_key".to_owned(), "#ff0000".to_owned());
+        custom.colors.insert("text".to_owned(), "nope".to_owned());
+        let mut theme = Theme::dark();
+        let original_text = theme.text;
+        apply_custom_colors(&mut theme, &custom);
+        assert_eq!(theme.background, qmdv_render::Color::rgb(0x10, 0x18, 0x20));
+        assert_eq!(
+            theme.toolbar_text,
+            qmdv_render::Color::rgb(0xab, 0xcd, 0xef)
+        );
+        assert_eq!(theme.text, original_text);
+    }
+
+    #[test]
+    fn build_theme_applies_font_size_weight_and_zoom() {
+        let settings = Settings {
+            theme: ThemeMode::Light,
+            font_size: 20.0,
+            font_weight: 600,
+            ..Settings::default()
+        };
+        let theme = build_theme(&settings, true, 1.5);
+        assert!(!theme.dark);
+        assert_eq!(theme.font_weight, 600);
+        assert!((theme.base_font_size - 30.0).abs() < 0.01);
+
+        let custom = Settings {
+            theme: ThemeMode::Custom,
+            ..Settings::default()
+        };
+        assert!(build_theme(&custom, false, 1.0).dark, "custom base is dark");
+    }
+
+    #[test]
+    fn key_names_cover_named_and_physical_fallbacks() {
+        assert_eq!(named_key_name(NamedKey::F3), Some("f3"));
+        assert_eq!(named_key_name(NamedKey::PageDown), Some("pagedown"));
+        assert_eq!(named_key_name(NamedKey::ArrowLeft), Some("left"));
+        assert_eq!(named_key_name(NamedKey::Control), None);
+        assert_eq!(
+            physical_key_name(PhysicalKey::Code(KeyCode::KeyO)),
+            Some("o".to_owned())
+        );
+        assert_eq!(
+            physical_key_name(PhysicalKey::Code(KeyCode::Comma)),
+            Some(",".to_owned())
         );
     }
 }

@@ -3,6 +3,7 @@ package dev.qmdv.app
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
@@ -81,6 +82,11 @@ class MainActivity : AppCompatActivity() {
     private var nextTabId = 1L
     private var darkTheme = false
     private var manualTheme = false
+    /** Lightweight persisted settings (theme + WebView text zoom). */
+    private val preferences: SharedPreferences by lazy {
+        getSharedPreferences("qmdv_settings", MODE_PRIVATE)
+    }
+    private var textZoomPercent = 100
     private var pendingScroll = 0
     private var pendingSearch = ""
     private var suppressSearchWatcher = false
@@ -136,6 +142,12 @@ class MainActivity : AppCompatActivity() {
         drawerHint = findViewById(R.id.drawerHint)
 
         darkTheme = isSystemDark()
+        val savedTheme = preferences.getString("theme", "system")
+        if (savedTheme == "light" || savedTheme == "dark") {
+            darkTheme = savedTheme == "dark"
+            manualTheme = true
+        }
+        textZoomPercent = preferences.getInt("text_zoom", 100).coerceIn(80, 200)
         setSupportActionBar(toolbar)
         setupInsets()
         setupWebView()
@@ -235,6 +247,18 @@ class MainActivity : AppCompatActivity() {
                 toggleTheme()
                 return true
             }
+            R.id.action_theme_system -> {
+                useSystemTheme()
+                return true
+            }
+            R.id.action_zoom_in -> {
+                changeTextZoom(10)
+                return true
+            }
+            R.id.action_zoom_out -> {
+                changeTextZoom(-10)
+                return true
+            }
             R.id.action_reload -> {
                 reloadActive()
                 return true
@@ -293,7 +317,7 @@ class MainActivity : AppCompatActivity() {
             javaScriptCanOpenWindowsAutomatically = false
             mediaPlaybackRequiresUserGesture = true
             cacheMode = WebSettings.LOAD_DEFAULT
-            textZoom = 100
+            textZoom = textZoomPercent
         }
         webView.setBackgroundColor(pageBackground())
         webView.isLongClickable = true
@@ -756,7 +780,28 @@ class MainActivity : AppCompatActivity() {
     private fun toggleTheme() {
         darkTheme = !darkTheme
         manualTheme = true
+        preferences.edit()
+            .putString("theme", if (darkTheme) "dark" else "light")
+            .apply()
         rerenderForTheme()
+    }
+
+    /** Follow the OS light/dark preference again. */
+    private fun useSystemTheme() {
+        manualTheme = false
+        preferences.edit().putString("theme", "system").apply()
+        val dark = isSystemDark()
+        if (dark != darkTheme) {
+            darkTheme = dark
+            rerenderForTheme()
+        }
+    }
+
+    /** WebView text zoom (80%..200%) persisted across launches. */
+    private fun changeTextZoom(delta: Int) {
+        textZoomPercent = (textZoomPercent + delta).coerceIn(80, 200)
+        webView.settings.textZoom = textZoomPercent
+        preferences.edit().putInt("text_zoom", textZoomPercent).apply()
     }
 
     /**

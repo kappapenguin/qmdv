@@ -251,6 +251,7 @@ struct Run {
 pub struct LayoutKey {
     pub width: f32,
     pub base_font_size: f32,
+    pub font_weight: u16,
     pub line_height_factor: f32,
     pub margin: f32,
     pub block_gap: f32,
@@ -262,6 +263,7 @@ impl LayoutKey {
         Self {
             width,
             base_font_size: theme.base_font_size,
+            font_weight: theme.font_weight,
             line_height_factor: theme.line_height_factor,
             margin: theme.margin,
             block_gap: theme.block_gap,
@@ -488,6 +490,27 @@ struct Area {
 struct TextSpec {
     font_size: f32,
     color: Color,
+    /// Added to `Theme::font_weight` (headings get a small boost so their
+    /// hierarchy stays visible above heavy body weights).
+    weight_delta: i16,
+}
+
+impl TextSpec {
+    fn new(font_size: f32, color: Color) -> Self {
+        Self {
+            font_size,
+            color,
+            weight_delta: 0,
+        }
+    }
+
+    fn heading(font_size: f32, color: Color) -> Self {
+        Self {
+            font_size,
+            color,
+            weight_delta: qmdv_core::settings::HEADING_WEIGHT_DELTA as i16,
+        }
+    }
 }
 
 /// Result of one layout pass.
@@ -648,10 +671,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                 ctx,
                 &flatten(inlines),
                 area,
-                TextSpec {
-                    font_size,
-                    color: ctx.theme.heading,
-                },
+                TextSpec::heading(font_size, ctx.theme.heading),
                 out,
             )
         }
@@ -660,10 +680,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             inlines,
             *align,
             area,
-            TextSpec {
-                font_size: ctx.theme.base_font_size,
-                color: ctx.theme.text,
-            },
+            TextSpec::new(ctx.theme.base_font_size, ctx.theme.text),
             out,
         ),
         BlockKind::List {
@@ -711,10 +728,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             ctx,
             text,
             area,
-            TextSpec {
-                font_size: ctx.theme.base_font_size,
-                color: ctx.theme.text,
-            },
+            TextSpec::new(ctx.theme.base_font_size, ctx.theme.text),
             out,
         ),
         BlockKind::Table {
@@ -979,16 +993,7 @@ fn math_text_fallback(ctx: &mut Ctx, tex: &str, area: Area, out: &mut Vec<Line>,
         },
         link: None,
     }];
-    shape_runs(
-        ctx,
-        &runs,
-        area,
-        TextSpec {
-            font_size: base,
-            color: ctx.theme.text,
-        },
-        out,
-    )
+    shape_runs(ctx, &runs, area, TextSpec::new(base, ctx.theme.text), out)
 }
 
 /// Rough reserved box for a formula the Pure Rust parser rejects. The exact
@@ -1210,10 +1215,7 @@ fn mermaid_code_fallback(
             y: area.y + height,
             width: area.width,
         },
-        TextSpec {
-            font_size: (base * 0.9).max(8.0),
-            color: ctx.theme.alert_caution,
-        },
+        TextSpec::new((base * 0.9).max(8.0), ctx.theme.alert_caution),
         out,
     );
     height + error_height
@@ -1525,10 +1527,7 @@ fn layout_details(
         ctx,
         &runs,
         area,
-        TextSpec {
-            font_size: ctx.theme.base_font_size,
-            color: ctx.theme.text,
-        },
+        TextSpec::new(ctx.theme.base_font_size, ctx.theme.text),
     );
     let marker_color = ctx.theme.details_marker;
     // Only the leading marker glyphs of the first line carry the marker color:
@@ -1742,10 +1741,7 @@ fn layout_image(
                     y: area.y + IMAGE_PAD,
                     width: (metrics.width - IMAGE_PAD * 2.0).max(1.0),
                 },
-                TextSpec {
-                    font_size: ctx.theme.base_font_size * 0.9,
-                    color: ctx.theme.image_text,
-                },
+                TextSpec::new(ctx.theme.base_font_size * 0.9, ctx.theme.image_text),
             );
             if let Some(line) = lines.first_mut() {
                 fragments = std::mem::take(&mut line.fragments);
@@ -1881,10 +1877,7 @@ fn layout_list(
                     &marker_text,
                     area.x,
                     cur_y,
-                    TextSpec {
-                        font_size: ctx.theme.base_font_size,
-                        color: marker_color,
-                    },
+                    TextSpec::new(ctx.theme.base_font_size, marker_color),
                 ),
             };
             if let Some(first) = out.get_mut(before) {
@@ -1942,7 +1935,7 @@ fn layout_quote(
                 y: content_y,
                 width: inner_width,
             },
-            TextSpec { font_size, color },
+            TextSpec::new(font_size, color),
             out,
         );
     }
@@ -2099,10 +2092,7 @@ fn layout_table(
                     y: row_start + pad_y,
                     width: inner_width,
                 },
-                TextSpec {
-                    font_size,
-                    color: ctx.theme.text,
-                },
+                TextSpec::new(font_size, ctx.theme.text),
             );
             let align = alignments.get(column).copied().unwrap_or(Align::None);
             for line in &mut lines {
@@ -2328,7 +2318,7 @@ fn measure_runs_width(ctx: &mut Ctx, runs: &[Run], font_size: f32) -> f32 {
             .map(|(i, run)| {
                 (
                     run.text.clone(),
-                    attrs_for(run.style, ctx.theme.text, i + 1, ctx.theme, font_size),
+                    attrs_for(run.style, ctx.theme.text, i + 1, ctx.theme, font_size, 0),
                 )
             })
             .collect();
@@ -2403,6 +2393,7 @@ fn layout_code_block(
                 top: area.y + row as f32 * line_height,
                 width: area.width.max(1.0),
                 font_size,
+                font_weight: ctx.theme.font_weight,
                 line_height,
                 wrap: false,
                 default_color: ctx.theme.code_text,
@@ -2439,7 +2430,14 @@ fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (V
     for (i, run) in runs.iter().enumerate() {
         spans.push((
             run.text.clone(),
-            attrs_for(run.style, spec.color, i + 1, ctx.theme, spec.font_size),
+            attrs_for(
+                run.style,
+                spec.color,
+                i + 1,
+                ctx.theme,
+                spec.font_size,
+                spec.weight_delta,
+            ),
         ));
     }
     let mut buffer = Buffer::new_empty(metrics);
@@ -2887,6 +2885,7 @@ fn attrs_for(
     metadata: usize,
     theme: &Theme,
     font_size: f32,
+    weight_delta: i16,
 ) -> Attrs<'static> {
     let color = if style.link {
         theme.link
@@ -2897,12 +2896,19 @@ fn attrs_for(
     } else {
         color
     };
-    let mut attrs = Attrs::new().color(color.to_cosmic()).metadata(metadata);
+    let base_weight = i32::from(theme.font_weight) + i32::from(weight_delta);
+    let weight = if style.bold {
+        base_weight + i32::from(qmdv_core::settings::BOLD_WEIGHT_DELTA)
+    } else {
+        base_weight
+    }
+    .clamp(100, 900) as u16;
+    let mut attrs = Attrs::new()
+        .color(color.to_cosmic())
+        .metadata(metadata)
+        .weight(cosmic_text::Weight(weight));
     if style.code || style.kbd {
         attrs = attrs.family(Family::Monospace);
-    }
-    if style.bold {
-        attrs = attrs.weight(cosmic_text::Weight::BOLD);
     }
     if style.italic {
         attrs = attrs.style(cosmic_text::Style::Italic);
