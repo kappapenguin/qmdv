@@ -3,10 +3,63 @@
 //! Search operates on a plain-text projection of a [`Document`] so that the
 //! same offsets can later be mapped to laid-out fragments for highlighting.
 //! All functions here are pure and headlessly testable.
+//!
+//! The case-folded (Unicode lowercase) copy of a document is computed once,
+//! when the [`TextIndex`] is built, and reused for every query. ASCII text
+//! never stores a folded copy or a byte mapping: it is matched in place. Text
+//! whose lowercase form changes byte lengths (e.g. `İ` -> `i` + combining dot)
+//! keeps a compact `u32` source-offset table; everything else uses an identity
+//! mapping. Per-fragment highlighting therefore never folds a whole document.
 
 use std::ops::Range;
 
 use crate::doc::{Block, BlockKind, Document, Inline};
+
+/// A search query together with its pre-folded (Unicode lowercase) form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchQuery {
+    raw: String,
+    folded: String,
+}
+
+impl SearchQuery {
+    pub fn new(raw: impl Into<String>) -> Self {
+        let raw = raw.into();
+        let folded = raw.to_lowercase();
+        Self { raw, folded }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Lowercase form used for matching. Computed once when the query changes.
+    pub fn folded(&self) -> &str {
+        &self.folded
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    /// Append one typed character, extending the folded form without a
+    /// per-character heap allocation.
+    pub fn push(&mut self, ch: char) {
+        self.raw.push(ch);
+        for lower in ch.to_lowercase() {
+            self.folded.push(lower);
+        }
+    }
+
+    /// Remove the last character (Unicode aware).
+    pub fn pop(&mut self) {
+        if self.raw.pop().is_some() {
+            // Queries are tiny; recomputing keeps expansions such as `İ`
+            // correct without tracking per-character fold boundaries.
+            self.folded = self.raw.to_lowercase();
+        }
+    }
+}
 
 /// A searchable plain-text projection of a document plus the byte spans of
 /// each top-level block (parallel to `Document::blocks`).
@@ -15,9 +68,31 @@ pub struct TextIndex {
     pub text: String,
     /// Byte span of every top-level block inside [`TextIndex::text`].
     pub block_spans: Vec<Range<usize>>,
+    /// True when [`TextIndex::text`] is pure ASCII (case-insensitive matching
+    /// happens in place, with no folded copy or offset table).
+    ascii: bool,
+    /// Folded copy, present only when it differs from [`TextIndex::text`].
+    folded: Option<String>,
+    /// Source byte offset for every byte of the folded text. Present only when
+    /// folding changes byte lengths (so an identity mapping would be wrong).
+    origin: Option<Vec<u32>>,
 }
 
 impl TextIndex {
+    /// Build an index from plain text (no block spans). Useful for tests and
+    /// for callers that only need search over a string.
+    pub fn from_text(text: &str) -> Self {
+        let mut index = TextIndex {
+            text: text.to_owned(),
+            ..TextIndex::default()
+        };
+        if !text.is_empty() {
+            index.block_spans.push(0..text.len());
+        }
+        index.rebuild_fold();
+        index
+    }
+
     /// Index of the top-level block containing `offset`, if any.
     pub fn block_at(&self, offset: usize) -> Option<usize> {
         self.block_spans
@@ -30,6 +105,49 @@ impl TextIndex {
                     .iter()
                     .rposition(|span| span.start <= offset && offset <= span.end)
             })
+    }
+
+    /// All occurrences of `query` in the original text, non-overlapping.
+    ///
+    /// Uses the precomputed folded copy and never allocates a full-document
+    /// lowercase string or offset table per call.
+    pub fn find_matches(&self, query: &SearchQuery) -> Vec<Range<usize>> {
+        if query.is_empty() || self.text.is_empty() {
+            return Vec::new();
+        }
+        let needle = query.folded();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        if self.ascii {
+            if !needle.is_ascii() {
+                return Vec::new();
+            }
+            return find_ascii_ci(&self.text, needle);
+        }
+        let haystack = self.folded.as_deref().unwrap_or(&self.text);
+        match_folded(self.text.len(), haystack, self.origin.as_deref(), needle)
+    }
+
+    /// Bytes retained for the precomputed fold (0 for ASCII text).
+    pub fn retained_fold_bytes(&self) -> usize {
+        self.folded.as_ref().map_or(0, String::len)
+            + self
+                .origin
+                .as_ref()
+                .map_or(0, |origin| origin.len() * std::mem::size_of::<u32>())
+    }
+
+    fn rebuild_fold(&mut self) {
+        self.ascii = self.text.is_ascii();
+        self.folded = None;
+        self.origin = None;
+        if self.ascii || self.text.is_empty() {
+            return;
+        }
+        let (folded, origin) = fold_owned(&self.text);
+        self.folded = folded;
+        self.origin = origin;
     }
 }
 
@@ -49,6 +167,7 @@ pub fn text_index(doc: &Document) -> TextIndex {
         }
         index.block_spans.push(start..index.text.len());
     }
+    index.rebuild_fold();
     index
 }
 
@@ -112,35 +231,107 @@ fn append_inline_text(inlines: &[Inline], out: &mut String) {
 /// Find all case-insensitive (Unicode lowercase) occurrences of `needle` in
 /// `haystack`, returning byte ranges into the original text.
 ///
-/// Empty needles never match. Matches do not overlap.
+/// Empty needles never match. Matches do not overlap. This is a convenience
+/// wrapper around [`find_matches_in`]; per-frame highlighting should reuse a
+/// [`SearchQuery`] and call [`find_matches_in`] instead.
 pub fn find_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> {
-    if needle.is_empty() || haystack.is_empty() {
-        return Vec::new();
-    }
-    let needle_lower = needle.to_lowercase();
-    if needle_lower.is_empty() {
-        return Vec::new();
-    }
+    let query = SearchQuery::new(needle);
+    find_matches_in(haystack, &query)
+}
 
-    // Lowercase the haystack while remembering which original byte each
-    // lowercase byte came from. This keeps offsets correct for characters
-    // whose lowercase form has a different byte length.
-    let mut lower = String::with_capacity(haystack.len());
-    let mut origin = Vec::with_capacity(haystack.len() + 1);
-    for (offset, ch) in haystack.char_indices() {
-        let mapped: String = ch.to_lowercase().collect();
-        for _ in 0..mapped.len() {
-            origin.push(offset);
+/// Like [`find_matches`], but with an already folded query.
+///
+/// Intended for per-fragment highlighting: the query is folded once per input
+/// event, and only the (small) visible fragment text is folded here.
+pub fn find_matches_in(haystack: &str, query: &SearchQuery) -> Vec<Range<usize>> {
+    if query.is_empty() || haystack.is_empty() {
+        return Vec::new();
+    }
+    let needle = query.folded();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if haystack.is_ascii() {
+        if !needle.is_ascii() {
+            return Vec::new();
         }
-        lower.push_str(&mapped);
+        return find_ascii_ci(haystack, needle);
     }
-    origin.push(haystack.len());
+    let (folded, origin) = fold_owned(haystack);
+    let folded = folded.as_deref().unwrap_or(haystack);
+    match_folded(haystack.len(), folded, origin.as_deref(), needle)
+}
 
+/// ASCII-only case-insensitive search over bytes without allocating.
+fn find_ascii_ci(haystack: &str, needle: &str) -> Vec<Range<usize>> {
+    debug_assert!(haystack.is_ascii() && needle.is_ascii());
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return Vec::new();
+    }
     let mut matches = Vec::new();
-    for (start, _) in lower.match_indices(&needle_lower) {
-        let end = start + needle_lower.len();
-        let start_orig = origin[start];
-        let end_orig = origin.get(end).copied().unwrap_or(haystack.len());
+    let mut start = 0;
+    while start + needle.len() <= haystack.len() {
+        let candidate = &haystack[start..start + needle.len()];
+        if candidate.eq_ignore_ascii_case(needle) {
+            matches.push(start..start + needle.len());
+            start += needle.len();
+        } else {
+            start += 1;
+        }
+    }
+    matches
+}
+
+/// Fold `text` into lowercase, returning the folded copy (only when it differs
+/// from `text`) and the source-offset table (only when byte lengths change).
+fn fold_owned(text: &str) -> (Option<String>, Option<Vec<u32>>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut buffer = [0u8; 4];
+    for ch in text.chars() {
+        for lower in ch.to_lowercase() {
+            folded.push_str(lower.encode_utf8(&mut buffer));
+        }
+    }
+    if folded == text {
+        return (None, None);
+    }
+    if folded.len() == text.len() {
+        // Every source character keeps its byte width, so folded byte `i`
+        // still maps to source byte `i`.
+        return (Some(folded), None);
+    }
+    let mut origin = Vec::with_capacity(folded.len() + 1);
+    for (offset, ch) in text.char_indices() {
+        let mut width = 0usize;
+        for lower in ch.to_lowercase() {
+            width += lower.len_utf8();
+        }
+        origin.extend(std::iter::repeat(offset as u32).take(width));
+    }
+    origin.push(text.len() as u32);
+    (Some(folded), Some(origin))
+}
+
+/// Match an already-folded `haystack` and map hits back to original offsets.
+fn match_folded(
+    text_len: usize,
+    haystack: &str,
+    origin: Option<&[u32]>,
+    needle: &str,
+) -> Vec<Range<usize>> {
+    let mut matches = Vec::new();
+    for (start, _) in haystack.match_indices(needle) {
+        let end = start + needle.len();
+        let (start_orig, end_orig) = match origin {
+            None => (start, end),
+            Some(origin) => {
+                let start_orig = origin.get(start).copied().unwrap_or(text_len as u32) as usize;
+                let end_orig = origin.get(end).copied().unwrap_or(text_len as u32) as usize;
+                (start_orig, end_orig)
+            }
+        };
         if end_orig > start_orig {
             matches.push(start_orig..end_orig);
         }
@@ -151,13 +342,18 @@ pub fn find_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> {
 /// Incremental search state: query, matches and the current match cursor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchState {
-    query: String,
+    query: SearchQuery,
     matches: Vec<Range<usize>>,
     current: Option<usize>,
 }
 
 impl SearchState {
     pub fn query(&self) -> &str {
+        self.query.as_str()
+    }
+
+    /// Folded query, reusable by the renderer for per-fragment highlights.
+    pub fn query_ref(&self) -> &SearchQuery {
         &self.query
     }
 
@@ -173,33 +369,39 @@ impl SearchState {
         self.current.and_then(|i| self.matches.get(i).cloned())
     }
 
-    /// Replace the query and recompute matches against `text`.
-    pub fn set_query(&mut self, query: impl Into<String>, text: &str) {
-        self.query = query.into();
-        self.refresh(text);
+    /// Replace the query and recompute matches against `index`.
+    pub fn set_query(&mut self, query: impl Into<String>, index: &TextIndex) {
+        self.query = SearchQuery::new(query);
+        self.refresh(index);
     }
 
     /// Append one typed character.
-    pub fn push_char(&mut self, ch: char, text: &str) {
+    pub fn push_char(&mut self, ch: char, index: &TextIndex) {
         self.query.push(ch);
-        self.refresh(text);
+        self.refresh(index);
     }
 
     /// Remove the last character (Unicode aware).
-    pub fn backspace(&mut self, text: &str) {
+    pub fn backspace(&mut self, index: &TextIndex) {
         self.query.pop();
-        self.refresh(text);
+        self.refresh(index);
     }
 
     /// Clear the query and all matches.
     pub fn clear(&mut self) {
-        self.query.clear();
+        self.query = SearchQuery::default();
         self.matches.clear();
         self.current = None;
     }
 
-    fn refresh(&mut self, text: &str) {
-        self.matches = find_matches(text, &self.query);
+    /// Recompute matches for the current query after the document changed.
+    /// The folded document text itself lives in the (rebuilt) `index`.
+    pub fn reindex(&mut self, index: &TextIndex) {
+        self.refresh(index);
+    }
+
+    fn refresh(&mut self, index: &TextIndex) {
+        self.matches = index.find_matches(&self.query);
         self.current = (!self.matches.is_empty()).then_some(0);
     }
 
@@ -248,6 +450,10 @@ impl SearchState {
 mod tests {
     use super::*;
 
+    fn index_of(text: &str) -> TextIndex {
+        TextIndex::from_text(text)
+    }
+
     #[test]
     fn find_matches_is_case_insensitive_and_ordered() {
         let matches = find_matches("Hello hello HELLO", "hello");
@@ -272,10 +478,53 @@ mod tests {
     }
 
     #[test]
+    fn unicode_lowercase_expansion_maps_to_whole_source_chars() {
+        // `İ`.to_lowercase() is `i` + U+0307, which changes byte lengths.
+        let text = "İstanbul İİ";
+        let matches = find_matches(text, "İ");
+        assert_eq!(matches.len(), 3);
+        assert_eq!(&text[matches[0].clone()], "İ");
+        assert_eq!(matches[0], 0..2);
+        // A bare `i` must not split an expanded character.
+        assert!(find_matches("İ", "i").is_empty());
+    }
+
+    #[test]
+    fn index_matches_unicode_without_reallocating_per_byte() {
+        let text = "前 日本語 後";
+        let index = index_of(text);
+        let query = SearchQuery::new("日本語");
+        let matches = index.find_matches(&query);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(&text[matches[0].clone()], "日本語");
+    }
+
+    #[test]
+    fn ascii_index_keeps_no_folded_copy() {
+        let text = "a".repeat(5 * 1024 * 1024);
+        let index = index_of(&text);
+        assert_eq!(index.retained_fold_bytes(), 0);
+        let needle = "aaa";
+        assert_eq!(
+            index.find_matches(&SearchQuery::new(needle)).len(),
+            5 * 1024 * 1024 / needle.len()
+        );
+    }
+
+    #[test]
+    fn same_width_fold_needs_no_offset_table() {
+        // `Ä` -> `ä` keeps the 2-byte width, so no u32 table is retained.
+        let index = index_of("ÄBC");
+        assert_eq!(index.retained_fold_bytes(), 4);
+        assert_eq!(index.find_matches(&SearchQuery::new("äbc")).len(), 1);
+    }
+
+    #[test]
     fn search_state_cycles_through_matches() {
         let text = "a b a b a";
+        let index = index_of(text);
         let mut state = SearchState::default();
-        state.set_query("a", text);
+        state.set_query("a", &index);
         assert_eq!(state.matches().len(), 3);
         assert_eq!(state.current_index(), Some(0));
         assert_eq!(state.status(), "1 / 3");
@@ -288,12 +537,13 @@ mod tests {
 
     #[test]
     fn search_state_reports_no_match() {
+        let index = index_of("abc abc");
         let mut state = SearchState::default();
-        state.set_query("zzz", "abc abc");
+        state.set_query("zzz", &index);
         assert!(state.matches().is_empty());
         assert_eq!(state.status(), "見つかりません");
         assert!(state.next_match().is_none());
-        state.backspace("abc abc");
+        state.backspace(&index);
         assert_eq!(state.query(), "zz");
         assert_eq!(state.status(), "見つかりません");
     }

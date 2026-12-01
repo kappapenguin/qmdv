@@ -126,12 +126,50 @@ fn canonical_path(path: &Path) -> PathBuf {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
+    if normalize_path_key(a) == normalize_path_key(b) {
         return true;
     }
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
+        (Ok(a), Ok(b)) => normalize_path_key(&a) == normalize_path_key(&b),
         _ => false,
+    }
+}
+
+/// Filesystem-independent path identity key.
+///
+/// On Windows this strips the `\\?\` / `\\?\UNC\` verbatim prefixes, unifies
+/// separators to `\` and lowercases ASCII so a canonical tab path and a
+/// `notify` event path compare equal without any `canonicalize` syscall.
+#[cfg(windows)]
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let rest = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| raw.into_owned());
+    let mut key = String::with_capacity(rest.len());
+    for ch in rest.chars() {
+        key.push(if ch == '/' { '\\' } else { ch });
+    }
+    key.make_ascii_lowercase();
+    key
+}
+
+#[cfg(not(windows))]
+fn normalize_path_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Convert a vertical wheel delta into a sidebar scroll amount.
+///
+/// `dy` uses the document scroll convention (positive = scroll down / wheel
+/// down). One wheel notch scrolls three tree rows in the same direction.
+fn sidebar_scroll_delta(dy: f32, row_height: f32) -> f32 {
+    if dy == 0.0 {
+        0.0
+    } else {
+        dy.signum() * row_height * 3.0
     }
 }
 
@@ -148,9 +186,10 @@ impl SearchUi {
     fn refresh(&mut self, document: Option<&qmdv_core::doc::Document>) {
         match document {
             Some(document) => {
+                // The folded copy and its offset map are built once here, not
+                // on every keystroke or rendered frame.
                 self.index = text_index(document);
-                let query = self.state.query().to_owned();
-                self.state.set_query(query, &self.index.text);
+                self.state.reindex(&self.index);
             }
             None => {
                 self.index = TextIndex::default();
@@ -575,12 +614,12 @@ impl WindowState {
     }
 
     fn push_search_char(&mut self, ch: char) {
-        self.search.state.push_char(ch, &self.search.index.text);
+        self.search.state.push_char(ch, &self.search.index);
         self.scroll_to_search_current();
     }
 
     fn pop_search_char(&mut self) {
-        self.search.state.backspace(&self.search.index.text);
+        self.search.state.backspace(&self.search.index);
         self.scroll_to_search_current();
     }
 
@@ -693,11 +732,9 @@ impl WindowState {
         let items = self.tab_items();
         let layout = TabBarLayout::compute(&items, lw, self.tab_style);
         let selection = self.selection;
-        let query = if self.search.open {
-            self.search.query().to_owned()
-        } else {
-            String::new()
-        };
+        // Borrow the already folded query from the search state; no per-frame
+        // query lowering or whole-document search.
+        let query = self.search.open.then(|| self.search.state.query_ref());
         let sidebar_rect = self.sidebar_rect();
         let splitter_rect = self.splitter_rect();
         let search_rect = self.search_rect();
@@ -705,6 +742,7 @@ impl WindowState {
         let sidebar_selected = self.sidebar.selected().map(Path::to_path_buf);
         let tree_scroll = self.tree_scroll;
         let search_status = self.search.status();
+        let search_text = self.search.query();
 
         let needs_pixmap = self
             .pixmap
@@ -731,10 +769,7 @@ impl WindowState {
                 if let (Some(tab), Some(renderer)) =
                     (self.tabs.tab(id), self.renderers.get_mut(&id))
                 {
-                    let highlights = Highlights {
-                        selection,
-                        query: (!query.is_empty()).then_some(query.as_str()),
-                    };
+                    let highlights = Highlights { selection, query };
                     renderer.render_in_marked(
                         fonts,
                         Frame {
@@ -786,7 +821,7 @@ impl WindowState {
                     search_rect,
                     &self.theme,
                     self.search_style,
-                    &query,
+                    search_text,
                     &search_status,
                 );
             }
@@ -873,6 +908,9 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     watcher: Option<FileWatcher>,
     pending_reloads: Vec<PendingReload>,
+    /// Normalized keys of every open tab path, refreshed with the watches so
+    /// unrelated filesystem events return before touching any tab.
+    open_path_keys: HashSet<String>,
 }
 
 impl App {
@@ -895,6 +933,7 @@ impl App {
             proxy,
             watcher: None,
             pending_reloads: Vec::new(),
+            open_path_keys: HashSet::new(),
         }
     }
 
@@ -1124,6 +1163,17 @@ impl App {
                 })
                 .map(|tab| tab.id);
             if let Some(id) = existing {
+                // An error tab may recover now that the file exists again.
+                let errored = state.tabs.tab(id).is_some_and(|tab| tab.error.is_some());
+                if errored {
+                    if let Ok(text) = read_text(&path) {
+                        if state.tabs.reload(id, &text) {
+                            if let Some(renderer) = state.renderers.get_mut(&id) {
+                                renderer.reset();
+                            }
+                        }
+                    }
+                }
                 if state.tabs.activate(id) {
                     state.on_active_changed();
                     state.update_title();
@@ -1441,16 +1491,21 @@ impl App {
 
     fn sync_watches(&mut self) {
         let mut dirs = HashSet::new();
+        let mut keys = HashSet::new();
         for state in self.windows.values() {
             for tab in state.tabs.tabs() {
-                if tab.error.is_some() {
+                // Error tabs are watched too: when their missing file is
+                // created later the event must be able to recover them.
+                let Some(path) = tab.path.as_deref() else {
                     continue;
-                }
-                if let Some(parent) = tab.path.as_deref().and_then(Path::parent) {
+                };
+                keys.insert(normalize_path_key(path));
+                if let Some(parent) = path.parent() {
                     dirs.insert(parent.to_path_buf());
                 }
             }
         }
+        self.open_path_keys = keys;
 
         if self.watcher.is_none() {
             if dirs.is_empty() {
@@ -1486,14 +1541,9 @@ impl App {
     }
 
     fn on_file_changed(&mut self, path: PathBuf) {
-        let is_open = self.windows.values().any(|state| {
-            state
-                .tabs
-                .tabs()
-                .iter()
-                .any(|tab| tab.path.as_deref().is_some_and(|p| same_path(p, &path)))
-        });
-        if !is_open {
+        // Normalized comparison only: no `canonicalize` syscalls per event, and
+        // the file does not have to exist (atomic saves briefly remove it).
+        if !self.open_path_keys.contains(&normalize_path_key(&path)) {
             return;
         }
         match read_text(&path) {
@@ -1512,12 +1562,17 @@ impl App {
     }
 
     fn apply_reload(&mut self, path: &Path, text: &str) {
+        let key = normalize_path_key(path);
         for state in self.windows.values_mut() {
             let ids: Vec<TabId> = state
                 .tabs
                 .tabs()
                 .iter()
-                .filter(|tab| tab.path.as_deref().is_some_and(|p| same_path(p, path)))
+                .filter(|tab| {
+                    tab.path
+                        .as_deref()
+                        .is_some_and(|p| normalize_path_key(p) == key)
+                })
                 .map(|tab| tab.id)
                 .collect();
             let mut changed = false;
@@ -1690,12 +1745,7 @@ impl ApplicationHandler<UserEvent> for App {
                     };
                     if tree {
                         let row = state.sidebar_style.row_height;
-                        let step = if dy > 0.0 { -row } else { row } * 3.0;
-                        let amount = if dy.abs() > 0.0 {
-                            dy.signum() * step
-                        } else {
-                            0.0
-                        };
+                        let amount = sidebar_scroll_delta(dy, row);
                         state.tree_scroll_by(amount);
                     } else {
                         state.scroll_by(dy);
@@ -1734,5 +1784,38 @@ impl ApplicationHandler<UserEvent> for App {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_wheel_scrolls_in_wheel_direction() {
+        let row = 22.0;
+        assert_eq!(sidebar_scroll_delta(0.0, row), 0.0);
+        // `dy` is positive for wheel-down (document scroll convention).
+        assert_eq!(sidebar_scroll_delta(1.0, row), row * 3.0);
+        assert_eq!(sidebar_scroll_delta(-1.0, row), -row * 3.0);
+        assert!(sidebar_scroll_delta(0.25, row) > 0.0);
+        assert!(sidebar_scroll_delta(-0.25, row) < 0.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_path_key_unifies_verbatim_prefixes_and_case() {
+        let canonical = normalize_path_key(Path::new(r"\\?\C:\a\B.md"));
+        let event = normalize_path_key(Path::new(r"c:\A\b.md"));
+        assert_eq!(canonical, event);
+
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\UNC\server\Share\File.md")),
+            normalize_path_key(Path::new(r"\\server\share\file.md"))
+        );
+        assert_eq!(
+            normalize_path_key(Path::new("C:/a/B.md")),
+            normalize_path_key(Path::new(r"c:\A\b.md"))
+        );
     }
 }

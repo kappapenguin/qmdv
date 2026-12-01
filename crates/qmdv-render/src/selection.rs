@@ -6,6 +6,8 @@
 //! their source characters (see [`crate::Glyph`]), so a selection can be
 //! converted back to text without re-parsing the Markdown source.
 
+use qmdv_core::search::SearchQuery;
+
 use crate::layout::{Fragment, Line};
 
 /// A caret position inside a laid-out line.
@@ -50,8 +52,10 @@ impl Selection {
 pub struct Highlights<'a> {
     /// User text selection (semi-transparent highlight).
     pub selection: Option<Selection>,
-    /// Search query; all case-insensitive matches are highlighted.
-    pub query: Option<&'a str>,
+    /// Search query; all case-insensitive matches are highlighted. The folded
+    /// form lives in [`SearchQuery`], so per-fragment highlighting does not
+    /// lowercase the query again.
+    pub query: Option<&'a SearchQuery>,
 }
 
 /// Find the caret position closest to document-space `(x, y)`.

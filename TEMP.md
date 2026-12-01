@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 2b（ディレクトリツリー・検索・選択コピー・テーマ・ズーム）完了 → Phase 3 待ち**
+- 現在フェーズ: **Phase 2.5a（Phase 2 レビュー Critical 4 件修正）完了 → Phase 2.5b / Phase 3 待ち**
 
 ## 全体進捗チェックリスト
 
@@ -15,6 +15,8 @@
 - [x] Phase 1.5: Phase 1 設計レビュー指摘の修正（Critical 4 / Major 7 / Minor 8）
 - [x] Phase 2a: マルチウィンドウ・タブ・自動リロード（`Ctrl+Shift+N`/`Ctrl+T`/`Ctrl+O`/`Ctrl+W`/`Ctrl+Tab`/`Ctrl+1..9`、`notify` 監視、タブバー）
 - [x] Phase 2b: ディレクトリツリー・検索・テキスト選択コピー・テーマ・ズーム
+- [x] Phase 2.5a: Phase 2 レビュー Critical 4 件の修正（ホイール符号・複数行バイト位置・検索メモリ・パス正規化）
+- [ ] Phase 2.5b: Phase 2 レビュー Major 8 件の修正
 - [ ] Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応
 - [ ] Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
 - [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
@@ -49,6 +51,12 @@
   - `Theme`: GitHub Light / Dark、サイドバー・検索バー・選択・検索ハイライト色、`for_dark`。ズームは `theme.base_font_size` に反映し `LayoutKey` でキャッシュ自動無効化。
   - `qmdv-app`: 左サイドバー＋ドラッグ可能スプリッタ（150px〜60%、ウィンドウ別保持）、ツリーからのファイルオープン（既存タブ再利用）、`Ctrl+F` 検索バー、`Ctrl+C`（`arboard`）/`Ctrl+A`、`Ctrl+Shift+P` テーマ切替＋`WindowEvent::ThemeChanged` 自動追従、`Ctrl+Plus/Minus/0` ズーム（0.5〜3.0 / 0.1 刻み、中央アンカー補正）。
   - テスト **68 件 → 94 件**（core 59 / render 32 / 他 3）。`build / test / clippy -D warnings / fmt` クリーン。起動計測はウォーム 3 回でテキスト初回 66.0〜86.9ms / RAM 26.0MB。`qmdv fixtures/sample.md` の 3 秒生存を確認。
+- 2026-12-01: **Phase 2.5a 完了（Phase 2 レビュー Critical 4 件修正）**。
+  - C-1: サイドバーホイールの二重符号反転を解消。`sidebar_scroll_delta(dy, row)` を純関数化し、下ホイール＝下方向（符号テスト付き）。
+  - C-2: `Fragment.text` を可視行単位に統一し、`Glyph.byte`/`byte_end` を行ローカル化（コードブロックの `row_start` 減算撤去、末尾 `\n` の余分背景行を抑制）。コード 3 行選択・テーブル・HardBreak・折返し段落の回帰テストを追加。
+  - C-3: `TextIndex` 構築時に小文字化＋`Vec<u32>` マッピングを 1 回だけ生成（ASCII と同一長 fold はマッピング省略）。`SearchQuery` の folded を保持し、`draw_highlights` は可視 fragment のみ検索。5MB ASCII の保持 0 バイト設計テスト等を追加。
+  - C-4: `normalize_path_key`（Windows の `\\?\`/`\\?\UNC\` 除去・`\` 統一・ASCII 小文字化）を導入。監視イベントは事前計算した `open_path_keys` で即時フィルタし `canonicalize` を撤去。エラータブの親も監視し、再選択時に再読込してエラー解除。
+  - テスト **94 件 → 104 件**（core 63 / render 36 / app 2 / 他 3）。`build / test / clippy -D warnings / fmt` クリーン。起動計測は最終ウォーム 3 回でテキスト初回 56.3〜83.0ms / RAM 26.0MB。`qmdv fixtures/sample.md` の 3 秒生存を確認。
 
 ## 次に着手すべきタスク（優先順）
 
@@ -78,8 +86,11 @@
 | 2026-12-01 | 38.23 | 66.99 | 26.05 | fixtures/sample.md | Phase 2b ウォーム 1/3 |
 | 2026-12-01 | 39.00 | 70.82 | 26.05 | fixtures/sample.md | Phase 2b ウォーム 2/3 |
 | 2026-12-01 | 50.59 | 86.92 | 26.04 | fixtures/sample.md | Phase 2b ウォーム 3/3 |
+| 2026-12-01 | 44.52 | 82.96 | 26.06 | fixtures/sample.md | Phase 2.5a 最終ウォーム 1/3 |
+| 2026-12-01 | 31.32 | 56.32 | 26.02 | fixtures/sample.md | Phase 2.5a 最終ウォーム 2/3 |
+| 2026-12-01 | 30.60 | 60.81 | 26.02 | fixtures/sample.md | Phase 2.5a 最終ウォーム 3/3 |
 
-- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 2b ウォーム: テキスト 66.0〜86.9ms、RAM 26.0MB）。コールド直後はフォント DB スキャンで 107〜115ms まで出ることがある（Phase 2a と同様の環境要因）。
+- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 2.5a 最終ウォーム: テキスト 56.3〜83.0ms、RAM 26.0MB）。release ビルド直後のコールド実行では 91.4 / 119.0 / 57.9ms とフォント DB スキャン起因のブレが出た（Phase 2a/2b と同様の環境要因）。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
 
 ## 設計上の決定事項
@@ -154,3 +165,14 @@
 - `Heading::slug`: 重複スラグの連番付与（`-1` など）は未実装。
 - `Fragment.byte_range`: Phase 2b で選択・検索ハイライトに接続済み。
 - 引用内テキスト色 `theme.quote_text` は未使用（本文色のまま）。
+
+### Phase 2 レビュー（2026-12-01, google/gemini-4-neon）→ **Phase 2.5a で Critical 4 件対応済み**
+
+**Critical（すべて ✅ 対応）**
+1. ✅ サイドバーのホイールが常に上方向だった問題。`amount` の二重符号反転を解消し、`sidebar_scroll_delta(dy, row) -> f32` として純関数化。下ホイール＝下方向の符号テストを追加。
+2. ✅ 複数行ブロックの `Glyph.byte` 破損。`Fragment.text` と `byte_range` を BufferLine（可視行）単位に揃え、glyph は行内 0 始まりに統一。コードブロックの `row_start` 減算を撤去し、末尾 `\n` 由来の余分な背景行も打ち切り。コード 3 行・テーブル・HardBreak・折返し段落の選択/ハイライト回帰テストを追加。
+3. ✅ `find_matches` の毎回全文小文字化・マッピング確保を解消。`TextIndex` 構築時に folded ＋（必要な場合のみ）`Vec<u32>` マッピングを保持。ASCII / 同一長 fold はマッピング生成を省略。`SearchQuery` の folded を `SearchState` と `Highlights` で再利用し、`draw_highlights` は可視 fragment のみ検索。5MB ASCII の保持 0 バイト・日本語/`İ` の一致位置テストを追加。
+4. ✅ Windows の `\\?\` 不一致。`normalize_path_key`（`\\?\`/`\\?\UNC\` 除去・`\` 統一・ASCII 小文字化）を導入し、`same_path` はキー比較を優先。監視イベントは `open_path_keys` で即時フィルタし、`canonicalize` はフォールバックのみ。エラータブの親ディレクトリも監視対象に含め、再選択時に再読込→エラー解除。正規化キーのユニットテストを追加。
+
+**Major / Minor**
+- 未対応（Phase 2.5b で扱う）。

@@ -56,10 +56,12 @@ pub struct Glyph {
 /// A styled run of text within a visual line.
 #[derive(Debug, Clone)]
 pub struct Fragment {
-    /// Full text of the styled run this fragment belongs to.
+    /// Text of the styled run on this visual line. Multi-line runs (wrapped
+    /// paragraphs, tables, raw HTML, hard breaks) are split per visual line, so
+    /// this never contains a newline.
     pub text: String,
-    /// Byte range of `text` covered by this fragment's glyphs (supports
-    /// partial-run fragments such as selection highlights).
+    /// Byte range of `text` covered by this fragment's glyphs (normally
+    /// `0..text.len()`).
     pub byte_range: Range<usize>,
     pub style: TextStyle,
     pub glyphs: Vec<Glyph>,
@@ -565,22 +567,23 @@ fn layout_code_block(ctx: &mut Ctx, text: &str, area: Area, out: &mut Vec<Line>)
         buffer.set_text(fs, slice, &attrs, Shaping::Advanced, None);
     }
     let base_y = area.y + first as f32 * line_height;
-    let mut row_starts = Vec::new();
-    {
-        let mut offset = 0;
-        for row_text in slice.split_inclusive('\n') {
-            row_starts.push(offset);
-            offset += row_text.len();
-        }
-    }
+    let max_rows = last - first;
     for (row, run) in buffer.layout_runs().enumerate() {
+        // A trailing newline in the slice makes cosmic-text emit one extra
+        // empty run; never turn it into a background row.
+        if row >= max_rows {
+            break;
+        }
         let line_top = area.y + (first + row) as f32 * line_height;
-        let row_start = row_starts.get(row).copied().unwrap_or(0);
+        // `LayoutRun::text` is this row only and glyph offsets are 0-based
+        // within it, which is exactly what `Fragment::text`/`Glyph::byte`
+        // expect for selection and highlighting.
+        let row_text = run.text.strip_suffix('\n').unwrap_or(run.text);
         let mut glyphs = Vec::new();
         for glyph in run.glyphs {
+            let start = glyph.start.min(row_text.len());
+            let end = glyph.end.max(glyph.start).min(row_text.len());
             let phys = glyph.physical((area.x, base_y + run.line_y), 1.0);
-            let start = glyph.start.saturating_sub(row_start).min(run.text.len());
-            let end = glyph.end.saturating_sub(row_start).min(run.text.len());
             glyphs.push(Glyph {
                 cache_key: phys.cache_key,
                 x: phys.x,
@@ -600,8 +603,8 @@ fn layout_code_block(ctx: &mut Ctx, text: &str, area: Area, out: &mut Vec<Line>)
                 height: line_height,
                 x: area.x,
                 fragments: vec![Fragment {
-                    text: run.text.to_owned(),
-                    byte_range: 0..run.text.len(),
+                    text: row_text.to_owned(),
+                    byte_range: 0..row_text.len(),
                     style: TextStyle {
                         code: true,
                         ..Default::default()
@@ -656,13 +659,6 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
             attrs_for(run.style, spec.color, i + 1, ctx.theme),
         ));
     }
-    // Byte offset of each run inside the concatenated span text.
-    let mut run_starts = Vec::with_capacity(spans.len());
-    let mut offset = 0;
-    for (text, _) in &spans {
-        run_starts.push(offset);
-        offset += text.len();
-    }
     let mut buffer = Buffer::new_empty(metrics);
     {
         let fs = ctx.fonts.font_system_mut();
@@ -679,16 +675,19 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
     let mut total = 0.0;
     for run in buffer.layout_runs() {
         let line_top = area.y + run.line_top;
+        // `LayoutRun::text` is the text of this visual line and glyph
+        // start/end offsets are 0-based within it. Keep fragments line-local
+        // so wrapped/multi-line runs never shift selection offsets.
+        let line_text = run.text;
         let mut fragments: Vec<Fragment> = Vec::new();
-        let mut current: Option<(usize, Vec<Glyph>, usize, usize)> = None;
+        let mut current: Option<(usize, Vec<Glyph>)> = None;
         for glyph in run.glyphs {
             let run_id = glyph
                 .metadata
                 .saturating_sub(1)
                 .min(runs.len().saturating_sub(1));
-            let run_start = run_starts.get(run_id).copied().unwrap_or(0);
-            let local_start = glyph.start.saturating_sub(run_start);
-            let local_end = glyph.end.saturating_sub(run_start).max(local_start);
+            let start = glyph.start.min(line_text.len());
+            let end = glyph.end.max(glyph.start).min(line_text.len());
             let phys = glyph.physical((area.x, run.line_y + area.y), 1.0);
             let g = Glyph {
                 cache_key: phys.cache_key,
@@ -698,25 +697,25 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
                 w: glyph.w,
                 font_size: glyph.font_size,
                 strike: runs[run_id].style.strike,
-                byte: local_start,
-                byte_end: local_end,
+                byte: start,
+                byte_end: end.max(start),
             };
             match &mut current {
-                Some((id, glyphs, start, end)) if *id == run_id => {
-                    glyphs.push(g);
-                    *start = (*start).min(local_start);
-                    *end = (*end).max(local_end);
-                }
+                Some((id, glyphs)) if *id == run_id => glyphs.push(g),
                 _ => {
-                    if let Some((id, glyphs, start, end)) = current.take() {
-                        fragments.push(fragment(runs, id, glyphs, start, end));
+                    if let Some((id, glyphs)) = current.take() {
+                        if let Some(fragment) = line_fragment(runs, id, glyphs, line_text) {
+                            fragments.push(fragment);
+                        }
                     }
-                    current = Some((run_id, vec![g], local_start, local_end));
+                    current = Some((run_id, vec![g]));
                 }
             }
         }
-        if let Some((id, glyphs, start, end)) = current.take() {
-            fragments.push(fragment(runs, id, glyphs, start, end));
+        if let Some((id, glyphs)) = current.take() {
+            if let Some(fragment) = line_fragment(runs, id, glyphs, line_text) {
+                fragments.push(fragment);
+            }
         }
         push_line(
             out,
@@ -737,15 +736,42 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
     total
 }
 
-fn fragment(runs: &[Run], id: usize, glyphs: Vec<Glyph>, start: usize, end: usize) -> Fragment {
-    let text = runs.get(id).map(|r| r.text.clone()).unwrap_or_default();
+/// Build a line-local fragment for one run, rebasing glyph offsets so they are
+/// relative to [`Fragment::text`].
+fn line_fragment(
+    runs: &[Run],
+    id: usize,
+    mut glyphs: Vec<Glyph>,
+    line_text: &str,
+) -> Option<Fragment> {
+    let first = glyphs.iter().map(|g| g.byte).min()?;
+    let last = glyphs
+        .iter()
+        .map(|g| g.byte_end)
+        .max()
+        .unwrap_or(first)
+        .max(first);
+    let first = floor_boundary(line_text, first);
+    let last = floor_boundary(line_text, last).max(first);
+    for glyph in &mut glyphs {
+        glyph.byte = glyph.byte.clamp(first, last) - first;
+        glyph.byte_end = glyph.byte_end.clamp(first, last) - first;
+    }
     let style = runs.get(id).map(|r| r.style).unwrap_or_default();
-    Fragment {
-        byte_range: start.min(text.len())..end.min(text.len()),
-        text,
+    Some(Fragment {
+        text: line_text[first..last].to_owned(),
+        byte_range: 0..(last - first),
         style,
         glyphs,
+    })
+}
+
+fn floor_boundary(text: &str, mut byte: usize) -> usize {
+    byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
     }
+    byte
 }
 
 /// Shape plain (unstyled) multi-line text (raw HTML / tables).
@@ -1145,5 +1171,152 @@ mod tests {
             estimate_all(&doc, content_width(400.0, &theme), &theme).len(),
             8
         );
+    }
+
+    #[test]
+    fn code_block_rows_are_line_local_and_copy_correctly() {
+        use crate::selection::{text_for, Selection, TextPos};
+
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("```\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+        let expected = ["let a = 1;", "let b = 2;", "let c = 3;"];
+        let code_lines: Vec<(usize, &Line)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.fragments.iter().any(|f| f.style.code))
+            .collect();
+        assert_eq!(code_lines.len(), expected.len(), "unexpected row count");
+        for (index, (line_index, line)) in code_lines.iter().enumerate() {
+            let fragment = &line.fragments[0];
+            assert_eq!(fragment.text, expected[index], "row {index} text");
+            assert_eq!(fragment.byte_range, 0..expected[index].len());
+            assert!(
+                fragment
+                    .glyphs
+                    .iter()
+                    .all(|g| g.byte <= g.byte_end && g.byte_end <= fragment.text.len()),
+                "row {index} glyph bytes out of range"
+            );
+            let selection = Selection::new(
+                TextPos {
+                    line: *line_index,
+                    frag: 0,
+                    byte: 0,
+                },
+                TextPos {
+                    line: *line_index,
+                    frag: 0,
+                    byte: fragment.text.len(),
+                },
+            );
+            assert_eq!(text_for(&lines, &selection), expected[index]);
+        }
+    }
+
+    #[test]
+    fn code_block_trailing_newline_adds_no_background_row() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("```\nalpha\nbeta\ngamma\n```\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+        let code_rows = lines
+            .iter()
+            .filter(|line| line.background.is_some())
+            .count();
+        assert_eq!(code_rows, 3, "trailing newline produced an extra row");
+    }
+
+    #[test]
+    fn table_and_hard_break_rows_keep_line_local_offsets() {
+        use crate::selection::{text_for, Selection, TextPos};
+
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("| a | b |\n| - | - |\n| 1 | 2 |\n\nfirst line  \nsecond line\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+
+        let table_line = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text == "a | b"))
+            .expect("table header row");
+        let header = &lines[table_line].fragments[0];
+        assert_eq!(header.byte_range, 0..header.text.len());
+        assert!(header
+            .glyphs
+            .iter()
+            .all(|g| g.byte_end <= header.text.len()));
+        let body_line = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text == "1 | 2"))
+            .expect("table body row");
+        let body = &lines[body_line].fragments[0];
+        assert_eq!(body.byte_range, 0..body.text.len());
+        let query = qmdv_core::search::SearchQuery::new("2");
+        let hits = qmdv_core::search::find_matches_in(&body.text, &query);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&body.text[hits[0].clone()], "2");
+        assert!(body.glyphs.iter().any(|g| g.byte == hits[0].start));
+
+        let first = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text == "first line"))
+            .expect("hard-break first line");
+        let second = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text == "second line"))
+            .expect("hard-break second line");
+        assert!(second > first);
+        let last = &lines[second].fragments[0];
+        assert_eq!(last.byte_range, 0..last.text.len());
+        let query = qmdv_core::search::SearchQuery::new("second");
+        let hits = qmdv_core::search::find_matches_in(&last.text, &query);
+        assert_eq!(hits, vec![0..6]);
+        assert!(last.glyphs.iter().any(|g| g.byte == 0));
+        let selection = Selection::new(
+            TextPos {
+                line: first,
+                frag: 0,
+                byte: 0,
+            },
+            TextPos {
+                line: second,
+                frag: 0,
+                byte: last.text.len(),
+            },
+        );
+        assert_eq!(text_for(&lines, &selection), "first line\nsecond line");
+    }
+
+    #[test]
+    fn wrapped_paragraph_fragments_are_line_local() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse(&"word ".repeat(120));
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 240.0, &theme);
+        assert!(lines.len() > 2, "expected several wrapped lines");
+        for line in &lines {
+            for fragment in &line.fragments {
+                assert!(
+                    !fragment.text.contains('\n'),
+                    "fragment spans multiple lines: {:?}",
+                    fragment.text
+                );
+                assert_eq!(fragment.byte_range, 0..fragment.text.len());
+                assert!(fragment
+                    .glyphs
+                    .iter()
+                    .all(|g| g.byte_end <= fragment.text.len()));
+            }
+        }
     }
 }

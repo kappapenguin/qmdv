@@ -198,13 +198,18 @@ fn draw_highlights(
     }
 
     if let Some(query) = highlights.query.filter(|q| !q.is_empty()) {
+        // Only the visible fragment (one visual line) is searched; the folded
+        // query is already available, so no per-frame whole-document pass.
         for fragment in &line.fragments {
-            for range in qmdv_core::search::find_matches(&fragment.text, query) {
+            let text = &fragment.text[fragment.byte_range.clone()];
+            for range in qmdv_core::search::find_matches_in(text, query) {
+                let from = range.start + fragment.byte_range.start;
+                let to = range.end + fragment.byte_range.start;
                 fill_glyph_range(
                     pixmap,
                     fragment,
-                    range.start,
-                    range.end,
+                    from,
+                    to,
                     top,
                     origin_x,
                     line.height,
