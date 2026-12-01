@@ -7,7 +7,8 @@
 use tiny_skia::Pixmap;
 
 use crate::fonts::Fonts;
-use crate::layout::{Fragment, Glyph, Line};
+use crate::image_cache::DecodedImage;
+use crate::layout::{Fragment, Glyph, ImagePlacement, Line};
 use crate::selection::{selection_span, Highlights};
 use crate::theme::{Color, Theme};
 
@@ -173,24 +174,41 @@ fn draw_line(
         }
     }
 
-    // Text fragments.
-    for fragment in &line.fragments {
-        for glyph in &fragment.glyphs {
-            draw_glyph(fonts, pixmap, glyph, view, clip);
-            if glyph.strike {
-                let gy = (glyph.y as f32 + view.origin_y - view.scroll_y - glyph.font_size * 0.25)
-                    .round();
-                let gx = glyph.x as f32 + origin_x;
-                fill_rect(
-                    pixmap,
-                    gx,
-                    gy,
-                    glyph.w.ceil().max(1.0),
-                    1.0,
-                    glyph.color,
-                    clip,
-                );
+    // Text fragments. Placeholder captions are hidden once real pixels are
+    // available (the image is painted over them below).
+    let image_ready = line
+        .image
+        .as_ref()
+        .and_then(|placement| placement.image.as_ref())
+        .is_some();
+    if !image_ready {
+        for fragment in &line.fragments {
+            for glyph in &fragment.glyphs {
+                draw_glyph(fonts, pixmap, glyph, view, clip);
+                if glyph.strike {
+                    let gy =
+                        (glyph.y as f32 + view.origin_y - view.scroll_y - glyph.font_size * 0.25)
+                            .round();
+                    let gx = glyph.x as f32 + origin_x;
+                    fill_rect(
+                        pixmap,
+                        gx,
+                        gy,
+                        glyph.w.ceil().max(1.0),
+                        1.0,
+                        glyph.color,
+                        clip,
+                    );
+                }
             }
+        }
+    }
+
+    // Block-level image (decoded pixels only; the placeholder is drawn by the
+    // line decorations + caption fragments).
+    if let Some(placement) = &line.image {
+        if let Some(image) = &placement.image {
+            draw_placement_image(pixmap, image, placement, top, view, clip);
         }
     }
 }
@@ -384,6 +402,52 @@ pub(crate) fn draw_cached_glyph(
             }
         }
         cosmic_text::SwashContent::SubpixelMask => {}
+    }
+}
+
+/// Draw decoded image pixels into a line's placement rectangle (nearest-neighbour
+/// if the cache entry size differs from the placement, which normally cannot
+/// happen because decoding targets the display size).
+fn draw_placement_image(
+    pixmap: &mut Pixmap,
+    image: &DecodedImage,
+    placement: &ImagePlacement,
+    line_top: f32,
+    view: &Viewport,
+    clip: &Clip,
+) {
+    if image.width() == 0 || image.height() == 0 || placement.w <= 0.0 || placement.h <= 0.0 {
+        return;
+    }
+    let x0 = view.origin_x + placement.x;
+    let y0 = line_top + placement.y;
+    let left = (x0.floor() as i32).max(clip.x0);
+    let top = (y0.floor() as i32).max(clip.y0);
+    let right = ((x0 + placement.w).ceil() as i32).min(clip.x1);
+    let bottom = ((y0 + placement.h).ceil() as i32).min(clip.y1);
+    if right <= left || bottom <= top {
+        return;
+    }
+    let pixels = image.pixels();
+    let source_width = image.width() as usize;
+    let source_height = image.height() as usize;
+    for py in top..bottom {
+        let v = (((py as f32 + 0.5 - y0) / placement.h) * source_height as f32)
+            .floor()
+            .clamp(0.0, (source_height - 1) as f32) as usize;
+        for px in left..right {
+            let u = (((px as f32 + 0.5 - x0) / placement.w) * source_width as f32)
+                .floor()
+                .clamp(0.0, (source_width - 1) as f32) as usize;
+            let index = (v * source_width + u) * 4;
+            let color = Color::rgba(
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            );
+            blend_pixel(pixmap, px, py, clip, color, 255);
+        }
     }
 }
 

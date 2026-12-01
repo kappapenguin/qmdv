@@ -11,7 +11,9 @@
 pub mod code;
 mod draw;
 mod fonts;
+pub mod image_cache;
 mod layout;
+pub mod media;
 pub mod searchbar;
 pub mod selection;
 pub mod sidebar;
@@ -22,10 +24,12 @@ mod ui;
 pub use crate::code::{CodeView, TAB_WIDTH};
 pub use crate::draw::{draw, Rect, Viewport};
 pub use crate::fonts::Fonts;
+pub use crate::image_cache::{DecodedImage, ImageCache, ImageKey, DEFAULT_IMAGE_CACHE_BYTES};
 pub use crate::layout::{
     content_height, layout_lines, table_column_widths, CodeBlockStyles, Decoration, Fragment,
-    Glyph, HeightCache, LayoutKey, LeftBar, Line, Marker, TextStyle,
+    Glyph, HeightCache, ImagePlacement, ImageState, LayoutKey, LeftBar, Line, Marker, TextStyle,
 };
+pub use crate::media::{decode_image, ImageRequest, ImageSource, MediaContext, SharedImages};
 pub use crate::selection::{CurrentMatch, Highlights, Selection, TextPos};
 pub use crate::theme::{Color, Theme};
 
@@ -101,6 +105,10 @@ pub struct Renderer {
     code_view: CodeView,
     /// Longest line width seen by the last code layout, for clamping.
     code_max_h_scroll: f32,
+    /// Image resolution for this tab (base directory + shared cache).
+    media: Option<MediaContext>,
+    /// Decode jobs discovered by the last layout pass.
+    image_requests: Vec<ImageRequest>,
 }
 
 impl Renderer {
@@ -112,7 +120,39 @@ impl Renderer {
             code_metrics: code::CodeMetrics::default(),
             code_view: CodeView::default(),
             code_max_h_scroll: 0.0,
+            media: None,
+            image_requests: Vec::new(),
         }
+    }
+
+    /// Set the image base directory + shared cache for this tab.
+    pub fn set_media(&mut self, media: Option<MediaContext>) {
+        self.media = media;
+        self.image_requests.clear();
+        self.heights.clear();
+        self.snapshot = None;
+    }
+
+    pub fn media(&self) -> Option<&MediaContext> {
+        self.media.as_ref()
+    }
+
+    /// Take the image decode jobs found by the last render pass.
+    pub fn take_image_requests(&mut self) -> Vec<ImageRequest> {
+        std::mem::take(&mut self.image_requests)
+    }
+
+    /// `<details>` block id on the line under a device-space point.
+    pub fn details_at(&self, x: f32, y: f32) -> Option<usize> {
+        let snapshot = self.snapshot.as_ref()?;
+        let doc_x = x - snapshot.origin.0;
+        let doc_y = y - snapshot.origin.1 + snapshot.scroll_y;
+        snapshot.lines.iter().find_map(|line| {
+            let id = line.details?;
+            let inside_y = doc_y >= line.y && doc_y < line.y + line.height;
+            let inside_x = doc_x >= line.x - 8.0;
+            (inside_y && inside_x).then_some(id)
+        })
     }
 
     /// Drop cached layout so a newly-loaded document (or a new font database)
@@ -124,6 +164,7 @@ impl Renderer {
         self.code_metrics.clear();
         self.code_view.h_scroll = 0.0;
         self.code_max_h_scroll = 0.0;
+        self.image_requests.clear();
     }
 
     /// Drop only the laid-out line snapshot (selection/hit-test data) while
@@ -194,7 +235,7 @@ impl Renderer {
         if index >= doc.blocks.len() {
             return None;
         }
-        self.heights.prepare(doc, width, theme);
+        self.heights.prepare(doc, width, theme, self.media.as_ref());
         let mut y = 0.0;
         for block in &doc.blocks[..index] {
             y += self.heights.height(block.id);
@@ -205,7 +246,8 @@ impl Renderer {
     /// Best-known document height (measured blocks where available, estimates
     /// otherwise) for the given viewport width.
     pub fn total_height(&mut self, doc: &Document, width: f32, theme: &Theme) -> f32 {
-        self.heights.total_height(doc, width, theme)
+        self.heights
+            .total_height(doc, width, theme, self.media.as_ref())
     }
 
     /// Lay out and draw the visible slice of `frame.doc` into `frame.pixmap`.
@@ -265,7 +307,9 @@ impl Renderer {
             y_range,
             width,
             theme,
+            self.media.as_ref(),
         );
+        self.image_requests = output.image_requests;
         let mut view = Viewport::new(width, height, scroll_y).with_origin(origin.0, origin.1);
         if let Some(rect) = clip {
             view = view.with_clip(rect);
@@ -278,7 +322,7 @@ impl Renderer {
             gutter_right: None,
         });
         self.heights
-            .total_height(doc, width, theme)
+            .total_height(doc, width, theme, self.media.as_ref())
             .max(output.total)
     }
 
@@ -791,6 +835,75 @@ mod tests {
         );
         // Device points outside the link (or the content) return nothing.
         assert!(renderer.link_at(origin.0 + 2.0, origin.1 + 2.0).is_none());
+    }
+
+    #[test]
+    fn decoded_images_are_blitted_into_the_frame() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let dir = std::env::temp_dir().join(format!(
+            "qmdv-draw-image-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("red.png");
+        let mut buffer = image::RgbaImage::new(8, 4);
+        for pixel in buffer.pixels_mut() {
+            *pixel = image::Rgba([255, 0, 0, 255]);
+        }
+        image::DynamicImage::ImageRgba8(buffer)
+            .save(&path)
+            .expect("write png");
+
+        let shared = SharedImages::default();
+        let doc = Document::parse("![red](red.png)\n");
+        let mut renderer = Renderer::new();
+        renderer.set_media(Some(MediaContext::new(dir.clone(), shared.clone())));
+        let mut pixmap = Pixmap::new(300, 200).expect("pixmap");
+        let mut render = |renderer: &mut Renderer, pixmap: &mut Pixmap| {
+            renderer.render(
+                &mut fonts,
+                Frame {
+                    doc: &doc,
+                    scroll_y: 0.0,
+                    width: 300.0,
+                    height: 200.0,
+                    pixmap,
+                    theme: &theme,
+                },
+            );
+        };
+        render(&mut renderer, &mut pixmap);
+        let requests = renderer.take_image_requests();
+        assert_eq!(requests.len(), 1);
+        let image = decode_image(&requests[0]).expect("decode");
+        shared.finish(requests[0].key.clone(), Ok(image));
+        render(&mut renderer, &mut pixmap);
+
+        let placement = renderer
+            .snapshot()
+            .expect("snapshot")
+            .lines
+            .iter()
+            .find_map(|line| line.image.clone())
+            .expect("image line");
+        assert_eq!(placement.state, ImageState::Ready);
+        // The fixture is 8×4; sample a pixel inside the placement.
+        let x = (placement.x + placement.w * 0.5).round() as u32;
+        let y = placement.y.round() as u32 + 2;
+        let index = ((y * pixmap.width() + x) as usize) * 4;
+        let pixel = &pixmap.data()[index..index + 4];
+        assert!(
+            pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40,
+            "image pixels not drawn: {pixel:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

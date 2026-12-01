@@ -173,7 +173,7 @@ pub fn text_index(doc: &Document) -> TextIndex {
 
 fn append_block_text(block: &Block, out: &mut String) {
     match &block.kind {
-        BlockKind::Heading { inlines, .. } | BlockKind::Paragraph { inlines } => {
+        BlockKind::Heading { inlines, .. } | BlockKind::Paragraph { inlines, .. } => {
             append_inline_text(inlines, out);
             out.push('\n');
         }
@@ -211,6 +211,15 @@ fn append_block_text(block: &Block, out: &mut String) {
                 out.push('\n');
             }
         }
+        BlockKind::Details {
+            summary, blocks, ..
+        } => {
+            append_inline_text(summary, out);
+            out.push('\n');
+            for child in blocks {
+                append_block_text(child, out);
+            }
+        }
     }
 }
 
@@ -220,7 +229,10 @@ fn append_inline_text(inlines: &[Inline], out: &mut String) {
             Inline::Text(text) | Inline::Code(text) | Inline::RawHtml(text) => out.push_str(text),
             Inline::Strong(children)
             | Inline::Emphasis(children)
-            | Inline::Strikethrough(children) => append_inline_text(children, out),
+            | Inline::Strikethrough(children)
+            | Inline::Kbd(children)
+            | Inline::Superscript(children)
+            | Inline::Subscript(children) => append_inline_text(children, out),
             Inline::Link { children, .. } => append_inline_text(children, out),
             Inline::Image { alt, .. } => out.push_str(alt),
             Inline::FootnoteReference { number, .. } => {

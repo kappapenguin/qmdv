@@ -10,6 +10,8 @@ use std::ops::Range;
 
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
+use crate::html::{self, DetailsStart, HtmlBlock, InlineKind, MAX_HTML_DEPTH};
+
 /// A parsed Markdown document.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Document {
@@ -74,6 +76,8 @@ pub enum BlockKind {
     },
     Paragraph {
         inlines: Vec<Inline>,
+        /// Horizontal alignment (from `<p align>` / `<div align>` / `<center>`).
+        align: Align,
     },
     /// A list. `ordered` is `true` for numbered lists; `start` is the number
     /// of the first item. Nesting is expressed by placing a
@@ -102,6 +106,15 @@ pub enum BlockKind {
         /// Header rows (GFM has a single one, but the shape is general).
         header: Vec<Vec<Vec<Inline>>>,
         rows: Vec<Vec<Vec<Inline>>>,
+    },
+    /// A `<details>` / `<summary>` disclosure block.
+    Details {
+        /// Summary line content (empty when the tag has no summary).
+        summary: Vec<Inline>,
+        /// Content revealed when the block is open.
+        blocks: Vec<Block>,
+        /// Whether the block starts open (`<details open>`).
+        open: bool,
     },
 }
 
@@ -169,9 +182,19 @@ pub enum Inline {
         url: String,
         title: String,
         alt: String,
+        /// Explicit display width from HTML `<img width>` (CSS pixels).
+        width: Option<u32>,
+        /// Explicit display height from HTML `<img height>` (CSS pixels).
+        height: Option<u32>,
     },
     SoftBreak,
     HardBreak,
+    /// `<kbd>…</kbd>` keycap.
+    Kbd(Vec<Inline>),
+    /// `<sup>…</sup>`.
+    Superscript(Vec<Inline>),
+    /// `<sub>…</sub>`.
+    Subscript(Vec<Inline>),
     /// A `[^label]` reference. `number` is assigned in first-reference order.
     FootnoteReference {
         name: String,
@@ -185,6 +208,15 @@ impl Document {
     /// Parse Markdown (GFM subset: tables, strikethrough, task lists, alerts)
     /// into a [`Document`].
     pub fn parse(markdown: &str) -> Document {
+        Self::parse_inner(markdown, 0, Align::None)
+    }
+
+    /// Parse with an HTML nesting depth and an inherited paragraph alignment.
+    ///
+    /// HTML content (`<details>`, `<div align>`, …) is re-parsed through this
+    /// entry point; `depth` is capped by `MAX_HTML_DEPTH` so hostile deeply
+    /// nested documents cannot recurse without bound.
+    pub(crate) fn parse_inner(markdown: &str, depth: u8, align: Align) -> Document {
         let mut options = Options::empty();
         options.insert(Options::ENABLE_TABLES);
         options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -193,7 +225,7 @@ impl Document {
         options.insert(Options::ENABLE_GFM);
 
         let line_starts = line_starts(markdown);
-        let mut parser = ParserState::new(&line_starts, markdown.len());
+        let mut parser = ParserState::new(&line_starts, markdown.len(), depth, align);
 
         for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
             parser.feed(event, range);
@@ -261,6 +293,44 @@ impl Document {
             .find(|(n, _)| *n == number)
             .map(|(_, index)| *index)
     }
+
+    /// Toggle a `<details>` block by its stable [`Block::id`].
+    ///
+    /// Returns the new open state, or `None` when no block has that id.
+    pub fn toggle_details(&mut self, id: usize) -> Option<bool> {
+        fn walk(blocks: &mut [Block], id: usize) -> Option<bool> {
+            for block in blocks {
+                if block.id == id {
+                    if let BlockKind::Details { open, .. } = &mut block.kind {
+                        *open = !*open;
+                        return Some(*open);
+                    }
+                    return None;
+                }
+                let state = match &mut block.kind {
+                    BlockKind::List { items, .. } => {
+                        let mut found = None;
+                        for item in items {
+                            if let Some(state) = walk(&mut item.blocks, id) {
+                                found = Some(state);
+                                break;
+                            }
+                        }
+                        found
+                    }
+                    BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+                        walk(blocks, id)
+                    }
+                    _ => None,
+                };
+                if state.is_some() {
+                    return state;
+                }
+            }
+            None
+        }
+        walk(&mut self.blocks, id)
+    }
 }
 
 /// Compute byte offsets at which each 1-based line starts (the first entry is
@@ -291,6 +361,8 @@ struct Leaf {
     /// Raw text accumulator (code blocks and HTML blocks).
     text: String,
     start_line: usize,
+    /// Inherited paragraph alignment.
+    align: Align,
 }
 
 enum LeafKind {
@@ -329,6 +401,13 @@ enum Frame {
         name: String,
         blocks: Vec<Block>,
     },
+    /// An open `<details>` block collecting Markdown until `</details>`.
+    Details {
+        summary: Vec<Inline>,
+        blocks: Vec<Block>,
+        open: bool,
+        start_line: usize,
+    },
 }
 
 /// A nested inline element being collected.
@@ -352,6 +431,12 @@ enum InlineBuilder {
         title: String,
         children: Vec<Inline>,
     },
+    /// An inline HTML element (`<b>`, `<kbd>`, `<sup>`, `<a href>`, …).
+    Html {
+        kind: InlineKind,
+        url: Option<String>,
+        children: Vec<Inline>,
+    },
 }
 
 struct ParserState<'a> {
@@ -366,10 +451,16 @@ struct ParserState<'a> {
     footnote_numbers: HashMap<String, usize>,
     next_footnote: usize,
     footnotes: Vec<Footnote>,
+    /// HTML nesting depth (0 for the top-level document).
+    depth: u8,
+    /// Inherited paragraph alignments from `<div align>` / `<center>` wrappers.
+    align_stack: Vec<Align>,
+    /// Lower-cased name of a hidden inline tag whose content must be skipped.
+    hidden_inline: Option<String>,
 }
 
 impl<'a> ParserState<'a> {
-    fn new(line_starts: &'a [usize], text_len: usize) -> Self {
+    fn new(line_starts: &'a [usize], text_len: usize, depth: u8, align: Align) -> Self {
         Self {
             line_starts,
             text_len,
@@ -381,6 +472,9 @@ impl<'a> ParserState<'a> {
             footnote_numbers: HashMap::new(),
             next_footnote: 0,
             footnotes: Vec::new(),
+            depth,
+            align_stack: vec![align],
+            hidden_inline: None,
         }
     }
 
@@ -397,11 +491,17 @@ impl<'a> ParserState<'a> {
                     Some(LeafKind::CodeBlock { .. })
                 ) {
                     self.append_leaf_text(&s);
+                } else if self.hidden_inline.is_some() {
+                    // Inside <script>/<style>/…: drop the content.
                 } else {
                     self.push_inline(Inline::Text(s.into_string()), start);
                 }
             }
-            Event::Code(s) => self.push_inline(Inline::Code(s.into_string()), start),
+            Event::Code(s) => {
+                if self.hidden_inline.is_none() {
+                    self.push_inline(Inline::Code(s.into_string()), start);
+                }
+            }
             Event::Html(s) => {
                 if matches!(
                     self.leaf.as_ref().map(|l| &l.kind),
@@ -409,12 +509,20 @@ impl<'a> ParserState<'a> {
                 ) {
                     self.append_leaf_text(&s);
                 } else {
-                    self.push_inline(Inline::RawHtml(s.into_string()), start);
+                    self.feed_inline_html(&s, start);
                 }
             }
-            Event::InlineHtml(s) => self.push_inline(Inline::RawHtml(s.into_string()), start),
-            Event::SoftBreak => self.push_inline(Inline::SoftBreak, start),
-            Event::HardBreak => self.push_inline(Inline::HardBreak, start),
+            Event::InlineHtml(s) => self.feed_inline_html(&s, start),
+            Event::SoftBreak => {
+                if self.hidden_inline.is_none() {
+                    self.push_inline(Inline::SoftBreak, start);
+                }
+            }
+            Event::HardBreak => {
+                if self.hidden_inline.is_none() {
+                    self.push_inline(Inline::HardBreak, start);
+                }
+            }
             Event::Rule => {
                 let line = line_of(self.line_starts, start);
                 let id = self.take_id();
@@ -731,7 +839,12 @@ impl<'a> ParserState<'a> {
             inlines: Vec::new(),
             text: String::new(),
             start_line: line_of(self.line_starts, offset),
+            align: self.current_align(),
         });
+    }
+
+    fn current_align(&self) -> Align {
+        self.align_stack.last().copied().unwrap_or(Align::None)
     }
 
     /// Make sure a leaf exists before pushing inline content. Tight list items
@@ -748,9 +861,14 @@ impl<'a> ParserState<'a> {
             return;
         };
         let end_line = line_of(self.line_starts, offset);
+        if matches!(&leaf.kind, LeafKind::HtmlBlock) {
+            self.finish_html_block(leaf.text, leaf.start_line, end_line);
+            return;
+        }
         let kind = match leaf.kind {
             LeafKind::Paragraph => BlockKind::Paragraph {
                 inlines: leaf.inlines,
+                align: leaf.align,
             },
             LeafKind::Heading { level, id } => {
                 let slug = id.unwrap_or_else(|| slugify(&flatten_text(&leaf.inlines)));
@@ -784,7 +902,7 @@ impl<'a> ParserState<'a> {
                 lang,
                 text: leaf.text,
             },
-            LeafKind::HtmlBlock => BlockKind::RawHtml { text: leaf.text },
+            LeafKind::HtmlBlock => unreachable!("handled above"),
         };
         let block = Block::new(self.take_id(), kind, leaf.start_line, end_line);
         self.push_block(block);
@@ -794,6 +912,10 @@ impl<'a> ParserState<'a> {
         let Some(builder) = self.inline_stack.pop() else {
             return;
         };
+        self.finish_builder(builder, offset);
+    }
+
+    fn finish_builder(&mut self, builder: InlineBuilder, offset: usize) {
         let inline = match builder {
             InlineBuilder::Strong { children } => Inline::Strong(children),
             InlineBuilder::Emphasis { children } => Inline::Emphasis(children),
@@ -815,6 +937,26 @@ impl<'a> ParserState<'a> {
                 alt: flatten_text(&children),
                 url,
                 title,
+                width: None,
+                height: None,
+            },
+            InlineBuilder::Html {
+                kind,
+                url,
+                children,
+            } => match kind {
+                InlineKind::Bold => Inline::Strong(children),
+                InlineKind::Italic => Inline::Emphasis(children),
+                InlineKind::Strike => Inline::Strikethrough(children),
+                InlineKind::Code => Inline::Code(flatten_text(&children)),
+                InlineKind::Kbd => Inline::Kbd(children),
+                InlineKind::Sup => Inline::Superscript(children),
+                InlineKind::Sub => Inline::Subscript(children),
+                InlineKind::Link => Inline::Link {
+                    url: url.unwrap_or_default(),
+                    title: String::new(),
+                    children,
+                },
             },
         };
         if let Some(parent) = self.inline_stack.last_mut() {
@@ -823,6 +965,273 @@ impl<'a> ParserState<'a> {
             self.ensure_leaf(offset);
             if let Some(leaf) = self.leaf.as_mut() {
                 leaf.inlines.push(inline);
+            }
+        }
+    }
+
+    /// Close the innermost inline element of `kind`, auto-closing any nested
+    /// HTML elements that were left open. Never panics on mismatched tags.
+    fn close_html_inline(&mut self, kind: InlineKind, offset: usize) {
+        let Some(position) = self.inline_stack.iter().rposition(
+            |builder| matches!(builder, InlineBuilder::Html { kind: open, .. } if *open == kind),
+        ) else {
+            return;
+        };
+        while self.inline_stack.len() > position + 1 {
+            let builder = self.inline_stack.pop().expect("stack non-empty");
+            self.finish_builder(builder, offset);
+        }
+        let builder = self.inline_stack.pop().expect("matching builder");
+        self.finish_builder(builder, offset);
+    }
+
+    /// Feed raw inline HTML (`<b>`, `<kbd>`, `<img>`, `<br>`, …) into the
+    /// inline builder stack.
+    fn feed_inline_html(&mut self, source: &str, offset: usize) {
+        if let Some(hidden) = self.hidden_inline.clone() {
+            let tokens = html::tokenize(source);
+            if tokens.iter().any(|token| {
+                matches!(token.kind, html::TokenKind::Close(name) if name.eq_ignore_ascii_case(&hidden))
+            }) {
+                self.hidden_inline = None;
+            }
+            return;
+        }
+        for token in html::tokenize(source) {
+            match token.kind {
+                html::TokenKind::Text => {
+                    if !token.raw.is_empty() {
+                        self.push_inline(Inline::Text(token.raw.to_owned()), offset);
+                    }
+                }
+                html::TokenKind::Open(name) => {
+                    if html::is_hidden_tag(name) {
+                        self.hidden_inline = Some(name.to_ascii_lowercase());
+                        return;
+                    }
+                    if name.eq_ignore_ascii_case("br") {
+                        self.push_inline(Inline::HardBreak, offset);
+                        continue;
+                    }
+                    if name.eq_ignore_ascii_case("img") {
+                        self.push_html_image(&token, offset);
+                        continue;
+                    }
+                    match html::inline_kind(name) {
+                        Some(kind) => {
+                            let url = (kind == InlineKind::Link)
+                                .then(|| token.attr("href"))
+                                .flatten()
+                                .map(html::decode_entities);
+                            self.ensure_leaf(offset);
+                            self.inline_stack.push(InlineBuilder::Html {
+                                kind,
+                                url,
+                                children: Vec::new(),
+                            });
+                        }
+                        // Unknown tags stay visible as text rather than being
+                        // silently dropped.
+                        None => self.push_inline(Inline::Text(token.raw.to_owned()), offset),
+                    }
+                }
+                html::TokenKind::Close(name) => match html::inline_kind(name) {
+                    Some(kind) => self.close_html_inline(kind, offset),
+                    None => self.push_inline(Inline::Text(token.raw.to_owned()), offset),
+                },
+            }
+        }
+    }
+
+    fn push_html_image(&mut self, token: &html::Token<'_>, offset: usize) {
+        if let Some(inline) = image_inline(token) {
+            self.push_inline(inline, offset);
+        }
+    }
+
+    /// Handle one raw HTML block (`HtmlBlock` leaf).
+    fn finish_html_block(&mut self, text: String, start_line: usize, end_line: usize) {
+        match html::classify_block(&text) {
+            HtmlBlock::Hidden => {}
+            HtmlBlock::Details(DetailsStart {
+                open,
+                summary,
+                complete,
+                inner,
+                ..
+            }) => {
+                let summary = self.parse_inline_fragment(&summary);
+                if complete {
+                    let blocks =
+                        self.import_markdown(&inner, self.depth.saturating_add(1), Align::None);
+                    let block = Block::new(
+                        self.take_id(),
+                        BlockKind::Details {
+                            summary,
+                            blocks,
+                            open,
+                        },
+                        start_line,
+                        end_line,
+                    );
+                    self.push_block(block);
+                } else {
+                    let blocks =
+                        self.import_markdown(&inner, self.depth.saturating_add(1), Align::None);
+                    self.stack.push(Frame::Details {
+                        summary,
+                        blocks,
+                        open,
+                        start_line,
+                    });
+                }
+            }
+            HtmlBlock::DetailsClose => {
+                if let Some(Frame::Details {
+                    summary,
+                    blocks,
+                    open,
+                    start_line,
+                }) = self.stack.pop()
+                {
+                    let block = Block::new(
+                        self.take_id(),
+                        BlockKind::Details {
+                            summary,
+                            blocks,
+                            open,
+                        },
+                        start_line,
+                        end_line,
+                    );
+                    self.push_block(block);
+                }
+            }
+            HtmlBlock::Heading { level, inner } => {
+                let inlines = self.parse_inline_fragment(&inner);
+                let slug = slugify(&flatten_text(&inlines));
+                let block = Block::new(
+                    self.take_id(),
+                    BlockKind::Heading {
+                        level,
+                        inlines,
+                        slug,
+                    },
+                    start_line,
+                    end_line,
+                );
+                self.push_block(block);
+            }
+            HtmlBlock::Rule => {
+                let block = Block::new(self.take_id(), BlockKind::Rule, start_line, start_line);
+                self.push_block(block);
+            }
+            HtmlBlock::Wrapper {
+                align,
+                inner,
+                complete,
+            } => {
+                if !complete {
+                    self.align_stack.push(align);
+                }
+                let blocks = self.import_markdown(&inner, self.depth, align);
+                for block in blocks {
+                    self.push_block(block);
+                }
+            }
+            HtmlBlock::AlignClose => {
+                if self.align_stack.len() > 1 {
+                    self.align_stack.pop();
+                }
+            }
+            HtmlBlock::Raw => {
+                // A standalone `<img>` is too common to leave as text: parse it
+                // back through the inline HTML path so the image renders.
+                let trimmed = text.trim_start();
+                if trimmed
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<img"))
+                {
+                    let tokens = html::tokenize(&text);
+                    let image = tokens.iter().find_map(|token| {
+                        matches!(token.kind, html::TokenKind::Open(name) if name.eq_ignore_ascii_case("img"))
+                            .then(|| image_inline(token))
+                            .flatten()
+                    });
+                    if let Some(inline) = image {
+                        let block = Block::new(
+                            self.take_id(),
+                            BlockKind::Paragraph {
+                                inlines: vec![inline],
+                                align: self.current_align(),
+                            },
+                            start_line,
+                            end_line,
+                        );
+                        self.push_block(block);
+                        return;
+                    }
+                }
+                let block = Block::new(
+                    self.take_id(),
+                    BlockKind::RawHtml { text },
+                    start_line,
+                    end_line,
+                );
+                self.push_block(block);
+            }
+        }
+    }
+
+    /// Parse inline-ish HTML/Markdown (summary text, `<p>` content) into the
+    /// flattened inline representation.
+    fn parse_inline_fragment(&mut self, text: &str) -> Vec<Inline> {
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        if self.depth >= MAX_HTML_DEPTH {
+            return vec![Inline::Text(html::decode_entities(text))];
+        }
+        let document =
+            Document::parse_inner(text, self.depth.saturating_add(1), self.current_align());
+        for block in document.blocks {
+            match block.kind {
+                BlockKind::Heading { inlines, .. } | BlockKind::Paragraph { inlines, .. } => {
+                    return inlines;
+                }
+                BlockKind::RawHtml { text } if !text.trim().is_empty() => {
+                    return vec![Inline::Text(text)];
+                }
+                _ => {}
+            }
+        }
+        vec![Inline::Text(html::decode_entities(text))]
+    }
+
+    /// Parse nested Markdown and renumber its block ids so they stay unique and
+    /// dense within the outer document (the height cache is keyed by id).
+    fn import_markdown(&mut self, markdown: &str, depth: u8, align: Align) -> Vec<Block> {
+        if depth > MAX_HTML_DEPTH || markdown.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut blocks = Document::parse_inner(markdown, depth, align).blocks;
+        self.renumber(&mut blocks);
+        blocks
+    }
+
+    fn renumber(&mut self, blocks: &mut [Block]) {
+        for block in blocks {
+            block.id = self.take_id();
+            match &mut block.kind {
+                BlockKind::List { items, .. } => {
+                    for item in items {
+                        self.renumber(&mut item.blocks);
+                    }
+                }
+                BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+                    self.renumber(blocks);
+                }
+                _ => {}
             }
         }
     }
@@ -842,7 +1251,8 @@ impl<'a> ParserState<'a> {
         match self.stack.last_mut() {
             Some(Frame::Quote { blocks, .. })
             | Some(Frame::Item { blocks, .. })
-            | Some(Frame::Footnote { blocks, .. }) => blocks.push(block),
+            | Some(Frame::Footnote { blocks, .. })
+            | Some(Frame::Details { blocks, .. }) => blocks.push(block),
             Some(_) => {} // Table / List frames do not directly hold blocks.
             None => self.root.push(block),
         }
@@ -851,7 +1261,35 @@ impl<'a> ParserState<'a> {
     fn finish(mut self) -> Document {
         // Byte offset of the last character (not `line_starts.len()`, which is
         // a count and unrelated to the file length).
-        self.close_leaf(self.text_len.saturating_sub(1));
+        let end = self.text_len.saturating_sub(1);
+        // Unclosed inline HTML is auto-closed so its text is not lost.
+        while let Some(builder) = self.inline_stack.pop() {
+            self.finish_builder(builder, end);
+        }
+        self.close_leaf(end);
+        // An unterminated `<details>` still yields a well-formed block.
+        let end_line = line_of(self.line_starts, end);
+        while matches!(self.stack.last(), Some(Frame::Details { .. })) {
+            if let Some(Frame::Details {
+                summary,
+                blocks,
+                open,
+                start_line,
+            }) = self.stack.pop()
+            {
+                let block = Block::new(
+                    self.take_id(),
+                    BlockKind::Details {
+                        summary,
+                        blocks,
+                        open,
+                    },
+                    start_line,
+                    end_line,
+                );
+                self.push_block(block);
+            }
+        }
         debug_assert!(self.inline_stack.is_empty());
         debug_assert!(self.leaf.is_none());
         finish_document(
@@ -955,6 +1393,7 @@ fn dedupe_slugs(blocks: &mut [Block], used: &mut HashSet<String>) {
                 }
             }
             BlockKind::Quote { blocks, .. } => dedupe_slugs(blocks, used),
+            BlockKind::Details { blocks, .. } => dedupe_slugs(blocks, used),
             _ => {}
         }
     }
@@ -967,7 +1406,8 @@ impl InlineBuilder {
             | InlineBuilder::Emphasis { children }
             | InlineBuilder::Strikethrough { children }
             | InlineBuilder::Link { children, .. }
-            | InlineBuilder::Image { children, .. } => children,
+            | InlineBuilder::Image { children, .. }
+            | InlineBuilder::Html { children, .. } => children,
         }
     }
 }
@@ -1007,6 +1447,31 @@ fn slugify(text: &str) -> String {
     out
 }
 
+/// Build an [`Inline::Image`] from an `<img>` token (shared by inline HTML and
+/// standalone HTML blocks).
+fn image_inline(token: &html::Token<'_>) -> Option<Inline> {
+    let url = token.attr("src").map(html::decode_entities)?;
+    let alt = token
+        .attr("alt")
+        .map(html::decode_entities)
+        .unwrap_or_default();
+    let width = token
+        .attr("width")
+        .and_then(html::parse_length)
+        .map(|value| value.round().max(1.0) as u32);
+    let height = token
+        .attr("height")
+        .and_then(html::parse_length)
+        .map(|value| value.round().max(1.0) as u32);
+    Some(Inline::Image {
+        url,
+        title: String::new(),
+        alt,
+        width,
+        height,
+    })
+}
+
 /// Flatten nested inline elements into their visible text (used for image alt
 /// text and heading slugs).
 fn flatten_text(inlines: &[Inline]) -> String {
@@ -1016,7 +1481,10 @@ fn flatten_text(inlines: &[Inline]) -> String {
             Inline::Text(t) | Inline::Code(t) | Inline::RawHtml(t) => out.push_str(t),
             Inline::Strong(children)
             | Inline::Emphasis(children)
-            | Inline::Strikethrough(children) => out.push_str(&flatten_text(children)),
+            | Inline::Strikethrough(children)
+            | Inline::Kbd(children)
+            | Inline::Superscript(children)
+            | Inline::Subscript(children) => out.push_str(&flatten_text(children)),
             Inline::Link { children, .. } => out.push_str(&flatten_text(children)),
             Inline::Image { alt, .. } => out.push_str(alt),
             Inline::FootnoteReference { number, .. } => out.push_str(&number.to_string()),
@@ -1028,7 +1496,7 @@ fn flatten_text(inlines: &[Inline]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlertKind, BlockKind, Document, Inline};
+    use super::{flatten_text, AlertKind, Align, Block, BlockKind, Document, Inline};
 
     fn parse(md: &str) -> Document {
         Document::parse(md)
@@ -1101,7 +1569,7 @@ mod tests {
     fn parses_paragraph_inlines() {
         let kinds = blocks("plain **bold** *em* `code` [link](https://x)");
         match &kinds[0] {
-            BlockKind::Paragraph { inlines } => assert_eq!(inlines.len(), 8),
+            BlockKind::Paragraph { inlines, .. } => assert_eq!(inlines.len(), 8),
             other => panic!("expected paragraph, got {other:?}"),
         }
     }
@@ -1110,7 +1578,7 @@ mod tests {
     fn parses_strikethrough() {
         let kinds = blocks("~~gone~~");
         match &kinds[0] {
-            BlockKind::Paragraph { inlines } => {
+            BlockKind::Paragraph { inlines, .. } => {
                 assert!(matches!(inlines[0], Inline::Strikethrough(_)));
             }
             other => panic!("expected paragraph, got {other:?}"),
@@ -1121,7 +1589,7 @@ mod tests {
     fn parses_link_title() {
         let kinds = blocks("[link](https://x \"the title\")");
         match &kinds[0] {
-            BlockKind::Paragraph { inlines } => match &inlines[0] {
+            BlockKind::Paragraph { inlines, .. } => match &inlines[0] {
                 Inline::Link { url, title, .. } => {
                     assert_eq!(url, "https://x");
                     assert_eq!(title, "the title");
@@ -1206,7 +1674,8 @@ mod tests {
 
     #[test]
     fn parses_rule_and_raw_html() {
-        let kinds = blocks("---\n\n<div>hi</div>\n");
+        // HTML block types we do not interpret are preserved verbatim.
+        let kinds = blocks("---\n\n<table><tr><td>hi</td></tr></table>\n");
         assert!(matches!(kinds[0], BlockKind::Rule));
         assert!(matches!(kinds[1], BlockKind::RawHtml { .. }));
     }
@@ -1229,7 +1698,7 @@ mod tests {
     fn parses_image_alt() {
         let kinds = blocks("![alt text](img.png)");
         match &kinds[0] {
-            BlockKind::Paragraph { inlines } => {
+            BlockKind::Paragraph { inlines, .. } => {
                 assert!(matches!(&inlines[0], Inline::Image { alt, .. } if alt == "alt text"));
             }
             other => panic!("expected paragraph, got {other:?}"),
@@ -1242,7 +1711,7 @@ mod tests {
         let kinds = blocks(md);
         match &kinds[0] {
             BlockKind::List { items, .. } => match &items[0].blocks[0].kind {
-                BlockKind::Paragraph { inlines } => inlines.clone(),
+                BlockKind::Paragraph { inlines, .. } => inlines.clone(),
                 other => panic!("expected paragraph in item, got {other:?}"),
             },
             other => panic!("expected list, got {other:?}"),
@@ -1290,7 +1759,7 @@ mod tests {
 
     fn paragraph_inlines(kind: &BlockKind) -> &[Inline] {
         match kind {
-            BlockKind::Paragraph { inlines } => inlines,
+            BlockKind::Paragraph { inlines, .. } => inlines,
             other => panic!("expected paragraph, got {other:?}"),
         }
     }
@@ -1340,7 +1809,7 @@ mod tests {
         // Repeated references keep the first number.
         let doc = parse("a[^x] b[^x]\n\n[^x]: X\n");
         for block in &doc.blocks {
-            if let BlockKind::Paragraph { inlines } = &block.kind {
+            if let BlockKind::Paragraph { inlines, .. } = &block.kind {
                 for inline in inlines {
                     if let Inline::FootnoteReference { number, .. } = inline {
                         assert_eq!(*number, 1);
@@ -1408,5 +1877,244 @@ mod tests {
             BlockKind::Quote { kind, .. } => assert_eq!(*kind, AlertKind::Plain),
             other => panic!("expected quote, got {other:?}"),
         }
+    }
+
+    // --- Phase 3b-2: GitHub-compatible HTML ----------------------------
+
+    #[test]
+    fn parses_details_open_closed_and_nested() {
+        let md = "<details>\n<summary>Outer</summary>\n\nouter **body**\n\n\
+                  <details open>\n<summary>Inner</summary>\n\ninner body\n\n</details>\n\n</details>\n";
+        let doc = parse(md);
+        let details = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Details {
+                    summary,
+                    blocks,
+                    open,
+                } => Some((summary, blocks, *open)),
+                _ => None,
+            })
+            .expect("outer details");
+        assert!(!details.2, "details without `open` starts closed");
+        assert_eq!(flatten_text(details.0), "Outer");
+        assert!(details.1.iter().any(|block| matches!(
+            &block.kind,
+            BlockKind::Paragraph { inlines, .. } if flatten_text(inlines).contains("outer body")
+        )));
+        let nested = details.1.iter().find_map(|block| match &block.kind {
+            BlockKind::Details { open, blocks, .. } => Some((*open, blocks)),
+            _ => None,
+        });
+        let (nested_open, nested_blocks) = nested.expect("nested details");
+        assert!(nested_open);
+        assert!(nested_blocks.iter().any(|block| matches!(
+            &block.kind,
+            BlockKind::Paragraph { inlines, .. } if flatten_text(inlines).contains("inner body")
+        )));
+    }
+
+    #[test]
+    fn details_state_toggles_by_block_id() {
+        let mut doc = parse("<details>\n<summary>S</summary>\n\nbody\n\n</details>\n");
+        let id = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Details { .. } => Some(block.id),
+                _ => None,
+            })
+            .expect("details id");
+        assert_eq!(doc.toggle_details(id), Some(true));
+        assert_eq!(doc.toggle_details(id), Some(false));
+        assert_eq!(doc.toggle_details(9999), None);
+    }
+
+    #[test]
+    fn maps_inline_html_to_renderer_styles() {
+        let doc = parse(
+            "a <b>B</b> <i>I</i> <s>S</s> <kbd>K</kbd> E<sup>2</sup> H<sub>2</sub>O<br>x \
+             <a href=\"https://example.com/a\">L</a>\n",
+        );
+        let inlines = paragraph_inlines(&doc.blocks[0].kind);
+        assert!(inlines
+            .iter()
+            .any(|inline| matches!(inline, Inline::Strong(_))));
+        assert!(inlines
+            .iter()
+            .any(|inline| matches!(inline, Inline::Emphasis(_))));
+        assert!(inlines
+            .iter()
+            .any(|inline| matches!(inline, Inline::Strikethrough(_))));
+        assert!(inlines
+            .iter()
+            .any(|inline| matches!(inline, Inline::Kbd(_))));
+        assert!(inlines
+            .iter()
+            .any(|inline| matches!(inline, Inline::Superscript(_))));
+        assert!(inlines
+            .iter()
+            .any(|inline| matches!(inline, Inline::Subscript(_))));
+        assert!(inlines
+            .iter()
+            .any(|inline| matches!(inline, Inline::HardBreak)));
+        assert!(inlines.iter().any(|inline| matches!(
+            inline,
+            Inline::Link { url, .. } if url == "https://example.com/a"
+        )));
+    }
+
+    #[test]
+    fn hidden_html_content_is_not_rendered() {
+        let doc = parse("before<script>alert('x')</script><style>p{}</style>after\n");
+        let text = flatten_text(paragraph_inlines(&doc.blocks[0].kind));
+        assert!(text.contains("before"));
+        assert!(text.contains("after"));
+        assert!(!text.contains("alert"), "script body leaked: {text}");
+        assert!(!text.contains("display"), "style body leaked: {text}");
+    }
+
+    #[test]
+    fn html_alignment_wrappers_align_paragraphs() {
+        let doc = parse(
+            "<p align=\"center\">centered</p>\n\n<center>middle</center>\n\n\
+             <div align=\"right\">\n\nright side\n\n</div>\n",
+        );
+        let aligns: Vec<Align> = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Paragraph { align, .. } => Some(*align),
+                _ => None,
+            })
+            .collect();
+        assert!(aligns.contains(&Align::Center));
+        assert!(aligns.contains(&Align::Right));
+    }
+
+    #[test]
+    fn unclosed_inline_html_never_panics_or_drops_text() {
+        let doc = parse("<b>unclosed **x**\n");
+        let text: String = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Paragraph { inlines, .. } => Some(flatten_text(inlines)),
+                BlockKind::RawHtml { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("unclosed"), "content lost: {text:?}");
+        assert!(text.contains("x"), "content lost: {text:?}");
+        // Unknown tags are kept visible as text.
+        let doc = parse("<marquee>hello</marquee>\n");
+        let text: String = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Paragraph { inlines, .. } => Some(flatten_text(inlines)),
+                BlockKind::RawHtml { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("marquee"));
+        assert!(text.contains("hello"));
+    }
+
+    #[test]
+    fn sample4_fixture_parses_all_html_without_recursion() {
+        let markdown = include_str!("../../../fixtures/sample4.md");
+        let doc = Document::parse(markdown);
+        fn count(block: &Block, details: &mut usize, images: &mut usize, kbd: &mut usize) {
+            match &block.kind {
+                BlockKind::Details {
+                    summary, blocks, ..
+                } => {
+                    *details += 1;
+                    let _ = summary;
+                    for child in blocks {
+                        count(child, details, images, kbd);
+                    }
+                }
+                BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
+                    fn walk_inline(inline: &Inline, images: &mut usize, kbd: &mut usize) {
+                        match inline {
+                            Inline::Image { .. } => *images += 1,
+                            Inline::Kbd(_) => *kbd += 1,
+                            Inline::Strong(c)
+                            | Inline::Emphasis(c)
+                            | Inline::Strikethrough(c)
+                            | Inline::Superscript(c)
+                            | Inline::Subscript(c) => {
+                                for child in c {
+                                    walk_inline(child, images, kbd);
+                                }
+                            }
+                            Inline::Link { children, .. } => {
+                                for child in children {
+                                    walk_inline(child, images, kbd);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for inline in inlines {
+                        walk_inline(inline, images, kbd);
+                    }
+                }
+                BlockKind::List { items, .. } => {
+                    for item in items {
+                        for child in &item.blocks {
+                            count(child, details, images, kbd);
+                        }
+                    }
+                }
+                BlockKind::Quote { blocks, .. } => {
+                    for child in blocks {
+                        count(child, details, images, kbd);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (mut details, mut images, mut kbd) = (0, 0, 0);
+        for block in &doc.blocks {
+            count(block, &mut details, &mut images, &mut kbd);
+        }
+        assert!(details >= 3, "details not parsed: {details}");
+        assert!(images >= 5, "images not parsed: {images}");
+        assert!(kbd >= 3, "kbd not parsed: {kbd}");
+    }
+
+    #[test]
+    fn html_imports_keep_block_ids_unique_and_dense() {
+        let doc =
+            parse("<details>\n<summary>S</summary>\n\n- item\n- item2\n\n</details>\n\nafter\n");
+        let mut ids = Vec::new();
+        fn walk(block: &Block, ids: &mut Vec<usize>) {
+            ids.push(block.id);
+            match &block.kind {
+                BlockKind::List { items, .. } => {
+                    for item in items {
+                        for child in &item.blocks {
+                            walk(child, ids);
+                        }
+                    }
+                }
+                BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+                    for child in blocks {
+                        walk(child, ids);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for block in &doc.blocks {
+            walk(block, &mut ids);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..ids.len()).collect::<Vec<_>>());
     }
 }

@@ -18,12 +18,22 @@ use qmdv_highlight::{HighlightJob, Highlighter};
 
 use crate::code::{shape_code_row, CodeRowSpec, TAB_WIDTH};
 use crate::fonts::Fonts;
+use crate::image_cache::DecodedImage;
+use crate::media::{resolve_source, ImageRequest, ImageSource, MediaContext};
 use crate::theme::{Color, Theme};
 
 /// Horizontal indent applied per list/quote nesting level.
 const INDENT_STEP: f32 = 24.0;
 /// Vertical overscan (extra margin) applied around the viewport.
 const OVERSCAN_LINES: f32 = 2.0;
+/// Padding around a block-level image.
+const IMAGE_PAD: f32 = 4.0;
+/// Placeholder size used when no media context is available (headless tests).
+const DEFAULT_IMAGE_WIDTH: f32 = 320.0;
+const DEFAULT_IMAGE_HEIGHT: f32 = 180.0;
+/// Cap the rendered height so an extremely tall image cannot consume the
+/// whole LRU budget (and the document stays navigable).
+const MAX_IMAGE_HEIGHT: f32 = 4096.0;
 /// Largest Markdown code block that is prepared for highlighting. Bigger
 /// blocks stay plain rather than walking megabytes on the UI thread.
 const MAX_HIGHLIGHTED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
@@ -39,6 +49,12 @@ pub struct TextStyle {
     pub strike: bool,
     pub code: bool,
     pub link: bool,
+    /// `<kbd>` keycap styling (monospace + bordered background).
+    pub kbd: bool,
+    /// `<sup>` (smaller font, raised baseline).
+    pub sup: bool,
+    /// `<sub>` (smaller font, lowered baseline).
+    pub sub: bool,
 }
 
 /// A single rasterizable glyph.
@@ -78,6 +94,34 @@ pub struct Fragment {
     /// Destination URL when this fragment belongs to a Markdown link.
     pub link: Option<String>,
     pub glyphs: Vec<Glyph>,
+}
+
+/// State of an image on a laid-out line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageState {
+    /// The pixels are still being decoded.
+    Loading,
+    /// The decoded pixels are embedded in the placement.
+    Ready,
+    /// The file is missing / unreadable / not an image.
+    Error,
+    /// An `http(s)` URL; remote images are never fetched.
+    Remote,
+    /// Unsupported source (e.g. a `data:` URI or an oversized image).
+    Unsupported,
+}
+
+/// A block-level image placed on a single reserved visual line.
+#[derive(Debug, Clone)]
+pub struct ImagePlacement {
+    /// Placement rectangle relative to the line (document X for `x`).
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub image: Option<Arc<DecodedImage>>,
+    pub alt: String,
+    pub state: ImageState,
 }
 
 /// A painted rectangle attached to a line (table cells / grid, inline code
@@ -157,6 +201,11 @@ pub struct Line {
     pub marker: Option<Marker>,
     /// Table grid/cell fills and inline-code backgrounds drawn under the text.
     pub decorations: Vec<Decoration>,
+    /// Stable [`Block::id`] when this line belongs to a `<details>` summary and
+    /// clicking it toggles the block.
+    pub details: Option<usize>,
+    /// Block-level image reserved by this line.
+    pub image: Option<ImagePlacement>,
 }
 
 /// An internal styled text run (post-flatten).
@@ -212,7 +261,13 @@ impl HeightCache {
 
     /// Ensure estimates exist for `doc` at the given width/theme, dropping all
     /// cached data when the layout key changed.
-    pub fn prepare(&mut self, doc: &Document, width: f32, theme: &Theme) {
+    pub fn prepare(
+        &mut self,
+        doc: &Document,
+        width: f32,
+        theme: &Theme,
+        media: Option<&MediaContext>,
+    ) {
         let key = LayoutKey::new(width, theme);
         if self.key.as_ref() == Some(&key) && self.slots == block_slot_count(doc) && self.slots > 0
         {
@@ -220,7 +275,7 @@ impl HeightCache {
         }
         self.key = Some(key);
         self.total = None;
-        self.estimates = estimate_all(doc, content_width(width, theme), theme);
+        self.estimates = estimate_all(doc, content_width(width, theme), theme, media);
         self.slots = block_slot_count(doc);
         self.measured = vec![None; self.estimates.len()];
     }
@@ -263,8 +318,14 @@ impl HeightCache {
     }
 
     /// Sum of the best-known top-level block heights.
-    pub fn total_height(&mut self, doc: &Document, width: f32, theme: &Theme) -> f32 {
-        self.prepare(doc, width, theme);
+    pub fn total_height(
+        &mut self,
+        doc: &Document,
+        width: f32,
+        theme: &Theme,
+        media: Option<&MediaContext>,
+    ) -> f32 {
+        self.prepare(doc, width, theme, media);
         if let Some(total) = self.total {
             return total;
         }
@@ -359,6 +420,10 @@ struct Ctx<'a> {
     cache: &'a mut HeightCache,
     /// Syntax highlighting for code blocks (loaded lazily).
     code_styles: &'a mut CodeBlockStyles,
+    /// Image resolution context (None in headless tests without media).
+    media: Option<&'a MediaContext>,
+    /// Image decode jobs discovered during this pass.
+    image_requests: &'a mut Vec<ImageRequest>,
     /// Ordinal (index into `Document::blocks`) of the top-level block, shared
     /// by every nested line (for search highlighting).
     block: usize,
@@ -383,6 +448,7 @@ struct TextSpec {
 pub(crate) struct LayoutOutput {
     pub lines: Vec<Line>,
     pub total: f32,
+    pub image_requests: Vec<ImageRequest>,
 }
 
 /// Lay out only the blocks overlapping `y_range` at the given viewport width.
@@ -407,6 +473,7 @@ pub fn layout_lines(
         y_range,
         width,
         theme,
+        None,
     )
     .lines
 }
@@ -417,11 +484,12 @@ pub fn content_height(doc: &Document, width: f32, theme: &Theme) -> f32 {
     let content_width = content_width(width, theme);
     doc.blocks
         .iter()
-        .map(|b| estimate_block_height(b, content_width, theme))
+        .map(|b| estimate_block_height(b, content_width, theme, None))
         .sum()
 }
 
 /// Lay out visible blocks, updating the height cache.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_with_heights(
     fonts: &mut Fonts,
     doc: &Document,
@@ -430,11 +498,13 @@ pub(crate) fn layout_with_heights(
     y_range: Range<f32>,
     width: f32,
     theme: &Theme,
+    media: Option<&MediaContext>,
 ) -> LayoutOutput {
-    cache.prepare(doc, width, theme);
+    cache.prepare(doc, width, theme, media);
     let content_width = content_width(width, theme);
     let overscan = overscan(theme);
     let mut out = Vec::new();
+    let mut image_requests = Vec::new();
     let mut y = 0.0;
     for (top_index, block) in doc.blocks.iter().enumerate() {
         let known = cache.height(block.id);
@@ -456,6 +526,8 @@ pub(crate) fn layout_with_heights(
                 y_range: y_range.clone(),
                 cache: &mut *cache,
                 code_styles: &mut *code_styles,
+                media,
+                image_requests: &mut image_requests,
                 block: top_index,
             };
             layout_block(&mut ctx, block, area, &mut out)
@@ -465,14 +537,23 @@ pub(crate) fn layout_with_heights(
     }
     let total = y;
     cache.total = Some(total);
-    LayoutOutput { lines: out, total }
+    LayoutOutput {
+        lines: out,
+        total,
+        image_requests,
+    }
 }
 
 /// Estimate the height of every block in the document (cheap, no shaping).
-fn estimate_all(doc: &Document, content_width: f32, theme: &Theme) -> Vec<f32> {
+fn estimate_all(
+    doc: &Document,
+    content_width: f32,
+    theme: &Theme,
+    media: Option<&MediaContext>,
+) -> Vec<f32> {
     let mut estimates = Vec::new();
     for block in &doc.blocks {
-        estimate_into(block, content_width, theme, &mut estimates);
+        estimate_into(block, content_width, theme, media, &mut estimates);
     }
     estimates
 }
@@ -487,6 +568,7 @@ fn block_slot_count(doc: &Document) -> usize {
                 .map(|item| item.blocks.iter().map(count).sum::<usize>())
                 .sum(),
             BlockKind::Quote { blocks, .. } => blocks.iter().map(count).sum(),
+            BlockKind::Details { blocks, .. } => blocks.iter().map(count).sum(),
             _ => 0,
         };
         1 + children
@@ -519,9 +601,10 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                 out,
             )
         }
-        BlockKind::Paragraph { inlines } => shape_runs(
+        BlockKind::Paragraph { inlines, align } => layout_paragraph(
             ctx,
-            &flatten(inlines),
+            inlines,
+            *align,
             area,
             TextSpec {
                 font_size: ctx.theme.base_font_size,
@@ -535,6 +618,11 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             items,
         } => layout_list(ctx, *ordered, *start, items, area, out),
         BlockKind::Quote { kind, blocks } => layout_quote(ctx, *kind, blocks, area, out),
+        BlockKind::Details {
+            summary,
+            blocks,
+            open,
+        } => layout_details(ctx, block.id, summary, blocks, *open, area, out),
         BlockKind::CodeBlock { text, lang } => layout_code_block(ctx, text, lang, area, out),
         BlockKind::Rule => {
             let height = ctx.theme.line_height_for(ctx.theme.base_font_size);
@@ -551,6 +639,8 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                     rule: true,
                     marker: None,
                     decorations: Vec::new(),
+                    details: None,
+                    image: None,
                 },
                 &ctx.y_range,
             );
@@ -573,6 +663,412 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
         } => layout_table(ctx, alignments, header, rows, area, out),
     };
     content + ctx.theme.block_gap
+}
+
+/// Layout a paragraph, splitting block-level images out of the text flow.
+fn layout_paragraph(
+    ctx: &mut Ctx,
+    inlines: &[Inline],
+    align: Align,
+    area: Area,
+    spec: TextSpec,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let mut y = area.y;
+    let mut start = 0usize;
+    for (index, inline) in inlines.iter().enumerate() {
+        let Inline::Image {
+            url,
+            alt,
+            width,
+            height,
+            ..
+        } = inline
+        else {
+            continue;
+        };
+        if index > start {
+            let runs = flatten(&inlines[start..index]);
+            y += shape_runs_aligned(
+                ctx,
+                &runs,
+                Area {
+                    x: area.x,
+                    y,
+                    width: area.width,
+                },
+                spec,
+                align,
+                out,
+            );
+        }
+        y += layout_image(
+            ctx,
+            url,
+            alt,
+            *width,
+            *height,
+            Area {
+                x: area.x,
+                y,
+                width: area.width,
+            },
+            out,
+        );
+        start = index + 1;
+    }
+    if start < inlines.len() {
+        let runs = flatten(&inlines[start..]);
+        y += shape_runs_aligned(
+            ctx,
+            &runs,
+            Area {
+                x: area.x,
+                y,
+                width: area.width,
+            },
+            spec,
+            align,
+            out,
+        );
+    }
+    y - area.y
+}
+
+/// Shape runs and apply paragraph alignment (`<p align>`, `<center>`).
+fn shape_runs_aligned(
+    ctx: &mut Ctx,
+    runs: &[Run],
+    area: Area,
+    spec: TextSpec,
+    align: Align,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let (mut lines, total) = shape_runs_all(ctx, runs, area, spec);
+    if align != Align::None {
+        for line in &mut lines {
+            if let Some((left, right)) = line_content_bounds(line) {
+                let remaining = (area.width - (right - left)).max(0.0);
+                let offset = match align {
+                    Align::Center => remaining * 0.5,
+                    Align::Right => remaining,
+                    _ => 0.0,
+                };
+                let target = area.x + offset;
+                shift_line_x(line, (target - left).round());
+            }
+        }
+    }
+    for line in lines {
+        push_line(out, line, &ctx.y_range);
+    }
+    total
+}
+
+/// Layout a `<details>` disclosure block.
+fn layout_details(
+    ctx: &mut Ctx,
+    block_id: usize,
+    summary: &[Inline],
+    blocks: &[Block],
+    open: bool,
+    area: Area,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let marker_text = if open { "\u{25be} " } else { "\u{25b8} " };
+    let marker_len = marker_text.len();
+    let mut runs = vec![Run {
+        text: marker_text.to_owned(),
+        style: TextStyle::default(),
+        link: None,
+    }];
+    runs.extend(flatten(summary));
+    let (mut lines, summary_height) = shape_runs_all(
+        ctx,
+        &runs,
+        area,
+        TextSpec {
+            font_size: ctx.theme.base_font_size,
+            color: ctx.theme.text,
+        },
+    );
+    let marker_color = ctx.theme.details_marker;
+    for line in &mut lines {
+        line.details = Some(block_id);
+        for fragment in &mut line.fragments {
+            for glyph in &mut fragment.glyphs {
+                if glyph.byte < marker_len {
+                    glyph.color = marker_color;
+                }
+            }
+        }
+    }
+    for line in lines {
+        push_line(out, line, &ctx.y_range);
+    }
+    if !open {
+        return summary_height;
+    }
+    let inner_width = (area.width - INDENT_STEP).max(1.0);
+    let inner = layout_blocks(
+        ctx,
+        blocks,
+        Area {
+            x: area.x + INDENT_STEP,
+            y: area.y + summary_height,
+            width: inner_width,
+        },
+        out,
+    );
+    summary_height + inner
+}
+
+/// Resolved layout information for one image.
+struct ImageMetrics {
+    width: f32,
+    height: f32,
+    state: ImageState,
+    image: Option<Arc<DecodedImage>>,
+    request: Option<ImageRequest>,
+}
+
+/// Resolve an image source to its final display size and cached pixels.
+///
+/// Header probing is synchronous (cheap); pixel decoding is requested through
+/// the shared cache and performed on a worker thread by the app.
+fn image_metrics(
+    media: Option<&MediaContext>,
+    url: &str,
+    width_attr: Option<u32>,
+    height_attr: Option<u32>,
+    content_width: f32,
+    request: bool,
+) -> ImageMetrics {
+    let content_width = content_width.max(1.0);
+    let placeholder = |state: ImageState| ImageMetrics {
+        width: content_width.clamp(1.0, DEFAULT_IMAGE_WIDTH),
+        height: DEFAULT_IMAGE_HEIGHT,
+        state,
+        image: None,
+        request: None,
+    };
+    let Some(media) = media else {
+        return placeholder(ImageState::Unsupported);
+    };
+    let source = resolve_source(url, &media.base_dir);
+    let natural = match &source {
+        ImageSource::Local(_) => match media.images.probe(&source) {
+            Ok((width, height)) => (width as f32, height as f32),
+            Err(_) => {
+                let mut metrics = placeholder(ImageState::Error);
+                metrics.width = content_width.clamp(1.0, DEFAULT_IMAGE_WIDTH);
+                metrics.height = DEFAULT_IMAGE_HEIGHT;
+                return metrics;
+            }
+        },
+        ImageSource::Remote(_) => {
+            return ImageMetrics {
+                width: content_width.clamp(1.0, 480.0),
+                height: 200.0,
+                state: ImageState::Remote,
+                image: None,
+                request: None,
+            };
+        }
+        ImageSource::Data(_) => return placeholder(ImageState::Unsupported),
+        ImageSource::Invalid => return placeholder(ImageState::Error),
+    };
+
+    let (mut width, mut height) = match (width_attr, height_attr) {
+        (Some(width), Some(height)) => (width as f32, height as f32),
+        (Some(width), None) => {
+            let width = width as f32;
+            (width, width * natural.1 / natural.0.max(1.0))
+        }
+        (None, Some(height)) => {
+            let height = height as f32;
+            (height * natural.0 / natural.1.max(1.0), height)
+        }
+        (None, None) => (natural.0, natural.1),
+    };
+    if width > content_width {
+        let scale = content_width / width.max(1.0);
+        width *= scale;
+        height *= scale;
+    }
+    if height > MAX_IMAGE_HEIGHT {
+        let scale = MAX_IMAGE_HEIGHT / height.max(1.0);
+        width *= scale;
+        height *= scale;
+    }
+    // Keep a single image comfortably inside the shared 10 MB budget
+    // (~2.5 megapixels of RGBA data).
+    const MAX_DISPLAY_PIXELS: f32 = 2_500_000.0;
+    if width * height > MAX_DISPLAY_PIXELS {
+        let scale = (MAX_DISPLAY_PIXELS / (width * height)).sqrt();
+        width *= scale;
+        height *= scale;
+    }
+    let width = width.round().clamp(1.0, 100_000.0);
+    let height = height.round().clamp(1.0, 100_000.0);
+    let key = match media.images.key_for(&source, width as u32, height as u32) {
+        Ok(key) => key,
+        Err(_) => {
+            return ImageMetrics {
+                width,
+                height,
+                state: ImageState::Error,
+                image: None,
+                request: None,
+            };
+        }
+    };
+    if let Some(image) = media.images.cached(&key) {
+        return ImageMetrics {
+            width,
+            height,
+            state: ImageState::Ready,
+            image: Some(image),
+            request: None,
+        };
+    }
+    if media.images.failure(&key).is_some() {
+        return ImageMetrics {
+            width,
+            height,
+            state: ImageState::Error,
+            image: None,
+            request: None,
+        };
+    }
+    let request = request
+        .then(|| {
+            media
+                .images
+                .request_decode(&source, width as u32, height as u32)
+        })
+        .flatten();
+    ImageMetrics {
+        width,
+        height,
+        state: ImageState::Loading,
+        image: None,
+        request,
+    }
+}
+
+/// Reserve one visual line for a block-level image (placeholder or pixels).
+fn layout_image(
+    ctx: &mut Ctx,
+    url: &str,
+    alt: &str,
+    width_attr: Option<u32>,
+    height_attr: Option<u32>,
+    area: Area,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let metrics = image_metrics(ctx.media, url, width_attr, height_attr, area.width, true);
+    if let Some(request) = metrics.request {
+        ctx.image_requests.push(request);
+    }
+    let line_height = metrics.height + IMAGE_PAD * 2.0;
+    let mut fragments = Vec::new();
+    if metrics.image.is_none() {
+        let caption = image_caption(metrics.state, alt);
+        if !caption.is_empty() {
+            let runs = vec![Run {
+                text: caption,
+                style: TextStyle::default(),
+                link: None,
+            }];
+            let (mut lines, _) = shape_runs_all(
+                ctx,
+                &runs,
+                Area {
+                    x: area.x + IMAGE_PAD,
+                    y: area.y + IMAGE_PAD,
+                    width: (metrics.width - IMAGE_PAD * 2.0).max(1.0),
+                },
+                TextSpec {
+                    font_size: ctx.theme.base_font_size * 0.9,
+                    color: ctx.theme.image_text,
+                },
+            );
+            if let Some(line) = lines.first_mut() {
+                fragments = std::mem::take(&mut line.fragments);
+            }
+        }
+    }
+    let border = ctx.theme.image_border;
+    let decorations = vec![
+        Decoration::fill(area.x, 0.0, metrics.width, line_height, ctx.theme.image_bg),
+        Decoration::fill(area.x, 0.0, metrics.width, 1.0, border),
+        Decoration::fill(area.x, line_height - 1.0, metrics.width, 1.0, border),
+        Decoration::fill(area.x, 0.0, 1.0, line_height, border),
+        Decoration::fill(area.x + metrics.width - 1.0, 0.0, 1.0, line_height, border),
+    ];
+    let placement = ImagePlacement {
+        x: area.x,
+        y: IMAGE_PAD,
+        w: metrics.width,
+        h: metrics.height,
+        image: metrics.image,
+        alt: alt.to_owned(),
+        state: metrics.state,
+    };
+    push_line(
+        out,
+        Line {
+            y: area.y,
+            height: line_height,
+            x: area.x,
+            block: ctx.block,
+            fragments,
+            background: None,
+            left_bars: Vec::new(),
+            rule: false,
+            marker: None,
+            decorations,
+            details: None,
+            image: Some(placement),
+        },
+        &ctx.y_range,
+    );
+    line_height
+}
+
+fn image_caption(state: ImageState, alt: &str) -> String {
+    let alt = truncate_text(alt, 200);
+    let suffix = match state {
+        ImageState::Loading => {
+            return if alt.is_empty() {
+                "画像を読み込み中…".to_owned()
+            } else {
+                alt
+            };
+        }
+        ImageState::Ready => return alt,
+        ImageState::Error => "画像を読み込めません",
+        ImageState::Remote => "リモート画像は未対応",
+        ImageState::Unsupported => "この画像形式は未対応",
+    };
+    if alt.is_empty() {
+        suffix.to_owned()
+    } else {
+        format!("{alt}（{suffix}）")
+    }
+}
+
+fn truncate_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in text.chars().enumerate() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Layout a list, virtualizing across items using height estimates.
@@ -1053,7 +1549,7 @@ fn measure_runs_width(ctx: &mut Ctx, runs: &[Run], font_size: f32) -> f32 {
             .map(|(i, run)| {
                 (
                     run.text.clone(),
-                    attrs_for(run.style, ctx.theme.text, i + 1, ctx.theme),
+                    attrs_for(run.style, ctx.theme.text, i + 1, ctx.theme, font_size),
                 )
             })
             .collect();
@@ -1162,7 +1658,7 @@ fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (V
     for (i, run) in runs.iter().enumerate() {
         spans.push((
             run.text.clone(),
-            attrs_for(run.style, spec.color, i + 1, ctx.theme),
+            attrs_for(run.style, spec.color, i + 1, ctx.theme, spec.font_size),
         ));
     }
     let mut buffer = Buffer::new_empty(metrics);
@@ -1196,14 +1692,21 @@ fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (V
             let start = glyph.start.min(line_text.len());
             let end = glyph.end.max(glyph.start).min(line_text.len());
             let phys = glyph.physical((area.x, run.line_y + area.y), 1.0);
+            let run_style = runs.get(run_id).map(|run| run.style).unwrap_or_default();
+            let mut glyph_y = phys.y;
+            if run_style.sup {
+                glyph_y -= (spec.font_size * 0.32).round() as i32;
+            } else if run_style.sub {
+                glyph_y += (spec.font_size * 0.20).round() as i32;
+            }
             let g = Glyph {
                 cache_key: phys.cache_key,
                 x: phys.x,
-                y: phys.y,
+                y: glyph_y,
                 color: glyph.color_opt.map(from_cosmic).unwrap_or(spec.color),
                 w: glyph.w,
                 font_size: glyph.font_size,
-                strike: runs[run_id].style.strike,
+                strike: run_style.strike,
                 byte: start,
                 byte_end: end.max(start),
             };
@@ -1237,6 +1740,8 @@ fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (V
             rule: false,
             marker: None,
             decorations,
+            details: None,
+            image: None,
         });
         total += run.line_height;
     }
@@ -1253,7 +1758,7 @@ fn inline_code_decorations(
     let mut decorations = Vec::new();
     let pad = (font_size * 0.12).max(1.0);
     for fragment in fragments {
-        if !fragment.style.code || fragment.glyphs.is_empty() {
+        if (!fragment.style.code && !fragment.style.kbd) || fragment.glyphs.is_empty() {
             continue;
         }
         let left = fragment
@@ -1271,14 +1776,35 @@ fn inline_code_decorations(
         }
         let height = (font_size * 1.35).min(line_height).max(1.0);
         let y = (line_height - height) * 0.5;
-        decorations.push(Decoration::rounded(
-            left - pad,
-            y,
-            (right - left) + pad * 2.0,
-            height,
-            (font_size * 0.18).clamp(2.0, 5.0),
-            theme.inline_code_bg,
-        ));
+        let radius = (font_size * 0.18).clamp(2.0, 5.0);
+        if fragment.style.kbd {
+            // Keycap: a 1px border ring behind a slightly lighter fill.
+            decorations.push(Decoration::rounded(
+                left - pad - 1.0,
+                y - 1.0,
+                (right - left) + pad * 2.0 + 2.0,
+                height + 2.0,
+                radius + 1.0,
+                theme.kbd_border,
+            ));
+            decorations.push(Decoration::rounded(
+                left - pad,
+                y,
+                (right - left) + pad * 2.0,
+                height,
+                radius,
+                theme.kbd_bg,
+            ));
+        } else {
+            decorations.push(Decoration::rounded(
+                left - pad,
+                y,
+                (right - left) + pad * 2.0,
+                height,
+                radius,
+                theme.inline_code_bg,
+            ));
+        }
     }
     decorations
 }
@@ -1393,27 +1919,36 @@ fn layout_blocks(ctx: &mut Ctx, blocks: &[Block], area: Area, out: &mut Vec<Line
 }
 
 /// Estimate a block's height without shaping (includes the block gap).
-fn estimate_block_height(block: &Block, width: f32, theme: &Theme) -> f32 {
+fn estimate_block_height(
+    block: &Block,
+    width: f32,
+    theme: &Theme,
+    media: Option<&MediaContext>,
+) -> f32 {
     let mut scratch = Vec::new();
-    estimate_into(block, width, theme, &mut scratch)
+    estimate_into(block, width, theme, media, &mut scratch)
 }
 
 /// Recursively compute estimates, storing each block's height by id.
-fn estimate_into(block: &Block, width: f32, theme: &Theme, estimates: &mut Vec<f32>) -> f32 {
+fn estimate_into(
+    block: &Block,
+    width: f32,
+    theme: &Theme,
+    media: Option<&MediaContext>,
+    estimates: &mut Vec<f32>,
+) -> f32 {
     let content = match &block.kind {
         BlockKind::Heading { level, inlines, .. } => {
             let font_size = theme.heading_font_size(*level);
             estimate_lines(inline_units(inlines), width, font_size, theme)
         }
-        BlockKind::Paragraph { inlines } => {
-            estimate_lines(inline_units(inlines), width, theme.base_font_size, theme)
-        }
+        BlockKind::Paragraph { inlines, .. } => estimate_paragraph(inlines, width, theme, media),
         BlockKind::List { items, .. } => {
             let item_width = (width - INDENT_STEP).max(1.0);
             items
                 .iter()
                 .flat_map(|i| &i.blocks)
-                .map(|b| estimate_into(b, item_width, theme, estimates))
+                .map(|b| estimate_into(b, item_width, theme, media, estimates))
                 .sum()
         }
         BlockKind::Quote { kind, blocks } => {
@@ -1426,8 +1961,26 @@ fn estimate_into(block: &Block, width: f32, theme: &Theme, estimates: &mut Vec<f
             title
                 + blocks
                     .iter()
-                    .map(|b| estimate_into(b, inner_width, theme, estimates))
+                    .map(|b| estimate_into(b, inner_width, theme, media, estimates))
                     .sum::<f32>()
+        }
+        BlockKind::Details {
+            summary,
+            blocks,
+            open,
+        } => {
+            let summary_height =
+                estimate_lines(inline_units(summary), width, theme.base_font_size, theme);
+            if *open {
+                let inner_width = (width - INDENT_STEP).max(1.0);
+                summary_height
+                    + blocks
+                        .iter()
+                        .map(|b| estimate_into(b, inner_width, theme, media, estimates))
+                        .sum::<f32>()
+            } else {
+                summary_height
+            }
         }
         BlockKind::CodeBlock { text, .. } => {
             theme.line_height_for(theme.base_font_size) * code_line_count(text) as f32
@@ -1468,22 +2021,62 @@ fn estimate_into(block: &Block, width: f32, theme: &Theme, estimates: &mut Vec<f
     height
 }
 
+/// Estimated paragraph height, including block-level images.
+fn estimate_paragraph(
+    inlines: &[Inline],
+    width: f32,
+    theme: &Theme,
+    media: Option<&MediaContext>,
+) -> f32 {
+    let mut text_units = 0usize;
+    let mut image_height = 0.0f32;
+    for inline in inlines {
+        match inline {
+            Inline::Image {
+                url,
+                width: image_width,
+                height: image_height_attr,
+                ..
+            } => {
+                let metrics =
+                    image_metrics(media, url, *image_width, *image_height_attr, width, false);
+                image_height += metrics.height + IMAGE_PAD * 2.0;
+            }
+            other => text_units += inline_units(std::slice::from_ref(other)),
+        }
+    }
+    let text_height = if text_units > 0 {
+        estimate_lines(text_units, width, theme.base_font_size, theme)
+    } else {
+        0.0
+    };
+    (text_height + image_height).max(theme.line_height_for(theme.base_font_size))
+}
+
 fn estimate_lines(units: usize, width: f32, font_size: f32, theme: &Theme) -> f32 {
     let chars_per_line = (width / (font_size * 0.6)).max(1.0);
     let lines = (units as f32 / chars_per_line).ceil().max(1.0);
     lines * theme.line_height_for(font_size)
 }
 
-fn attrs_for(style: TextStyle, color: Color, metadata: usize, theme: &Theme) -> Attrs<'static> {
+fn attrs_for(
+    style: TextStyle,
+    color: Color,
+    metadata: usize,
+    theme: &Theme,
+    font_size: f32,
+) -> Attrs<'static> {
     let color = if style.link {
         theme.link
+    } else if style.kbd {
+        theme.kbd_text
     } else if style.code {
         theme.inline_code_fg
     } else {
         color
     };
     let mut attrs = Attrs::new().color(color.to_cosmic()).metadata(metadata);
-    if style.code {
+    if style.code || style.kbd {
         attrs = attrs.family(Family::Monospace);
     }
     if style.bold {
@@ -1491,6 +2084,12 @@ fn attrs_for(style: TextStyle, color: Color, metadata: usize, theme: &Theme) -> 
     }
     if style.italic {
         attrs = attrs.style(cosmic_text::Style::Italic);
+    }
+    if style.sup || style.sub {
+        attrs = attrs.metrics(Metrics::new(
+            (font_size * 0.72).max(1.0),
+            theme.line_height_for(font_size),
+        ));
     }
     attrs
 }
@@ -1554,6 +2153,26 @@ fn flatten_inlines(
                 style.strike = true;
                 flatten_inlines(children, out, style, link);
                 style.strike = previous;
+            }
+            Inline::Kbd(children) => {
+                let previous = style.kbd;
+                style.kbd = true;
+                flatten_inlines(children, out, style, link);
+                style.kbd = previous;
+            }
+            Inline::Superscript(children) => {
+                let previous = style.sup;
+                style.sup = true;
+                style.sub = false;
+                flatten_inlines(children, out, style, link);
+                style.sup = previous;
+            }
+            Inline::Subscript(children) => {
+                let previous = style.sub;
+                style.sub = true;
+                style.sup = false;
+                flatten_inlines(children, out, style, link);
+                style.sub = previous;
             }
             Inline::Link { url, children, .. } => {
                 let previous = style.link;
@@ -1623,7 +2242,12 @@ fn inline_units(inlines: &[Inline]) -> usize {
     for inline in inlines {
         match inline {
             Inline::Text(t) | Inline::Code(t) | Inline::RawHtml(t) => units += text_units(t),
-            Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strikethrough(c) => {
+            Inline::Strong(c)
+            | Inline::Emphasis(c)
+            | Inline::Strikethrough(c)
+            | Inline::Kbd(c)
+            | Inline::Superscript(c)
+            | Inline::Subscript(c) => {
                 units += inline_units(c);
             }
             Inline::Link { children, .. } => units += inline_units(children),
@@ -1673,8 +2297,9 @@ mod tests {
             0.0..200.0,
             320.0,
             &theme,
+            None,
         );
-        let total_at_top = cache.total_height(&doc, 320.0, &theme);
+        let total_at_top = cache.total_height(&doc, 320.0, &theme, None);
         assert!(first.total > 0.0);
 
         // Scroll deep into the list: earlier code truncated the tail and the
@@ -1688,9 +2313,10 @@ mod tests {
             deep_y..(deep_y + 200.0),
             320.0,
             &theme,
+            None,
         );
         assert!(!scrolled.lines.is_empty(), "expected visible list items");
-        let total_scrolled = cache.total_height(&doc, 320.0, &theme);
+        let total_scrolled = cache.total_height(&doc, 320.0, &theme, None);
         let delta = (total_scrolled - total_at_top).abs();
         assert!(
             delta <= total_at_top * 0.05,
@@ -1706,8 +2332,9 @@ mod tests {
             0.0..200.0,
             320.0,
             &theme,
+            None,
         );
-        let total_back = cache.total_height(&doc, 320.0, &theme);
+        let total_back = cache.total_height(&doc, 320.0, &theme, None);
         assert!((total_back - total_scrolled).abs() <= total_at_top * 0.05);
     }
 
@@ -1727,8 +2354,9 @@ mod tests {
             0.0..200.0,
             320.0,
             &theme,
+            None,
         );
-        let narrow = cache.total_height(&doc, 320.0, &theme);
+        let narrow = cache.total_height(&doc, 320.0, &theme, None);
         // Force measurement at a different width; estimates must be rebuilt.
         let key_before = cache.key.clone();
         let _ = layout_with_heights(
@@ -1739,9 +2367,10 @@ mod tests {
             0.0..200.0,
             900.0,
             &theme,
+            None,
         );
         assert_ne!(cache.key, key_before);
-        let wide = cache.total_height(&doc, 900.0, &theme);
+        let wide = cache.total_height(&doc, 900.0, &theme, None);
         assert!(
             wide < narrow,
             "wider viewport should be shorter: {wide} vs {narrow}"
@@ -1770,6 +2399,7 @@ mod tests {
             0.0..300.0,
             400.0,
             &theme,
+            None,
         );
         let expected = line_height * 5000.0 + theme.block_gap;
         assert!((top.total - expected).abs() < 1.0, "total {}", top.total);
@@ -1784,6 +2414,7 @@ mod tests {
             expected / 2.0..(expected / 2.0 + 300.0),
             400.0,
             &theme,
+            None,
         );
         assert!(!mid.lines.is_empty());
     }
@@ -1855,7 +2486,7 @@ mod tests {
         let estimated = content_height(&doc, 400.0, &theme);
         assert!(estimated > 0.0);
         assert_eq!(
-            estimate_all(&doc, content_width(400.0, &theme), &theme).len(),
+            estimate_all(&doc, content_width(400.0, &theme), &theme, None).len(),
             8
         );
     }
@@ -2377,5 +3008,232 @@ mod tests {
             .filter_map(|line| line.marker.as_ref())
             .any(|marker| marker.text == "1.");
         assert!(marker, "missing definition number");
+    }
+
+    // --- Phase 3b-2: details, kbd/sup/sub and images -------------------
+
+    #[test]
+    fn closed_details_hides_its_body_until_opened() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let md = "<details>\n<summary>More</summary>\n\nhidden body text\n\n</details>\n";
+        let mut doc = Document::parse(md);
+        let mut cache = HeightCache::new();
+        let closed = layout_with_heights(
+            &mut fonts,
+            &doc,
+            &mut cache,
+            &mut CodeBlockStyles::default(),
+            0.0..2000.0,
+            600.0,
+            &theme,
+            None,
+        );
+        assert!(
+            closed
+                .lines
+                .iter()
+                .flat_map(|line| &line.fragments)
+                .any(|fragment| fragment.text.contains("More")),
+            "missing summary"
+        );
+        assert!(
+            !closed
+                .lines
+                .iter()
+                .flat_map(|line| &line.fragments)
+                .any(|fragment| fragment.text.contains("hidden body")),
+            "closed details laid out its body"
+        );
+        let summary_line = closed
+            .lines
+            .iter()
+            .find(|line| line.details.is_some())
+            .expect("clickable summary");
+        assert_eq!(summary_line.details, Some(doc.blocks[0].id));
+
+        let id = doc.blocks[0].id;
+        assert_eq!(doc.toggle_details(id), Some(true));
+        let mut open_cache = HeightCache::new();
+        let open = layout_with_heights(
+            &mut fonts,
+            &doc,
+            &mut open_cache,
+            &mut CodeBlockStyles::default(),
+            0.0..2000.0,
+            600.0,
+            &theme,
+            None,
+        );
+        assert!(open
+            .lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .any(|fragment| fragment.text.contains("hidden body")));
+        assert!(open.total > closed.total);
+    }
+
+    #[test]
+    fn kbd_sup_sub_and_br_styles_are_applied() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("a <kbd>Ctrl</kbd> E<sup>2</sup> H<sub>2</sub>O<br>next\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+        let kbd = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .find(|fragment| fragment.text.contains("Ctrl"))
+            .expect("kbd fragment");
+        assert!(kbd.style.kbd);
+        assert_eq!(kbd.glyphs[0].color, theme.kbd_text);
+        let kbd_line = lines
+            .iter()
+            .find(|line| line.fragments.iter().any(|f| f.style.kbd))
+            .expect("kbd line");
+        assert!(kbd_line
+            .decorations
+            .iter()
+            .any(|decoration| decoration.color == theme.kbd_bg));
+        let sup = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .find(|fragment| fragment.text == "2" && fragment.style.sup)
+            .expect("superscript fragment");
+        let sub = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .find(|fragment| fragment.text == "2" && fragment.style.sub)
+            .expect("subscript fragment");
+        // Scaled glyphs sit above/below the baseline of the surrounding text.
+        let normal = lines
+            .iter()
+            .flat_map(|line| &line.fragments)
+            .find(|fragment| fragment.text.contains("H"))
+            .and_then(|fragment| fragment.glyphs.first())
+            .expect("normal glyph");
+        assert!(sup.glyphs[0].y < normal.y);
+        assert!(sub.glyphs[0].y > normal.y);
+        assert!(
+            lines
+                .iter()
+                .filter(|line| !line.fragments.is_empty())
+                .count()
+                >= 2,
+            "hard break did not start a new line"
+        );
+    }
+
+    #[test]
+    fn images_reserve_their_final_size_and_decode_asynchronously() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let dir = std::env::temp_dir().join(format!(
+            "qmdv-image-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("pic.png");
+        let mut buffer = image::RgbaImage::new(8, 4);
+        for pixel in buffer.pixels_mut() {
+            *pixel = image::Rgba([255, 0, 0, 255]);
+        }
+        image::DynamicImage::ImageRgba8(buffer)
+            .save(&path)
+            .expect("write png");
+
+        let shared = crate::SharedImages::new(crate::DEFAULT_IMAGE_CACHE_BYTES);
+        let media = MediaContext::new(dir.clone(), shared.clone());
+        let doc = Document::parse("![red](pic.png)\n");
+        let mut renderer = crate::Renderer::new();
+        renderer.set_media(Some(media));
+        let mut pixmap = tiny_skia::Pixmap::new(400, 300).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            crate::Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 400.0,
+                height: 300.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let snapshot = renderer.snapshot().expect("snapshot");
+        let placement = snapshot
+            .lines
+            .iter()
+            .find_map(|line| line.image.as_ref())
+            .expect("image placement");
+        assert_eq!(placement.state, ImageState::Loading);
+        assert!((placement.w - 8.0).abs() < 0.5);
+        assert!((placement.h - 4.0).abs() < 0.5);
+        let requests = renderer.take_image_requests();
+        assert_eq!(requests.len(), 1, "decode was not requested");
+        let decoded = crate::media::decode_image(&requests[0]).expect("decode");
+        shared.finish(requests[0].key.clone(), Ok(decoded));
+
+        renderer.render(
+            &mut fonts,
+            crate::Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 400.0,
+                height: 300.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let placement = renderer
+            .snapshot()
+            .expect("snapshot")
+            .lines
+            .iter()
+            .find_map(|line| line.image.clone())
+            .expect("image placement");
+        assert_eq!(placement.state, ImageState::Ready);
+        assert_eq!(placement.image.as_ref().map(|image| image.width()), Some(8));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn image_placeholder_height_matches_the_measured_total() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("![missing alt](no-such-image.png)\n");
+        let layout = layout_lines(&mut fonts, &doc, 0.0..600.0, 400.0, &theme);
+        let image_line = layout
+            .iter()
+            .find(|line| line.image.is_some())
+            .expect("image line");
+        let placement = image_line.image.as_ref().unwrap();
+        assert!(matches!(
+            placement.state,
+            ImageState::Error | ImageState::Unsupported
+        ));
+        assert!(image_line.height >= placement.h);
+        assert!(image_line
+            .fragments
+            .iter()
+            .any(|f| f.text.contains("no-such-image")
+                || f.text.contains("missing alt")
+                || f.text.contains("画像")));
+        let estimated = content_height(&doc, 400.0, &theme);
+        let layout_total: f32 = layout.iter().map(|line| line.height).sum();
+        assert!(
+            (estimated - layout_total).abs() < theme.block_gap + 1.0,
+            "estimate {estimated} vs layout {layout_total}"
+        );
     }
 }

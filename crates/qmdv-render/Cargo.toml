@@ -12,3 +12,6 @@ qmdv-highlight.workspace = true
 tiny-skia = "0.12"
 cosmic-text = { version = "0.17", default-features = false, features = ["std", "swash"] }
 fontdb = { version = "0.23", default-features = false, features = ["std", "memmap"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+resvg = "0.45"
+usvg = "0.45"

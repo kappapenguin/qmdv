@@ -5,6 +5,7 @@
 //! directory tree, file watching abstraction, search and tab/window state.
 
 pub mod doc;
+pub mod html;
 pub mod lines;
 pub mod links;
 pub mod search;

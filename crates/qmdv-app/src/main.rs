@@ -23,7 +23,8 @@ use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
 use qmdv_render::sidebar::{draw_outline, draw_sidebar, outline_row_at, OutlineRow, SidebarStyle};
 use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
 use qmdv_render::{
-    fill_area, CodeFrame, Fonts, Frame, Highlights, Rect, Renderer, Selection, Theme, TAB_WIDTH,
+    fill_area, CodeFrame, DecodedImage, Fonts, Frame, Highlights, ImageKey, MediaContext, Rect,
+    Renderer, Selection, SharedImages, Theme, TAB_WIDTH,
 };
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
@@ -71,6 +72,11 @@ enum UserEvent {
     HighlighterReady,
     /// A code file's highlight job (full or checkpointed) is ready.
     HighlightReady(HighlightReady),
+    /// A background image decode finished.
+    ImageReady {
+        key: ImageKey,
+        result: Result<Arc<DecodedImage>, String>,
+    },
 }
 
 fn main() {
@@ -710,6 +716,49 @@ impl WindowState {
     fn link_at(&self, x: f32, y: f32) -> Option<String> {
         let id = self.tabs.active_id()?;
         self.renderers.get(&id)?.link_at(x, y)
+    }
+
+    /// `<details>` block id under a window-space point.
+    fn details_at(&self, x: f32, y: f32) -> Option<usize> {
+        let id = self.tabs.active_id()?;
+        self.renderers.get(&id)?.details_at(x, y)
+    }
+
+    /// Toggle a disclosure block (per-tab state lives in the parsed document).
+    fn toggle_details(&mut self, block_id: usize) -> bool {
+        let Some(id) = self.tabs.active_id() else {
+            return false;
+        };
+        let Some(tab) = self.tabs.tab_mut(id) else {
+            return false;
+        };
+        if tab.document.toggle_details(block_id).is_none() {
+            return false;
+        }
+        if let Some(renderer) = self.renderers.get_mut(&id) {
+            // Open/closed changes the block height; drop measurements so the
+            // scroll extent is recomputed exactly.
+            renderer.reset();
+        }
+        self.clear_selection();
+        self.clamp_scroll();
+        true
+    }
+
+    /// Point every tab's renderer at its document directory and the shared
+    /// image cache. Called when a window is created or a tab is (re)loaded.
+    fn sync_media(&mut self, images: &SharedImages) {
+        for tab in self.tabs.tabs() {
+            let Some(renderer) = self.renderers.get_mut(&tab.id) else {
+                continue;
+            };
+            let media = tab
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| MediaContext::new(dir.to_path_buf(), images.clone()));
+            renderer.set_media(media);
+        }
     }
 
     fn clamp_tree_scroll(&mut self) {
@@ -1433,6 +1482,8 @@ struct App {
     /// Highlight jobs currently computing, so redraws do not spawn duplicates.
     /// The trailing flag is the theme polarity the job was prepared for.
     pending_highlights: HashSet<(WindowId, TabId, u64, bool)>,
+    /// Process-wide decoded-image cache (10 MB LRU) shared by all windows.
+    images: SharedImages,
 }
 
 impl App {
@@ -1460,6 +1511,7 @@ impl App {
             highlight_started: false,
             highlight_ready: false,
             pending_highlights: HashSet::new(),
+            images: SharedImages::default(),
         }
     }
 
@@ -1530,6 +1582,31 @@ impl App {
         });
     }
 
+    /// Spawn worker decodes for images discovered by the last render pass.
+    fn schedule_image_decodes(&mut self, window_id: WindowId) {
+        let requests = self
+            .windows
+            .get_mut(&window_id)
+            .and_then(|state| {
+                let active = state.tabs.active_id()?;
+                state
+                    .renderers
+                    .get_mut(&active)
+                    .map(Renderer::take_image_requests)
+            })
+            .unwrap_or_default();
+        for request in requests {
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let result = qmdv_render::decode_image(&request);
+                let _ = proxy.send_event(UserEvent::ImageReady {
+                    key: request.key,
+                    result,
+                });
+            });
+        }
+    }
+
     fn on_highlight_ready(&mut self, ready: HighlightReady) {
         let dark = ready.job.dark();
         self.pending_highlights
@@ -1587,6 +1664,12 @@ impl App {
             self.bench_window = Some(id);
         }
         self.windows.insert(id, state);
+        {
+            let images = &self.images;
+            if let Some(state) = self.windows.get_mut(&id) {
+                state.sync_media(images);
+            }
+        }
         if let Some(state) = self.windows.get(&id) {
             state.request_redraw();
         }
@@ -1620,6 +1703,7 @@ impl App {
                 state.redraw(fonts, fonts_loaded);
             }
         }
+        self.schedule_image_decodes(id);
 
         if !self.fonts_loaded {
             let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
@@ -1860,6 +1944,7 @@ impl App {
                 state.renderers.remove(&old);
                 state.code_highlights.remove(&old);
             }
+            state.sync_media(&self.images);
             state.on_active_changed();
             state.update_title();
             state.request_redraw();
@@ -1996,6 +2081,10 @@ impl App {
                 state.splitter_drag = true;
             } else if state.search.open && y >= state.logical_size().1 - state.search_bar_height() {
                 // The search bar consumes clicks inside its strip.
+            } else if let Some(block_id) = state.details_at(x, y) {
+                if state.toggle_details(block_id) {
+                    state.request_redraw();
+                }
             } else if let Some(url) = state.link_at(x, y) {
                 follow_link = Some(url);
             } else {
@@ -2570,7 +2659,9 @@ impl ApplicationHandler<UserEvent> for App {
                             && logical.0 <= rect.x + rect.width
                             && logical.1 >= rect.y
                             && logical.1 <= rect.y + rect.height;
-                        let hovering = inside && state.link_at(logical.0, logical.1).is_some();
+                        let hovering = inside
+                            && (state.link_at(logical.0, logical.1).is_some()
+                                || state.details_at(logical.0, logical.1).is_some());
                         if hovering != state.hover_link {
                             state.hover_link = hovering;
                             state.window.set_cursor(if hovering {
@@ -2654,6 +2745,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.request_redraw_all();
             }
             UserEvent::HighlightReady(ready) => self.on_highlight_ready(ready),
+            UserEvent::ImageReady { key, result } => {
+                self.images.finish(key, result);
+                self.request_redraw_all();
+            }
         }
     }
 
