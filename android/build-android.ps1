@@ -6,8 +6,9 @@
 .DESCRIPTION
     1. Cross-compiles crates/qmdv-android for the requested ABI with cargo-ndk
        and copies libqmdv_android.so into app/src/main/jniLibs.
-    2. Runs the Gradle wrapper (`assembleDebug`), which copies the pinned
-       Mermaid/KaTeX assets into the generated asset tree and packages the APK.
+    2. Runs the Gradle wrapper (`assembleDebug`, or `assembleRelease` with
+       `-Release`), which copies the pinned Mermaid/KaTeX assets into the
+       generated asset tree and packages the APK.
 
     Environment variables are filled in from the default SDK/JDK locations when
     the shell has not inherited them.
@@ -15,13 +16,16 @@
 .EXAMPLE
     .\android\build-android.ps1
     .\android\build-android.ps1 -Target x86_64 -DebugNative
+    .\android\build-android.ps1 -Release
 #>
 [CmdletBinding()]
 param(
     [ValidateSet("arm64-v8a", "x86_64", "armeabi-v7a", "x86")]
     [string]$Target = "arm64-v8a",
     [switch]$SkipNative,
-    [switch]$DebugNative
+    [switch]$DebugNative,
+    [switch]$Release,
+    [switch]$CleanJni
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,31 +60,59 @@ Write-Host "ANDROID_NDK_HOME= $env:ANDROID_NDK_HOME"
 
 $jniLibs = Join-Path $androidDir "app\src\main\jniLibs"
 
+# The generated jniLibs tree is git-ignored. Remove stale libraries for other
+# ABIs (or from an older NDK) before packaging so the APK cannot silently ship
+# an unintended `.so`.
+if ($CleanJni -and (Test-Path $jniLibs)) {
+    Write-Host "Cleaning $jniLibs"
+    Remove-Item -Recurse -Force $jniLibs
+}
+$targetJniDir = Join-Path $jniLibs $Target
+if (Test-Path $targetJniDir) {
+    Remove-Item -Recurse -Force $targetJniDir
+}
+
 if (-not $SkipNative) {
     $cargoArgs = @("ndk", "-t", $Target, "-o", $jniLibs, "build", "-p", "qmdv-android")
-    if (-not $DebugNative) { $cargoArgs += "--release" }
+    if ($Release -or -not $DebugNative) { $cargoArgs += "--release" }
     Write-Host "cargo $($cargoArgs -join ' ')"
     Push-Location $repoRoot
+    # cargo prints its progress to stderr; `$ErrorActionPreference = "Stop"`
+    # would turn that into a terminating NativeCommandError. Check the exit
+    # code explicitly instead.
+    $previousPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        & cargo @cargoArgs
-        if ($LASTEXITCODE -ne 0) { throw "cargo ndk failed with exit code $LASTEXITCODE" }
+        & cargo @cargoArgs 2>&1 | ForEach-Object { Write-Host $_ }
+        $cargoExit = $LASTEXITCODE
     }
     finally {
+        $ErrorActionPreference = $previousPref
         Pop-Location
     }
+    if ($cargoExit -ne 0) { throw "cargo ndk failed with exit code $cargoExit" }
 }
 
 $gradlew = Join-Path $androidDir "gradlew.bat"
+$gradleTask = if ($Release) { "assembleRelease" } else { "assembleDebug" }
 Push-Location $androidDir
+$previousPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 try {
-    & $gradlew assembleDebug
-    if ($LASTEXITCODE -ne 0) { throw "gradlew assembleDebug failed with exit code $LASTEXITCODE" }
+    & $gradlew $gradleTask 2>&1 | ForEach-Object { Write-Host $_ }
+    $gradleExit = $LASTEXITCODE
 }
 finally {
+    $ErrorActionPreference = $previousPref
     Pop-Location
 }
+if ($gradleExit -ne 0) { throw "gradlew $gradleTask failed with exit code $gradleExit" }
 
-$apk = Join-Path $androidDir "app\build\outputs\apk\debug\app-debug.apk"
+$apk = if ($Release) {
+    Join-Path $androidDir "app\build\outputs\apk\release\app-release.apk"
+} else {
+    Join-Path $androidDir "app\build\outputs\apk\debug\app-debug.apk"
+}
 if (Test-Path $apk) {
     $size = (Get-Item $apk).Length / 1MB
     Write-Host ("APK: {0} ({1:N2} MB)" -f $apk, $size)

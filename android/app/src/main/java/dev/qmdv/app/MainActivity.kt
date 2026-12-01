@@ -50,6 +50,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -82,6 +83,8 @@ class MainActivity : AppCompatActivity() {
     private var manualTheme = false
     private var pendingScroll = 0
     private var pendingSearch = ""
+    private var suppressSearchWatcher = false
+    private var backCallback: OnBackPressedCallback? = null
 
     private val renderExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -96,7 +99,6 @@ class MainActivity : AppCompatActivity() {
         WebViewAssetLoader.Builder()
             .setDomain(ASSET_HOST)
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .addPathHandler("/res/", WebViewAssetLoader.ResourcesPathHandler(this))
             .build()
     }
 
@@ -167,6 +169,11 @@ class MainActivity : AppCompatActivity() {
         refreshUi()
     }
 
+    override fun onResume() {
+        super.onResume()
+        backCallback?.isEnabled = true
+    }
+
     override fun onPause() {
         saveActiveScroll()
         super.onPause()
@@ -176,7 +183,12 @@ class MainActivity : AppCompatActivity() {
         renderExecutor.shutdownNow()
         ioExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
+        // Detach before destroying so the WebView's internal views are torn down
+        // while its parent still exists (destroying an attached WebView is
+        // undefined behaviour on some OEM WebView builds).
+        (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
+        webView.webViewClient = WebViewClientCompat()
         webView.destroy()
         super.onDestroy()
     }
@@ -184,9 +196,12 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!manualTheme) {
-            darkTheme = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            val dark = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
                 Configuration.UI_MODE_NIGHT_YES
-            applyThemeToPage()
+            if (dark != darkTheme) {
+                darkTheme = dark
+                rerenderForTheme()
+            }
         }
     }
 
@@ -235,11 +250,7 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             R.id.action_about -> {
-                val version = if (NativeBridge.available) {
-                    NativeBridge.version()
-                } else {
-                    "native library unavailable"
-                }
+                val version = NativeBridge.versionOrNull() ?: "native library unavailable"
                 Toast.makeText(this, "qmdv $version", Toast.LENGTH_LONG).show()
                 return true
             }
@@ -289,9 +300,10 @@ class MainActivity : AppCompatActivity() {
         webView.isFocusable = true
         webView.webViewClient = QmdvWebViewClient()
         webView.setFindListener(WebView.FindListener { activeMatch, total, _ ->
+            // `activeMatch` is 0-based (-1 when nothing is active).
             searchCount.text = when {
                 total <= 0 -> "0件"
-                else -> "${activeMatch.coerceAtLeast(1)}/$total"
+                else -> "${(activeMatch + 1).coerceIn(1, total)}/$total"
             }
         })
     }
@@ -310,7 +322,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.searchClose).setOnClickListener { closeSearch() }
         searchInput.setOnEditorActionListener { _, actionId, event ->
             val submitted = actionId == EditorInfo.IME_ACTION_SEARCH ||
-                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER)
+                (event != null && event.action == KeyEvent.ACTION_DOWN &&
+                    event.keyCode == KeyEvent.KEYCODE_ENTER)
             if (submitted) {
                 pendingSearch = searchInput.text.toString()
                 runSearch(pendingSearch)
@@ -324,6 +337,10 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                // Programs (tab switch / open) must not be mistaken for typing.
+                if (suppressSearchWatcher) {
+                    return
+                }
                 val query = s?.toString().orEmpty()
                 searchDebounce?.let { mainHandler.removeCallbacks(it) }
                 val runnable = Runnable {
@@ -336,11 +353,25 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    /** Set the search field without letting the watcher fire a search. */
+    private fun setSearchTextSilently(query: String) {
+        if (searchInput.text.toString() == query) {
+            return
+        }
+        suppressSearchWatcher = true
+        try {
+            searchInput.setText(query)
+        } finally {
+            suppressSearchWatcher = false
+        }
+    }
+
     private fun setupDrawer() {
         treeAdapter = TreeAdapter { row ->
             if (row.isDirectory) {
                 toggleTree(row.key)
             } else {
+                drawerLayout.closeDrawers()
                 openUri(row.uri)
             }
         }
@@ -361,7 +392,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupBackNavigation() {
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+        val callback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
                     drawerLayout.isDrawerOpen(GravityCompat.START) -> drawerLayout.closeDrawers()
@@ -373,7 +404,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-        })
+        }
+        backCallback = callback
+        onBackPressedDispatcher.addCallback(this, callback)
     }
 
     // ------------------------------------------------------------------
@@ -389,19 +422,30 @@ class MainActivity : AppCompatActivity() {
             uri = null,
             assetName = "welcome.md",
             name = "ようこそ",
-            html = placeholderHtml("読み込み中…", "welcome.md", darkTheme),
+            html = null,
             toc = emptyList(),
             scrollY = 0,
             searchQuery = "",
-            renderToken = 0
+            renderToken = 0,
+            renderedDark = darkTheme
         )
         tabs.add(tab)
         activeIndex = 0
         showTab(tab)
-        renderTab(tab)
     }
 
     private fun openUri(uri: Uri) {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "content") {
+            // `file://` and every other scheme are refused: SAF `content://`
+            // grants are the only documents this app may read.
+            Toast.makeText(
+                this,
+                "content:// のファイルのみ開けます（${scheme ?: "不明"} は拒否）",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         val existing = tabs.indexOfFirst { it.uri == uri }
         if (existing >= 0) {
             selectTab(existing)
@@ -413,19 +457,19 @@ class MainActivity : AppCompatActivity() {
             uri = uri,
             assetName = null,
             name = name,
-            html = placeholderHtml("読み込み中…", name, darkTheme),
+            html = null,
             toc = emptyList(),
             scrollY = 0,
             searchQuery = "",
-            renderToken = 0
+            renderToken = 0,
+            renderedDark = darkTheme
         )
         tabs.add(tab)
         activeIndex = tabs.lastIndex
-        rebuildTabBar()
+        rebuildTabBar(scrollToEnd = true)
         supportActionBar?.title = name
         showTab(tab)
         updateOutline()
-        renderTab(tab)
     }
 
     private fun selectTab(index: Int) {
@@ -472,7 +516,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun rebuildTabBar() {
+    private fun rebuildTabBar(scrollToEnd: Boolean = false) {
         tabBar.removeAllViews()
         val activeColor = ContextCompat.getColor(this, R.color.qmdv_tab_active)
         tabs.forEachIndexed { index, tab ->
@@ -532,25 +576,48 @@ class MainActivity : AppCompatActivity() {
             )
         }
         tabBar.addView(add)
-        tabScroll.post { tabScroll.fullScroll(View.FOCUS_RIGHT) }
+        if (scrollToEnd) {
+            tabScroll.post { tabScroll.fullScroll(View.FOCUS_RIGHT) }
+        }
     }
 
     private fun showTab(tab: DocTab) {
-        if (tab.html.isEmpty()) {
-            tab.html = placeholderHtml("読み込み中…", tab.name, darkTheme)
+        if (tab.renderedDark != darkTheme) {
+            // Syntax highlight colours are baked into the HTML, so a theme
+            // change invalidates the cached page.
+            tab.html = null
         }
+        if (tab.html == null) {
+            tab.renderedDark = darkTheme
+            val placeholder = placeholderHtml("読み込み中…", tab.name, darkTheme)
+            tab.html = placeholder
+            pendingScroll = tab.scrollY
+            pendingSearch = tab.searchQuery
+            setSearchTextSilently(tab.searchQuery)
+            webView.loadDataWithBaseURL(BASE_URL, placeholder, "text/html", "utf-8", null)
+            renderTab(tab)
+            return
+        }
+        val cached = tab.html ?: return
         pendingScroll = tab.scrollY
         pendingSearch = tab.searchQuery
-        webView.loadDataWithBaseURL(BASE_URL, tab.html, "text/html", "utf-8", null)
-        if (tab.searchQuery.isNotEmpty()) {
-            searchInput.setText(tab.searchQuery)
-        }
+        setSearchTextSilently(tab.searchQuery)
+        webView.loadDataWithBaseURL(BASE_URL, cached, "text/html", "utf-8", null)
     }
 
     private fun saveActiveScroll() {
         tabs.getOrNull(activeIndex)?.let { tab ->
             tab.scrollY = webView.scrollY.coerceAtLeast(0)
         }
+    }
+
+    /**
+     * Keep at most [MAX_CACHED_TAB_HTML] rendered pages resident. The others
+     * re-render when selected, trading a little CPU for a bounded heap.
+     */
+    private fun trimTabHtmlCache() {
+        val cached = tabs.filter { it.html != null }.sortedByDescending { it.renderToken }
+        cached.drop(MAX_CACHED_TAB_HTML).forEach { it.html = null }
     }
 
     private fun refreshUi() {
@@ -586,12 +653,8 @@ class MainActivity : AppCompatActivity() {
                         text = text.substring(1)
                     }
                     if (isMarkdownName(name)) {
-                        val json = if (NativeBridge.available) {
-                            runCatching { NativeBridge.renderMarkdownJson(text, dark) }.getOrDefault("")
-                        } else {
-                            ""
-                        }
-                        val rendered = if (json.isNotEmpty()) {
+                        val json = NativeBridge.renderMarkdownJsonOrNull(text, dark)
+                        val rendered = if (json != null) {
                             runCatching { JSONObject(json) }.getOrNull()
                         } else {
                             null
@@ -604,33 +667,29 @@ class MainActivity : AppCompatActivity() {
                             html = plainPage(text, name, dark)
                         }
                     } else {
-                        html = if (NativeBridge.available) {
-                            runCatching { NativeBridge.renderCodeHtml(text, name, dark) }
-                                .getOrDefault("")
-                        } else {
-                            ""
-                        }
-                        if (html.isEmpty()) {
-                            html = plainPage(text, name, dark)
-                        }
+                        html = NativeBridge.renderCodeHtmlOrNull(text, name, dark)
+                            ?: plainPage(text, name, dark)
                     }
                 }
             } catch (error: Throwable) {
                 html = messagePage("表示できませんでした", error.message ?: name, dark)
             }
             runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
                 if (tab.renderToken != token || tabs.none { it.id == tab.id }) {
                     return@runOnUiThread
                 }
                 tab.html = html
                 tab.toc = toc
+                tab.renderedDark = dark
+                trimTabHtmlCache()
                 if (tabs.getOrNull(activeIndex)?.id == tab.id) {
-                    pendingScroll = 0
+                    pendingScroll = tab.scrollY
                     pendingSearch = tab.searchQuery
+                    setSearchTextSilently(tab.searchQuery)
                     webView.loadDataWithBaseURL(BASE_URL, html, "text/html", "utf-8", null)
-                    if (tab.searchQuery.isNotEmpty()) {
-                        searchInput.setText(tab.searchQuery)
-                    }
                 }
                 rebuildTabBar()
                 updateOutline()
@@ -664,7 +723,7 @@ class MainActivity : AppCompatActivity() {
             }
             total += read
             if (total > MAX_FILE_BYTES) {
-                throw IllegalStateException("ファイルが大きすぎます（最大 32MB）")
+                throw IllegalStateException("ファイルが大きすぎます（最大 4MB）")
             }
             output.write(buffer, 0, read)
         }
@@ -697,7 +756,21 @@ class MainActivity : AppCompatActivity() {
     private fun toggleTheme() {
         darkTheme = !darkTheme
         manualTheme = true
-        applyThemeToPage()
+        rerenderForTheme()
+    }
+
+    /**
+     * Re-render the active tab for the current theme and drop stale cached
+     * pages so inactive tabs re-render on selection. The reading position is
+     * preserved (`saveActiveScroll` + `pendingScroll`).
+     */
+    private fun rerenderForTheme() {
+        saveActiveScroll()
+        webView.setBackgroundColor(pageBackground())
+        val tab = tabs.getOrNull(activeIndex) ?: return
+        tab.html = null
+        tab.renderedDark = !darkTheme
+        showTab(tab)
     }
 
     private fun applyThemeToPage() {
@@ -723,7 +796,7 @@ class MainActivity : AppCompatActivity() {
         searchBar.visibility = View.VISIBLE
         val tab = tabs.getOrNull(activeIndex)
         pendingSearch = tab?.searchQuery.orEmpty()
-        searchInput.setText(pendingSearch)
+        setSearchTextSilently(pendingSearch)
         searchInput.setSelection(searchInput.text.length)
         searchInput.requestFocus()
         showKeyboard(searchInput)
@@ -828,7 +901,12 @@ class MainActivity : AppCompatActivity() {
                 // A revoked SAF permission or an unreadable folder simply ends
                 // the tree at the last level that could be listed.
             }
-            runOnUiThread { treeAdapter.submit(rows) }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                treeAdapter.submit(rows)
+            }
         }
     }
 
@@ -846,21 +924,24 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Throwable) {
             return
         }
-        children.sortWith(
-            compareByDescending<DocumentFile> { it.isDirectory }
-                .thenBy { (it.name ?: "").lowercase() }
-        )
-        for (child in children) {
+        // Cache the Binder-backed metadata once per child: sorting used to call
+        // `isDirectory` / `name` O(N log N) times over IPC.
+        val entries = children
+            .map { Triple(it, it.isDirectory, it.name ?: "") }
+            .sortedWith(
+                compareByDescending<Triple<DocumentFile, Boolean, String>> { it.second }
+                    .thenBy { it.third.lowercase(Locale.ROOT) }
+            )
+        for ((child, isDirectory, name) in entries) {
             if (out.size > 4000) {
                 return
             }
             val key = child.uri.toString()
-            val isDirectory = child.isDirectory
             val isExpanded = expanded.contains(key)
             out.add(
                 TreeRow(
                     uri = child.uri,
-                    name = child.name ?: "(無名)",
+                    name = name.ifEmpty { "(無名)" },
                     depth = depth,
                     isDirectory = isDirectory,
                     expanded = isExpanded,
@@ -882,11 +963,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (intent.action == Intent.ACTION_VIEW) {
-            val uri = intent.data
-            if (uri != null) {
-                persistRead(uri)
-                openUri(uri)
+            val uri = intent.data ?: return
+            if (uri.scheme?.lowercase(Locale.ROOT) != "content") {
+                // `file://` and other schemes are never read (see `openUri`).
+                Toast.makeText(this, "content:// のファイルのみ開けます", Toast.LENGTH_LONG).show()
+                return
             }
+            persistRead(uri)
+            openUri(uri)
         }
     }
 
@@ -903,9 +987,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun displayName(uri: Uri): String? {
-        if (uri.scheme == "file") {
-            return uri.lastPathSegment
-        }
         try {
             contentResolver.query(
                 uri,
@@ -931,7 +1012,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isMarkdownName(name: String): Boolean {
-        val extension = name.substringAfterLast('.', "").lowercase()
+        val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         return extension in setOf("md", "markdown", "mdown", "mkd", "mkdn", "mdx", "mdtxt", "mdtext")
     }
 
@@ -961,45 +1042,48 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------
 
     private fun messagePage(title: String, body: String, dark: Boolean): String {
-        val colors = pageColors(dark)
         return "<!DOCTYPE html><html data-theme=\"${if (dark) "dark" else "light"}\">" +
             "<head><meta charset=\"utf-8\">" +
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-            "<style>body{margin:0;padding:24px;background:${colors.first};color:${colors.second};" +
+            "<style>${pageStyleVars()}" +
+            "body{margin:0;padding:24px;background:var(--bg);color:var(--fg);" +
             "font-family:-apple-system,Roboto,\"Noto Sans JP\",sans-serif;line-height:1.6}" +
-            "h1{font-size:1.2em;margin:0 0 12px}p{color:${colors.third};margin:0}</style></head>" +
+            "h1{font-size:1.2em;margin:0 0 12px}p{color:var(--muted);margin:0}</style></head>" +
             "<body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p></body></html>"
     }
 
     private fun placeholderHtml(label: String, name: String, dark: Boolean): String {
-        val colors = pageColors(dark)
         return "<!DOCTYPE html><html data-theme=\"${if (dark) "dark" else "light"}\">" +
             "<head><meta charset=\"utf-8\">" +
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-            "<style>body{margin:0;padding:32px;background:${colors.first};color:${colors.third};" +
+            "<style>${pageStyleVars()}" +
+            "body{margin:0;padding:32px;background:var(--bg);color:var(--muted);" +
             "font-family:-apple-system,Roboto,\"Noto Sans JP\",sans-serif}</style></head>" +
             "<body><p>${escapeHtml(label)} ${escapeHtml(name)}</p></body></html>"
     }
 
     private fun plainPage(text: String, name: String, dark: Boolean): String {
-        val colors = pageColors(dark)
         return "<!DOCTYPE html><html data-theme=\"${if (dark) "dark" else "light"}\">" +
             "<head><meta charset=\"utf-8\">" +
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-            "<style>body{margin:0;padding:16px;background:${colors.first};color:${colors.second};" +
+            "<style>${pageStyleVars()}" +
+            "body{margin:0;padding:16px;background:var(--bg);color:var(--fg);" +
             "font-family:-apple-system,Roboto,\"Noto Sans JP\",sans-serif}h1{font-size:1em;" +
-            "color:${colors.third};margin:0 0 12px}pre{white-space:pre-wrap;word-break:break-word;" +
-            "font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5}</style>" +
+            "color:var(--muted);margin:0 0 12px}pre{white-space:pre-wrap;word-break:break-word;" +
+            "font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5}" +
+            "code{background:var(--code-bg);border-radius:4px}</style>" +
             "</head><body><h1>${escapeHtml(name)}</h1><pre>${escapeHtml(text.take(200_000))}</pre>" +
             "</body></html>"
     }
 
-    private fun pageColors(dark: Boolean): Triple<String, String, String> =
-        if (dark) {
-            Triple("#0d1117", "#e6edf3", "#9198a1")
-        } else {
-            Triple("#ffffff", "#1f2328", "#59636e")
-        }
+    /**
+     * Theme variables shared by every statically generated page (loading,
+     * error, plain-text fallback) so they follow `data-theme` exactly like the
+     * Rust-rendered Markdown pages do.
+     */
+    private fun pageStyleVars(): String =
+        ":root{--bg:#ffffff;--fg:#1f2328;--muted:#59636e;--code-bg:#f6f8fa}" +
+            "html[data-theme=\"dark\"]{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--code-bg:#151b23}"
 
     private fun escapeHtml(text: String): String {
         val builder = StringBuilder(text.length + 16)
@@ -1059,10 +1143,18 @@ class MainActivity : AppCompatActivity() {
 
         override fun onPageFinished(view: WebView, url: String?) {
             if (pendingScroll > 0) {
-                view.evaluateJavascript("window.scrollTo(0, $pendingScroll)", null)
+                // Physical pixels, matching `WebView.scrollY` in
+                // `saveActiveScroll` (no CSS/logical conversion).
+                val target = pendingScroll
+                view.post { view.scrollTo(0, target) }
             }
             pendingScroll = 0
-            applyThemeToPage()
+            // The page is rendered with the current theme in its `data-theme`
+            // attribute; only ask JS to switch when it actually differs.
+            val tab = tabs.getOrNull(activeIndex)
+            if (tab != null && tab.renderedDark != darkTheme) {
+                applyThemeToPage()
+            }
             if (pendingSearch.isNotEmpty()) {
                 view.findAllAsync(pendingSearch)
             } else {
@@ -1073,9 +1165,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleNavigation(uri: Uri): Boolean {
-        val scheme = uri.scheme?.lowercase() ?: return true
-        if (scheme == "https" && ASSET_HOST.equals(uri.host, ignoreCase = true)) {
-            // In-document `#slug` navigation and the loaded page itself.
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return true
+        // The only in-WebView navigation allowed is a same-document anchor on
+        // the rendered page (`#slug`); everything else leaves the WebView.
+        val sameDocumentAnchor = scheme == "https" &&
+            ASSET_HOST.equals(uri.host, ignoreCase = true) &&
+            uri.path == "/assets/" &&
+            uri.query == null &&
+            !uri.fragment.isNullOrEmpty()
+        if (sameDocumentAnchor) {
             return false
         }
         if (scheme == "http" || scheme == "https" || scheme == "mailto") {
@@ -1093,6 +1191,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val ASSET_HOST = "appassets.androidplatform.net"
         private const val BASE_URL = "https://$ASSET_HOST/assets/"
-        private const val MAX_FILE_BYTES = 32 * 1024 * 1024
+        private const val MAX_FILE_BYTES = 4 * 1024 * 1024
+        private const val MAX_CACHED_TAB_HTML = 3
     }
 }

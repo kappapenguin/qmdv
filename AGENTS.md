@@ -13,7 +13,7 @@
 | 編集 | なし（閲覧特化・読み取り専用） |
 | 起動時間 | テキスト主体で **0.1 秒以内**（画像など重いバイナリの読み込みは初回描画後に非同期で行うため対象外） |
 | RAM | **50MB 以内**（開発目標 45MB 以下） |
-| 対応機能 | GFM 一式 + GitHub 拡張 HTML + 画像 + LaTeX 数式 + Mermaid 図（すべて Pure Rust で実装） |
+| 対応機能 | GFM 一式 + GitHub 拡張 HTML + 画像 + LaTeX 数式 + Mermaid 図（Markdown/HTML/画像/コード/数式フォールバック/Mermaid フォールバックは Pure Rust。LaTeX は KaTeX 0.19.1、Mermaid は mermaid.js 12.4.0 を固定同梱し OS WebView で実行） |
 | 言語 / 対応OS | Rust / **実機対応: Windows・Android**（macOS・Linux は将来対応しやすい OS 非依存コア構造を維持） |
 | Android 方針 | 初期要求の 0.1s / 50MB 制約は対象外。`qmdv-core` / `qmdv-highlight` を JNI (`crates/qmdv-android`) で共用し、`android/`（Kotlin + Gradle + Android WebView + 同梱 Mermaid/KaTeX）で APK をビルド・検証 |
 
@@ -60,24 +60,31 @@ cargo run --release -- --bench-startup README.md
 ```text
 qmdv/
 ├── AGENTS.md                  # 本ファイル
+├── README.md                  # 利用者向けドキュメント（機能・ビルド・ショートカット）
+├── LICENSE                    # MIT + 同梱 Mermaid/KaTeX の著作権表示
 ├── TEMP.md                    # 引継ぎメモ（セッション間の進捗・決定事項）
 ├── Cargo.toml                 # Workspace 定義
+├── assets/
+│   ├── mermaid/               # mermaid.min.js(.gz) + VERSION（12.4.0 固定・gzip 同梱）
+│   └── katex/                 # katex.min.js/.css, fonts/*.woff2, VERSION（0.19.1 固定）
+├── android/                   # Android アプリ（Kotlin + Gradle + WebView + build-android.ps1）
 └── crates/
     ├── qmdv-core/             # OS非依存コア: Markdown AST、GFM/HTML変換、コード行管理、
     │                          #   ディレクトリツリー、ファイル監視、検索、タブ/ウィンドウ状態管理
     ├── qmdv-highlight/        # 遅延ロード対応シンタックスハイライト（syntect）
-    ├── qmdv-math/             # Pure Rust LaTeX 数式パーサ＆レイアウト
-    ├── qmdv-mermaid/          # Pure Rust Mermaid パーサ＆グラフレイアウト
+    ├── qmdv-math/             # Pure Rust LaTeX 数式パーサ＆レイアウト（KaTeX フォールバック）
+    ├── qmdv-mermaid/          # Pure Rust Mermaid パーサ＆グラフレイアウト（mermaid.js フォールバック）
     ├── qmdv-render/           # 仮想スクロール対応レイアウト＆描画（tiny-skia + cosmic-text）
+    ├── qmdv-android/          # Android 用: OS 非依存 HTML レンダラ + JNI ブリッジ（cdylib/rlib）
     └── qmdv-app/              # winit/softbuffer アプリ本体（バイナリ）
 ```
 
 ### 依存関係ルール
 - 依存方向: `qmdv-app` → (`qmdv-render` → `qmdv-core`) の順。上位から下位への逆依存は禁止。
-- `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` は `qmdv-core` を参照してよいが、`qmdv-render` / `qmdv-app` は参照しない。
-- **OS 固有 API の直接呼び出し禁止**。プラットフォーム差分は `winit` 等の標準クレート層に閉じ込める。
+- `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` / `qmdv-android` は `qmdv-core` を参照してよいが、`qmdv-render` / `qmdv-app` は参照しない（`qmdv-android` はアプリ層ではなく JNI 境界のため `qmdv-render` も参照しない）。
+- **OS 固有 API の直接呼び出し禁止**。プラットフォーム差分は `winit` / `wry` / JNI 等の標準クレート・境界層に閉じ込める。
   - **例外**: 性能計測用のプロセス RAM 取得（`qmdv-app/src/bench.rs`、`cfg(windows)` / `cfg(target_os = "linux")` でゲート）のみ直接 OS API を許可する。他のクレート（core/render/math/mermaid/highlight）では引き続き禁止。
-- `qmdv-core` / `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` / `qmdv-render` は**ウィンドウなしでテスト実行可能**にすること（レイアウト・パース・描画ロジックの回帰テストを自動化するため）。
+- `qmdv-core` / `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` / `qmdv-render` / `qmdv-android` は**ウィンドウなしでテスト実行可能**にすること（レイアウト・パース・描画・HTML 生成ロジックの回帰テストを自動化するため）。
 
 ### 性能・メモリ規約
 - 巨大ファイルは常に「可視領域 ± 1 画面分」の仮想化で処理する（全行を常駐させない）。

@@ -15,20 +15,24 @@ data class TocItem(val level: Int, val text: String, val slug: String)
 /**
  * One open document tab.
  *
- * The rendered [html] and [toc] are kept per tab so switching tabs does not
- * re-render the document; [scrollY] restores the reading position and
- * [searchQuery] restores the in-document search.
+ * [html] is a cache of the rendered page: only the most recently used tabs keep
+ * it (see `MainActivity.trimTabHtmlCache`) so opening many documents cannot
+ * grow the heap without bound. When it is `null`, selecting the tab re-renders.
+ * [renderedDark] records which theme the cached HTML was rendered with so a
+ * theme switch/re-enable re-renders the page (syntax colours are baked in).
+ * [scrollY] restores the reading position and [searchQuery] the search.
  */
 class DocTab(
     val id: Long,
     val uri: Uri?,
     val assetName: String?,
     val name: String,
-    var html: String,
+    var html: String?,
     var toc: List<TocItem>,
     var scrollY: Int,
     var searchQuery: String,
-    var renderToken: Int
+    var renderToken: Int,
+    var renderedDark: Boolean
 )
 
 /** One row of the SAF-backed folder tree. */

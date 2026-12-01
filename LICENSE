@@ -1,0 +1,51 @@
+MIT License
+
+Copyright (c) 2026 qmdv contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+Third-party software bundled with qmdv
+===============================================================================
+
+qmdv embeds the following unmodified, version-pinned assets so that Markdown
+previews work completely offline. Both are distributed under the MIT License
+and remain under their original copyright.
+
+1. Mermaid
+   - Version: 12.4.0 (see assets/mermaid/VERSION)
+   - Files: assets/mermaid/mermaid.min.js(.gz)
+   - Source: https://github.com/mermaid-js/mermaid
+   - Copyright (c) 2014-2024 Knut Sveidqvist and Mermaid contributors
+   - License: MIT
+   - The MIT License text above applies to this component as well.
+
+2. KaTeX
+   - Version: 0.19.1 (see assets/katex/VERSION)
+   - Files: assets/katex/katex.min.js(.gz), katex.min.css,
+            katex-inline.css.gz, fonts/*.woff2 (20 files)
+   - Source: https://github.com/KaTeX/KaTeX
+   - Copyright (c) 2013-2024 Khan Academy and KaTeX contributors
+   - License: MIT
+   - The MIT License text above applies to this component as well.
+
+The Rust dependencies of qmdv (for example `pulldown-cmark`, `cosmic-text`,
+`tiny-skia`, `syntect`, `resvg`, `image`, `winit`, `softbuffer`, `wry`, and
+`notify`) are used under their respective licenses; see `Cargo.lock` and the
+crate metadata (`cargo metadata`) for the full dependency set and versions.

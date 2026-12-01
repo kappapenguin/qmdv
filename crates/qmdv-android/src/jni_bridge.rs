@@ -13,15 +13,35 @@ use jni::sys::{jboolean, jstring};
 use jni::JNIEnv;
 
 /// Read a Java string, replacing failures with an empty string.
+///
+/// A failed `get_string` can leave a pending Java exception; it must be cleared
+/// before any further JNI call, otherwise the next call returns immediately
+/// with the exception still pending (and the app sees a `RuntimeException`).
 fn read_string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> String {
-    env.get_string(value).map(String::from).unwrap_or_default()
+    match env.get_string(value) {
+        Ok(string) => String::from(string),
+        Err(_) => {
+            clear_exception(env);
+            String::new()
+        }
+    }
+}
+
+/// Drop a pending Java exception, if any. Never panics.
+fn clear_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
 }
 
 /// Allocate a Java string, returning a null pointer when allocation fails.
 fn new_string(env: &mut JNIEnv<'_>, value: String) -> jstring {
     match env.new_string(value) {
         Ok(string) => string.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => {
+            clear_exception(env);
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -72,5 +92,6 @@ pub extern "system" fn Java_dev_qmdv_app_NativeBridge_version<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    new_string(&mut env, crate::html_render::version().to_owned())
+    let version = catch_unwind(AssertUnwindSafe(crate::html_render::version)).unwrap_or("unknown");
+    new_string(&mut env, version.to_owned())
 }

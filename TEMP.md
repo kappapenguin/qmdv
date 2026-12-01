@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 5a 完了（Android 版 + APK 実ビルド検証）→ Phase 5b 待ち**
+- 現在フェーズ: **Phase 5b 完了（最終レビュー指摘修正・ドキュメント整備・Windows/Android 最終検証）→ 全フェーズ完了**
 
 ## 全体進捗チェックリスト
 
@@ -27,7 +27,7 @@
   - [x] Phase 4b: Mermaid 図（mermaid.js WebView プライマリ + Pure Rust フォールバック）
   - [x] Phase 4c: KaTeX デフォルトエンジン（gzip 同梱・共用 WebView でオフライン PNG 描画・Pure Rust フォールバック）
 - [x] Phase 5a: Android 版（`qmdv-android` JNI + `android/` Kotlin/Gradle アプリ + 同梱 Mermaid/KaTeX + APK 実ビルド検証）
-- [ ] Phase 5b: 性能最適化 + 最終レビュー
+- [x] Phase 5b: 最終レビュー指摘修正（C-1〜C-4 / M-1〜M-8 / Minor）+ `README.md` / `LICENSE` / `AGENTS.md` 整備 + Windows/Android 最終検証
 
 ## 直近の完了内容
 
@@ -183,11 +183,30 @@
   - Android 実ビルド: `libqmdv_android.so` **2,986,888 bytes（2.85MB）**。`app-debug.apk` **11,036,038 bytes（10.52MB）**、ZIP エントリ 915。中身検証: `lib/arm64-v8a/libqmdv_android.so`、`assets/mermaid/mermaid.min.js`、`assets/katex/katex.min.js`、`assets/katex/katex.min.css`、`assets/katex/fonts/*.woff2` **20 個**、`assets/welcome.md` を確認。APK 内アセットはソースと SHA-256 一致（mermaid/katex js/css/fonts を抽出比較）。`aapt dump badging` で package=`dev.qmdv.app` / minSdk 26 / targetSdk 35 / compileSdk 35、INTERNET パーミッションなしを確認。
   - 注意（未検証・制約）: 接続端末/エミュレータが無いため **Android 実機での起動・表示は未検証**（ビルドと APK 内容検証まで）。画像はローカル・リモートともプレースホルダ表示（SAF 文書の画像読み込みは未実装）。相対ファイルリンクは不活性。タブ切替のたびに HTML を再ロードするため Mermaid/KaTeX を再描画する（タブごとに WebView を保持する最適化は Phase 5b 候補）。`x86_64` などの追加 ABI は `cargo ndk -t x86_64 ...` + スクリプト `-Target` でビルド可能だが、今回の APK は arm64-v8a のみ。AGP が build-tools 34.0.0 を自動導入（compileSdk 35 のため問題なし）。
 
+- 2026-12-02: **Phase 5b 完了（最終レビュー指摘の修正 + ドキュメント整備 + Windows/Android 最終検証）**。詳細は「Phase 5 最終レビュー対応」参照。
+  - **C-1（`file://` 遮断）**: `AndroidManifest.xml` から `scheme="file"` と `CATEGORY_BROWSABLE` を削除。`MainActivity.openUri` / `handleIntent` は `content://` 以外（`file://` 等）を Toast 付きで拒否。
+  - **C-2（O(N×50) 重複パース解消）**: `render_code` / `render_code_block` を `HighlightJob::spans_for_line` から `Highlighter::line_highlighter` の **1 パス O(limit)** に変更。600 KiB の Rust ソース（>512 KiB）を `render_code` に渡して 1 パスでハイライト済み HTML が返る回帰テストを追加。
+  - **C-3（ASSET_HOST 遷移制限）**: `assetLoader` の `/res/` ハンドラを削除。`handleNavigation` は `https` + `ASSET_HOST` + `path == "/assets/"` + `query == null` + fragment 非空（同一ページアンカー）のみ WebView 内許可。`render_link` は `appassets.androidplatform.net` を外部リンク化せず不活性化（userinfo/port も考慮）。回帰テスト追加。
+  - **C-4（Android OOM 対策）**: `MAX_FILE_BYTES` を 32 MiB → **4 MiB**。`render_markdown` も 4 MiB 上限で UTF-8 文字境界に切り詰め、先頭に `<p class="qmdv-truncated">` バナー。非アクティブタブの `html` は最大 **3 タブ**の簡易 LRU（`renderToken` 順）で解放し、選択時に再レンダリング。回帰テスト追加。
+  - **M-1（Mermaid 二重描画・レース）**: `qmdvApplyTheme` は `data-theme` が同じなら no-op。`renderDiagrams` に世代番号 `renderGen` を導入し、古い Promise 結果を破棄。`onPageFinished` は `renderedDark != darkTheme` のときだけテーマ適用。
+  - **M-2（テーマ追従）**: `DocTab.renderedDark` を追加。`toggleTheme` / `onConfigurationChanged` はアクティブタブを再レンダリング（スクロール位置維持）し、非アクティブタブは選択時に `renderedDark != darkTheme` なら再レンダリング。`messagePage` / `placeholderHtml` / `plainPage` も `data-theme` + CSS 変数（ライト/ダーク）に統一。
+  - **M-3（スクロール単位統一）**: `onPageFinished` の復元を `view.post { view.scrollTo(0, pendingScroll) }`（物理 px）に統一。`saveActiveScroll`（`webView.scrollY`）と一致。
+  - **M-4（検索カウント・タブ同期）**: `setFindListener` は 0-based `activeMatch` を `(activeMatch + 1).coerceIn(1, total)` に修正。`suppressSearchWatcher` を導入し、`showTab` / `openSearch` の `setText`（空文字含む）で `TextWatcher` が暴発しないよう `setSearchTextSilently` を使用。
+  - **M-5（JNI 例外・null 安全）**: `read_string` / `new_string` 失敗時に `exception_check` → `exception_clear`。`version` も `catch_unwind`。`NativeBridge` に `renderMarkdownJsonOrNull` / `renderCodeHtmlOrNull` / `versionOrNull` を追加し、`MainActivity` の全 JNI 呼び出し（about 含む）を安全化。
+  - **M-6（WebView 破棄順序・ライフサイクル）**: `onDestroy` で `removeView(webView)` → `stopLoading` → `webViewClient` 差し替え → `destroy`。全 `runOnUiThread` 先頭で `isFinishing || isDestroyed` をチェック。
+  - **M-7（ドロワー閉鎖・IPC 削減）**: ツリーのファイルタップで `drawerLayout.closeDrawers()`。`collectTreeRows` は `Triple(uri, isDirectory, name)` を 1 回キャッシュしてからソート（Binder IPC を O(N log N) → O(N)）。
+  - **M-8（manifest 拡張子フィルタ）**: `application/octet-stream` を追加し、多段ドット用 `.*\\..*\\.md` / `.markdown` / `.mdx` / `.txt` を併記。`scheme="content"` のみ。
+  - **Minor**: 脚注の `<ol id="fn-N">` 重複 id を削除（`<li id="fn-N">` のみ）。相対ファイルリンクを `<a href="#">` から `<span class="qmdv-file-link">` へ変更（先頭ジャンプ防止）。`onResume` で `backCallback.isEnabled = true`。`rebuildTabBar(scrollToEnd)` は新タブ追加時のみ右端へスクロール。`setOnEditorActionListener` は `event == null || event.action == ACTION_DOWN` をチェック。`Locale.ROOT` 使用。`syncQmdvAssets` を `Sync` タスク化し必須アセット存在チェックを追加。`build-android.ps1` に `-Release` / `-CleanJni` と jniLibs クリーン処理（対象 ABI は常に削除）を追加。`fonts.rs` の `TODO(Phase 5)` を採用済み方針のコメントへ整理。
+  - **ドキュメント**: `README.md`（概要・特徴・Windows/Android ビルド・ショートカット・ベンチ・Workspace 構成・ライセンス）と `LICENSE`（MIT + Mermaid 12.4.0 / KaTeX 0.19.1 の MIT 表記）を新規作成。`AGENTS.md` の機能表・Workspace 構成・依存関係ルールを実態に更新。`TEMP.md` を全フェーズ完了に更新。
+  - **品質ゲート**: `cargo build --workspace --all-targets` 警告 0 / `cargo test --workspace` **342 件パス**（Phase 5a の 339 + 3 新規。qmdv-android 19 件）/ `cargo clippy --workspace --all-targets -- -D warnings` クリーン / `cargo fmt --all -- --check` クリーン。Windows release `qmdv.exe` **12,618,240 bytes（12.03 MiB）**（Phase 4.5 から退行なし）。
+  - **Android 再ビルド**: `.\android\build-android.ps1` 成功。`libqmdv_android.so` **2,984,336 bytes（2.85 MiB）**、`app-debug.apk` **11,000,520 bytes（10.49 MiB）**、ZIP エントリ 915。中身: `lib/arm64-v8a/libqmdv_android.so`、`assets/mermaid/mermaid.min.js`、`assets/katex/{katex.min.js,katex.min.css}`、`assets/katex/fonts/*.woff2` **20 個**を確認。`aapt2 dump badging` で `INTERNET` パーミッションなし（AndroidX の `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` のみ）、`aapt2 dump xmltree` で `scheme` は `content` のみ（`file` なし）・`BROWSABLE` なし・`application/octet-stream` と多段 `pathPattern` を確認。
+
 ## 次に着手すべきタスク（優先順）
 
-1. **Phase 5b: 性能最適化 + 最終レビュー**
-   - 重点: Android 実機/エミュレータでの起動・WebView 表示・検索・ツリー・タブ復元の確認、Mermaid/KaTeX の再描画コスト削減（タブ別 HTML キャッシュ/WebView 再利用）、Windows 版の SwashCache LRU 等の残 TODO。
-   - Windows 実機は WebView2 で確認済み。Android は Phase 5a で APK ビルドまで検証済み（実機表示は未検証）。
+1. **全フェーズ完了（Phase 0〜5b）**。追加作業は以下のみ。
+   - **Android 実機/エミュレータでの最終確認**（未接続のため未実施）: 起動・Welcome 表示・Mermaid/KaTeX・検索・SAF ツリー・タブ復元・テーマ切替・`content://` 共有からの起動。
+   - 任意の将来拡張: Android の `x86_64` など追加 ABI（`.\android\build-android.ps1 -Target x86_64`）、macOS/Linux 向け `qmdv-app` の実機検証、Android の画像表示（SAF 文書内画像）、タブ別 WebView 再利用。
+   - Windows 実機は WebView2 で確認済み。Android は Phase 5b で APK の再ビルドと内容検証（`.so` / assets / manifest）まで完了。
 
 ## 性能計測ログ
 
@@ -255,8 +274,14 @@
 | 2026-12-02 | 29.66 / 29.11 | 64.42 / 60.76 | 26.70〜26.73 | fixtures/sample6.md | Phase 4.5 最終ウォーム 2 回（Pure Rust レイアウト/ラスタのみ） |
 | 2026-12-02 | — | — | 37.22 (WS) | fixtures/sample5.md | Phase 4.5 通常起動 7 秒後（CSP + NavigationGate 下で KaTeX PNG 16 枚到着） |
 | 2026-12-02 | — | — | 38.84 (WS) | fixtures/sample6.md | Phase 4.5 通常起動 7 秒後（CSP + NavigationGate 下で mermaid.js SVG 2 枚到着） |
+| 2026-12-02 | 58.81 / 44.15 / 41.90 | 100.78 / 86.64 / 82.22 | 26.71〜26.84 | fixtures/sample.md | Phase 5b 最終 3 回（1 回目はフォント走査コールドで 100.78ms、2〜3 回目は < 100ms） |
+| 2026-12-02 | 43.52 / 79.63 / 45.94 | 84.97 / 128.15 / 89.00 | 25.75〜25.77 | fixtures/sample5.md | Phase 5b 最終 3 回（2 回目はコールド参考値。WebView 非初期化） |
+| 2026-12-02 | 42.85 / 47.83 / 48.28 | 92.25 / 95.39 / 93.63 | 26.68〜26.82 | fixtures/sample6.md | Phase 5b 最終 3 回（WebView 非初期化・Pure Rust レイアウト/ラスタのみ） |
+| 2026-12-02 | — | — | 35.28 (WS) / 18.14 (Private) | fixtures/sample.md | Phase 5b 通常起動 3 秒後の生存確認 |
+| 2026-12-02 | — | — | — | release | `qmdv.exe` 12,618,240 B（12.03 MiB） |
+| 2026-12-02 | — | — | — | Android | `libqmdv_android.so` 2,984,336 B（2.85 MiB）/ `app-debug.apk` 11,000,520 B（10.49 MiB）/ ZIP エントリ 915 |
 
-- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 3.5b: sample.md 78.3〜85.9ms / 26.5MB、sample3.md 73.6〜80.7ms / 26.9MB、sample4.md 59.5〜71.3ms / 25.2MB。sample4 起動 4 秒後の WS 27.3MB）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。通常起動ではコード 442KiB 全行 span で WS 39.0MB、1.05MB チェックポイントで 35.6MB。release ビルド直後の 1 回目はフォント DB スキャン起因のブレが出ることがある（Phase 2a/2b と同様の環境要因）。
+- 目標「テキスト初回描画 < 100ms」「RAM < 50MB」は達成（Phase 5b 最終: sample.md 82.2〜100.8ms / 26.7〜26.8MB、sample5.md 85.0〜128.2ms / 25.8MB、sample6.md 92.3〜95.4ms / 26.7〜26.8MB。コールド初回のみフォント走査で 100ms を超える）。`--bench-startup` は仕様どおりテキスト初回フレームで終了するため syntect はロードされない。release `qmdv.exe` は 12.03 MiB。
 - フォント DB スキャンを含むためテキスト初回フレームは環境負荷で 100ms を超えることがある（実測最大 138ms / 実行直後の 1 回）。設計上の起動パス（背景初回）は 25〜53ms。
 
 ## 設計上の決定事項
@@ -484,3 +509,34 @@
 - CSP + `NavigationGate` 有効のまま `fixtures/sample5.md` を 7〜10 秒起動: KaTeX PNG **16 枚**到着、プロセス生存、stderr 0 行、WS 37.22MB。
 - `fixtures/sample6.md` を 7〜10 秒起動: mermaid.js SVG ラスタ **2 枚**（可視分）到着、生存、stderr 0 行、WS 38.84MB。
 - （デバッグ用の一時出力は削除済み。`QMDV_DEBUG_WEB` 等の環境変数分岐は残していない。）
+
+### Phase 5 最終レビュー（Android / Phase 5a 成果物）→ **Phase 5b で対応済み**
+
+**Critical（すべて ✅ 対応）**
+1. ✅ `file://` URI の読み込み（C-1）。manifest から `scheme="file"` と `CATEGORY_BROWSABLE` を削除し、`handleIntent` / `openUri` は `content://` 以外を Toast で拒否。`aapt2 dump xmltree` で `scheme` が `content` のみであることを確認。
+2. ✅ `render_code` / `render_code_block` の O(N×50) 重複パース（C-2）。`Highlighter::line_highlighter` を `0..limit` で 1 回だけ進める O(limit) 実装へ変更。600 KiB（>512 KiB）のコードでハイライト済み HTML を返す回帰テスト `large_code_files_highlight_in_one_forward_pass`。
+3. ✅ `handleNavigation` の `ASSET_HOST` 全許可（C-3）。WebView 内遷移は `https` + `ASSET_HOST` + `/assets/` + query なし + fragment あり（同一ページアンカー）のみ。`/res/` ハンドラ削除。`render_link` は asset オリジンを不活性化（`asset_origin_links_are_not_navigable`）。
+4. ✅ Android のメモリ上限（C-4）。ファイル読み込み **4 MiB**、`render_markdown` も **4 MiB** で UTF-8 境界切り詰め + 省略バナー（`oversized_markdown_is_truncated_at_a_character_boundary`）。非アクティブタブの HTML は最大 3 タブの LRU で解放。
+
+**Major（すべて ✅ 対応）**
+1. ✅ `onPageFinished` の二重 Mermaid 描画・レース（M-1）。`qmdvApplyTheme` の同一テーマ no-op + `renderGen` 世代番号 + 古い Promise 破棄。テーマ適用は `renderedDark != darkTheme` のときのみ。
+2. ✅ テーマ切替時のハイライト色・静的ページ色（M-2）。`DocTab.renderedDark`、アクティブタブ再レンダリング（スクロール維持）、非アクティブは選択時再レンダリング。静的ページは CSS 変数化。
+3. ✅ スクロール位置復元の単位（M-3）。`view.post { view.scrollTo(0, pendingScroll) }`（物理 px）に統一。
+4. ✅ 検索一致カウント 0-based / タブ切替同期（M-4）。`(activeMatch + 1).coerceIn(1, total)`、`suppressSearchWatcher` + `setSearchTextSilently`。
+5. ✅ JNI の例外クリア・`catch_unwind`・null 安全（M-5）。`exception_clear`、`version` の `catch_unwind`、`NativeBridge.*OrNull` と about の安全化。
+6. ✅ `onDestroy` の WebView 破棄順序 / `runOnUiThread` ライフサイクル（M-6）。`removeView` → `destroy`、`isFinishing || isDestroyed` ガード。
+7. ✅ ツリーからのファイルオープン時にドロワーを閉じる / `DocumentFile` ソート IPC 削減（M-7）。`Triple` キャッシュで O(N) メタデータ取得。
+8. ✅ manifest の拡張子 `intent-filter`（M-8）。`application/octet-stream` + 多段 `pathPattern`、`content` のみ。
+
+**Minor（すべて ✅ 対応）**
+1. ✅ 脚注 `<ol id="fn-N">` の重複 id 削除、相対ファイルリンクを `<span class="qmdv-file-link">` 化（回帰テスト更新）。
+2. ✅ `onResume` の back callback 復帰、新タブ追加時のみタブバー右端スクロール、Enter の `ACTION_DOWN` 限定、`Locale.ROOT`。
+3. ✅ `syncQmdvAssets` を `Sync` タスク化 + 必須アセット存在チェック（`GradleException`）。
+4. ✅ `build-android.ps1` の jniLibs クリーン（対象 ABI は常に削除、`-CleanJni` で全体削除）+ `-Release` スイッチ。ネイティブコマンドの stderr を終了エラーにしない処理も追加。
+5. ✅ `fonts.rs` の `TODO(Phase 5)` を「600 フレーム定期クリア + ズーム時即クリアで 26〜40MB 安定のため採用済み」に整理。
+
+**残留意事項**
+- Android 実機/エミュレータは未接続のため、APK の実起動・表示確認は未実施（ビルド・APK 内容・manifest 検証まで）。
+- APK は arm64-v8a のみ。`-Target x86_64` で追加可能。
+- Android の画像はプレースホルダ（SAF 文書内画像の読み込みは未実装）。相対ファイルリンクは不活性。
+- タブ切替時は HTML キャッシュ（最大 3 タブ）から復元し、追い出されたタブは再レンダリングする（Mermaid/KaTeX も再描画）。

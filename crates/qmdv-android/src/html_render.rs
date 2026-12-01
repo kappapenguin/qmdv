@@ -26,7 +26,9 @@ use std::path::Path;
 use qmdv_core::doc::{AlertKind, Align, Block, BlockKind, Document, Inline, ListItem};
 use qmdv_core::lines::LineSource;
 use qmdv_core::links::{classify_link, LinkTarget};
-use qmdv_highlight::{HighlightJob, Highlighter, StyledSpan, MAX_CHECKPOINT_FILE_BYTES, TAB_WIDTH};
+use qmdv_highlight::{
+    Highlighter, LineHighlighter, StyledSpan, MAX_CHECKPOINT_FILE_BYTES, TAB_WIDTH,
+};
 use serde::Serialize;
 
 /// Maximum number of source lines rendered for one document/code page.
@@ -35,6 +37,17 @@ use serde::Serialize;
 /// would freeze the UI. Beyond this limit the head of the file is rendered with
 /// an explicit truncation notice.
 pub const MAX_RENDER_LINES: usize = 20_000;
+
+/// Maximum Markdown source size accepted by [`render_markdown`] (4 MiB).
+///
+/// The parsed AST, the generated HTML and the WebView's DOM all live in the
+/// app heap at the same time, so an unbounded input can OOM a low-memory
+/// device. Larger documents are cut at a UTF-8 character boundary and the page
+/// starts with an explicit truncation banner.
+pub const MAX_MARKDOWN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Origin served by `WebViewAssetLoader` on Android.
+const ASSET_HOST: &str = "appassets.androidplatform.net";
 
 /// Code fences (inside Markdown) larger than this are shown as plain escaped
 /// text instead of being tokenised; the full-file limit is reused because the
@@ -68,6 +81,7 @@ pub fn version() -> &'static str {
 
 /// Render Markdown to a complete HTML page and extract its outline.
 pub fn render_markdown(markdown: &str, dark: bool) -> RenderResult {
+    let (markdown, truncated) = clamp_source(markdown, MAX_MARKDOWN_BYTES);
     let document = Document::parse(markdown);
     let toc = collect_toc(&document);
 
@@ -82,12 +96,33 @@ pub fn render_markdown(markdown: &str, dark: bool) -> RenderResult {
     };
 
     let mut body = String::with_capacity(markdown.len() * 3 / 2 + 256);
+    if truncated {
+        writeln!(
+            body,
+            "<p class=\"qmdv-truncated\">入力が大きすぎるため先頭 {} MiB のみ表示します</p>",
+            MAX_MARKDOWN_BYTES / (1024 * 1024)
+        )
+        .ok();
+    }
     renderer.render_blocks(&document.blocks, &mut body, true);
 
     RenderResult {
         html: page_html(&body, dark, "qmdv-markdown-page"),
         toc,
     }
+}
+
+/// Clamp a source string to at most `max` bytes without splitting a UTF-8
+/// character. Returns the (possibly shortened) slice plus whether it was cut.
+fn clamp_source(source: &str, max: usize) -> (&str, bool) {
+    if source.len() <= max {
+        return (source, false);
+    }
+    let mut end = max;
+    while end > 0 && !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&source[..end], true)
 }
 
 /// Render Markdown as the JSON string consumed by `NativeBridge`.
@@ -105,15 +140,14 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
     let limit = total.min(MAX_RENDER_LINES);
     let bytes = source.len();
 
-    let job = if bytes <= MAX_CHECKPOINT_FILE_BYTES {
+    // One forward pass: the incremental highlighter is driven line by line, so
+    // highlighting `limit` lines costs O(limit) regardless of the file size.
+    // (`HighlightJob::spans_for_line` would re-parse from the nearest
+    // checkpoint for every line, i.e. O(limit x checkpoint interval).)
+    let mut line_highlighter = if bytes <= MAX_CHECKPOINT_FILE_BYTES {
         let highlighter = Highlighter::global();
         let syntax = highlighter.syntax_for_path(Path::new(filename));
-        Some(highlighter.prepare(
-            &lines,
-            syntax,
-            dark,
-            bytes <= qmdv_highlight::MAX_FULL_FILE_BYTES,
-        ))
+        Some(highlighter.line_highlighter(syntax, dark))
     } else {
         None
     };
@@ -133,8 +167,8 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
         body.push_str("<span class=\"code-line\"><span class=\"ln\">");
         write!(body, "{}", index + 1).ok();
         body.push_str("</span><span class=\"lc\">");
-        match &job {
-            Some(job) => push_highlighted_line(&mut body, &lines, job, index),
+        match line_highlighter.as_mut() {
+            Some(highlighter) => push_highlighted_line(&mut body, &lines, highlighter, index),
             None => body.push_str(&escape_html(lines.line(index).unwrap_or(""))),
         }
         body.push_str("</span></span>");
@@ -355,9 +389,8 @@ impl HtmlRenderer {
         if !classes.is_empty() {
             write!(out, " class=\"{classes}\"").ok();
         }
-        if let Some(number) = footnote {
-            write!(out, " id=\"fn-{number}\"").ok();
-        }
+        // The back-reference target lives on the single `<li>` below; an extra
+        // `id` on the `<ol>` would create a duplicate DOM id.
         out.push_str(">\n");
 
         for item in items {
@@ -447,12 +480,12 @@ impl HtmlRenderer {
 
         if text.len() <= MAX_HIGHLIGHTED_CODE_BLOCK_BYTES {
             let syntax = self.highlighter.syntax_for_token(lang);
-            let job = self.highlighter.prepare(&source, syntax, self.dark, true);
+            let mut highlighter = self.highlighter.line_highlighter(syntax, self.dark);
             for index in 0..limit {
                 if index > 0 {
                     out.push('\n');
                 }
-                push_highlighted_line(out, &source, &job, index);
+                push_highlighted_line(out, &source, &mut highlighter, index);
             }
         } else {
             for index in 0..limit {
@@ -560,6 +593,15 @@ impl HtmlRenderer {
                 out.push_str("</a>");
             }
             LinkTarget::External(external) => {
+                // The bundled asset origin is the page's own origin: emitting
+                // it as a real link would let the WebView navigate away from
+                // the rendered document, so it is inert like a blocked link.
+                if is_asset_origin(&external) {
+                    out.push_str("<span class=\"qmdv-link-blocked\">");
+                    self.render_inlines(children, out);
+                    out.push_str("</span>");
+                    return;
+                }
                 write!(
                     out,
                     "<a href=\"{}\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\">",
@@ -572,14 +614,15 @@ impl HtmlRenderer {
             LinkTarget::File(path) => {
                 // SAF documents cannot be navigated to from the WebView, so the
                 // path is only kept as inert metadata for a future in-app open.
+                // A `<span>` (rather than `href="#"`) avoids a jump to the top.
                 write!(
                     out,
-                    "<a href=\"#\" class=\"qmdv-file-link\" data-path=\"{}\">",
+                    "<span class=\"qmdv-file-link\" data-path=\"{}\">",
                     escape_html(&path.to_string_lossy())
                 )
                 .ok();
                 self.render_inlines(children, out);
-                out.push_str("</a>");
+                out.push_str("</span>");
             }
             LinkTarget::None => {
                 out.push_str("<span class=\"qmdv-link-blocked\">");
@@ -639,12 +682,39 @@ fn align_style(align: Align) -> &'static str {
     }
 }
 
+/// Whether an `http(s)` URL points at the local asset origin.
+///
+/// The comparison is deliberately scheme/port/userinfo tolerant: any URL whose
+/// host is [`ASSET_HOST`] must never become a navigable external link.
+fn is_asset_origin(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    host == ASSET_HOST
+}
+
 /// Append one line of a highlight job as escaped, coloured spans.
-fn push_highlighted_line(out: &mut String, source: &LineSource, job: &HighlightJob, index: usize) {
+///
+/// The caller's [`LineHighlighter`] must be advanced in source order: this is
+/// the single forward pass that replaces the per-line checkpoint re-parsing of
+/// `HighlightJob::spans_for_line`.
+fn push_highlighted_line(
+    out: &mut String,
+    source: &LineSource,
+    highlighter: &mut LineHighlighter<'_>,
+    index: usize,
+) {
     let display = source
         .display_line(index, TAB_WIDTH)
         .unwrap_or(std::borrow::Cow::Borrowed(""));
-    let spans = job.spans_for_line(source, index);
+    let spans = highlighter.highlight_line(&display);
     push_spans(out, &display, &spans);
 }
 
@@ -1041,8 +1111,12 @@ const SCRIPT: &str = r#"
   }
 
   var diagramSequence = 0;
+  // Generation counter: a theme switch starts a new pass, and any Promise that
+  // resolves for an older pass is dropped instead of overwriting newer output.
+  var renderGen = 0;
   function renderDiagrams(theme) {
     if (!window.mermaid || diagrams.length === 0) { return; }
+    var gen = ++renderGen;
     try {
       mermaid.initialize({
         startOnLoad: false,
@@ -1056,21 +1130,24 @@ const SCRIPT: &str = r#"
     }
     var index = 0;
     function next() {
-      if (index >= diagrams.length) { return; }
+      if (gen !== renderGen || index >= diagrams.length) { return; }
       var el = diagrams[index++];
       var src = el.getAttribute("data-src") || "";
       var id = "qmdv-mermaid-" + (diagramSequence++);
       try {
         Promise.resolve(mermaid.render(id, src)).then(function (out) {
+          if (gen !== renderGen) { return; }
           el.innerHTML = (typeof out === "string") ? out : ((out && out.svg) || "");
           el.classList.add("qmdv-diagram-ready");
           next();
         }).catch(function () {
+          if (gen !== renderGen) { return; }
           el.textContent = src;
           el.classList.add("qmdv-diagram-error");
           next();
         });
       } catch (error) {
+        if (gen !== renderGen) { return; }
         el.textContent = src;
         next();
       }
@@ -1083,12 +1160,15 @@ const SCRIPT: &str = r#"
   }
 
   window.qmdvApplyTheme = function (dark) {
-    root.setAttribute("data-theme", dark ? "dark" : "light");
+    var theme = dark ? "dark" : "light";
+    if (root.getAttribute("data-theme") === theme) { return; }
+    root.setAttribute("data-theme", theme);
     for (var i = 0; i < diagrams.length; i++) {
       var src = diagrams[i].getAttribute("data-src");
       if (src !== null) {
         diagrams[i].textContent = src;
         diagrams[i].classList.remove("qmdv-diagram-ready");
+        diagrams[i].classList.remove("qmdv-diagram-error");
       }
     }
     renderDiagrams(dark ? "dark" : "default");
@@ -1110,7 +1190,7 @@ const SCRIPT: &str = r#"
 mod tests {
     use super::{
         is_binary_bytes, is_markdown_filename, render_code, render_markdown, render_markdown_json,
-        MAX_RENDER_LINES,
+        MAX_MARKDOWN_BYTES, MAX_RENDER_LINES,
     };
 
     fn html(markdown: &str) -> String {
@@ -1200,6 +1280,9 @@ mod tests {
         assert!(rendered.contains("href=\"#fn-1\""), "{rendered}");
         assert!(rendered.contains("id=\"fnref-1\""), "{rendered}");
         assert!(rendered.contains("id=\"fn-1\""), "{rendered}");
+        // The target id exists exactly once, on the `<li>`, not twice on the
+        // `<ol>` and the item.
+        assert_eq!(rendered.matches("id=\"fn-1\"").count(), 1, "{rendered}");
         assert!(rendered.contains("qmdv-footnote-backref"));
         assert!(rendered.contains("the definition"));
         // The synthetic footnote heading is not part of the outline.
@@ -1273,8 +1356,13 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("rel=\"noopener noreferrer\""));
-        // Relative links are inert (no navigation to the document directory).
-        assert!(rendered.contains("class=\"qmdv-file-link\""), "{rendered}");
+        // Relative links are inert (no navigation to the document directory)
+        // and are `<span>`s, so tapping them cannot jump to the page top.
+        assert!(
+            rendered.contains("<span class=\"qmdv-file-link\""),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("href=\"#\" class=\"qmdv-file-link\""));
         assert!(!rendered.contains("ftp://example.com/x"), "{rendered}");
         // Unknown inline tags are shown as escaped text, never as markup.
         let unknown = html("<custom-tag>hello</custom-tag>\n");
@@ -1327,6 +1415,67 @@ mod tests {
         let escaped = render_code("let s = \"<script>alert(1)</script>\";\n", "x.js", false);
         assert!(escaped.contains("&lt;script&gt;"), "{escaped}");
         assert!(!escaped.contains("<script>alert"), "{escaped}");
+    }
+
+    #[test]
+    fn large_code_files_highlight_in_one_forward_pass() {
+        // > 512 KiB: the old `spans_for_line` path re-parsed from a checkpoint
+        // for every line (O(N x 100)); the forward `LineHighlighter` pass is
+        // O(N) and must still produce coloured spans.
+        let mut source = String::with_capacity(700 * 1024);
+        while source.len() < 600 * 1024 {
+            source.push_str("fn qmdv_large_function() -> usize { return 42; }\n");
+        }
+        assert!(source.len() > qmdv_highlight::MAX_FULL_FILE_BYTES);
+        assert!(source.len() < qmdv_highlight::MAX_CHECKPOINT_FILE_BYTES);
+        let page = render_code(&source, "large.rs", true);
+        assert!(page.contains("qmdv-code-file"), "code page missing");
+        assert!(page.contains("qmdv_large_function"), "content missing");
+        assert!(page.contains("style=\"color:#"), "no highlighted spans");
+        assert!(
+            !page.contains("<p class=\"qmdv-truncated\">"),
+            "unexpected truncation"
+        );
+    }
+
+    #[test]
+    fn oversized_markdown_is_truncated_at_a_character_boundary() {
+        let mut source = String::with_capacity(MAX_MARKDOWN_BYTES + 128 * 1024);
+        source.push_str("# Start\n\n");
+        // Multi-byte characters so the 4 MiB cut has to back off to a boundary.
+        while source.len() < MAX_MARKDOWN_BYTES + 64 * 1024 {
+            source.push_str("日本語の段落です。\n");
+        }
+        let result = render_markdown(&source, false);
+        assert!(
+            result.html.contains("<p class=\"qmdv-truncated\">"),
+            "banner missing"
+        );
+        assert!(result.html.contains("先頭 4 MiB"), "banner text missing");
+        assert!(result.html.len() < MAX_MARKDOWN_BYTES * 3);
+        assert_eq!(result.toc.len(), 1);
+    }
+
+    #[test]
+    fn asset_origin_links_are_not_navigable() {
+        let rendered = html(
+            "[a](https://appassets.androidplatform.net/assets/x.md)\n\n\
+             [b](https://user@appassets.androidplatform.net:443/assets/y)\n\n\
+             [c](https://example.com/)\n",
+        );
+        assert!(
+            !rendered.contains("href=\"https://appassets.androidplatform.net"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("href=\"https://user@appassets"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("qmdv-link-blocked"), "{rendered}");
+        assert!(
+            rendered.contains("href=\"https://example.com/\""),
+            "{rendered}"
+        );
     }
 
     #[test]

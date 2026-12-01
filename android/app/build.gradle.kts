@@ -11,9 +11,24 @@ val repoRoot = rootProject.projectDir.parentFile
 val bundledAssets = repoRoot.resolve("assets")
 val generatedAssets = layout.buildDirectory.dir("generated/qmdvAssets")
 
-val syncQmdvAssets by tasks.registering(Copy::class) {
+// `Sync` (not `Copy`) so files removed from `assets/` cannot linger in the
+// generated tree and end up in the APK.
+val syncQmdvAssets by tasks.registering(Sync::class) {
     group = "qmdv"
     description = "Copies the pinned Mermaid/KaTeX assets next to the app assets."
+    doFirst {
+        val required = listOf(
+            "mermaid/mermaid.min.js",
+            "katex/katex.min.js",
+            "katex/katex.min.css"
+        )
+        val missing = required.filterNot { bundledAssets.resolve(it).isFile }
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "Missing bundled asset(s) under ${bundledAssets}: ${missing.joinToString()}"
+            )
+        }
+    }
     from(bundledAssets.resolve("mermaid")) {
         include("mermaid.min.js")
         into("mermaid")

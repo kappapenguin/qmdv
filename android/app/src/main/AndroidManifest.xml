@@ -28,30 +28,36 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Open Markdown / text documents from other apps. -->
+            <!-- Open Markdown / text documents from other apps. Only SAF
+                 `content://` URIs are accepted; `file://` is rejected here and
+                 again in `MainActivity.openUri`. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
-                <data android:scheme="file" />
                 <data android:mimeType="text/markdown" />
                 <data android:mimeType="text/x-markdown" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
             <!-- File managers often report `application/octet-stream` but keep
-                 the file name: match the Markdown extensions explicitly. -->
+                 the file name: match the Markdown extensions explicitly,
+                 including multi-dot names such as `notes.v2.md`. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="content"
+                    android:host="*"
+                    android:mimeType="application/octet-stream" />
                 <data android:scheme="content" android:host="*" android:pathPattern=".*\\.md" />
                 <data android:scheme="content" android:host="*" android:pathPattern=".*\\.markdown" />
                 <data android:scheme="content" android:host="*" android:pathPattern=".*\\.mdx" />
-                <data android:scheme="file" android:host="*" android:pathPattern=".*\\.md" />
-                <data android:scheme="file" android:host="*" android:pathPattern=".*\\.markdown" />
-                <data android:scheme="file" android:host="*" android:pathPattern=".*\\.txt" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.txt" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.md" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.markdown" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.mdx" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.txt" />
             </intent-filter>
         </activity>
     </application>
