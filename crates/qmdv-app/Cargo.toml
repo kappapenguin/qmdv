@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 qmdv-core.workspace = true
+qmdv-highlight.workspace = true
 qmdv-render.workspace = true
 winit = "0.30"
 softbuffer = "0.4"

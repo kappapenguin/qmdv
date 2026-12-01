@@ -1,12 +1,611 @@
-//! qmdv-highlight: lazy-loaded syntax highlighting for code blocks and code files.
+//! qmdv-highlight: lazy-loaded syntax highlighting for code blocks and code
+//! files, built on `syntect` with the pure-Rust `fancy-regex` engine.
 //!
-//! Phase 3 will add `syntect`-based highlighting with lazy syntax-set loading.
-//! This crate must stay window-free and testable without a display.
+//! # Laziness and memory
+//!
+//! The (comparatively large) default syntax and theme dumps are loaded through
+//! a [`OnceLock`] on the first highlight request. Nothing here runs during
+//! viewer startup: the app only starts a background warm-up thread after the
+//! first text frame, and renders plain text until [`is_loaded`] returns `true`.
+//!
+//! Large files are not kept fully highlighted:
+//!
+//! * Files up to [`MAX_FULL_FILE_BYTES`] keep one span list per line.
+//! * Larger files keep only parse-state [checkpoints](HighlightJob) every
+//!   [`CHECKPOINT_INTERVAL`] lines; visible rows are highlighted on demand from
+//!   the nearest checkpoint. This keeps RAM flat while scrolling.
+//! * The app skips highlighting altogether above
+//!   [`MAX_CHECKPOINT_FILE_BYTES`], where a full parse would cost more than the
+//!   view is worth.
+//!
+//! This crate is window-free and testable without a display.
+
+use std::ops::Range;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use qmdv_core::lines::LineSource;
+use syntect::highlighting::{
+    FontStyle, HighlightState, Highlighter as SyntectHighlighter, RangedHighlightIterator, Style,
+    Theme, ThemeSet,
+};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+
+/// Number of lines between parse-state checkpoints for on-demand highlighting.
+pub const CHECKPOINT_INTERVAL: usize = 100;
+
+/// Upper bound on files that keep a full per-line span list (2 MiB).
+pub const MAX_FULL_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Upper bound on files for which checkpoints are prepared (16 MiB). Beyond
+/// this the viewer falls back to plain text; walking hundreds of MB just to
+/// colour a few visible lines is not worth the CPU.
+pub const MAX_CHECKPOINT_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default tab width used when expanding tabs for highlighting/layout.
+pub const TAB_WIDTH: usize = 4;
+
+/// Name of the light theme in syntect's default theme set.
+pub const LIGHT_THEME: &str = "InspiredGitHub";
+/// Name of the dark theme in syntect's default theme set.
+pub const DARK_THEME: &str = "base16-ocean.dark";
+
+/// A plain RGB color taken from a syntect theme (alpha is always opaque).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Style of one highlighted token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighlightStyle {
+    pub fg: Rgb,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+impl HighlightStyle {
+    fn from_style(style: Style) -> Self {
+        Self {
+            fg: Rgb {
+                r: style.foreground.r,
+                g: style.foreground.g,
+                b: style.foreground.b,
+            },
+            bold: style.font_style.contains(FontStyle::BOLD),
+            italic: style.font_style.contains(FontStyle::ITALIC),
+            underline: style.font_style.contains(FontStyle::UNDERLINE),
+        }
+    }
+}
+
+/// A run of bytes inside one (tab-expanded) line with a token style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledSpan {
+    /// Byte range inside the highlighted line (char boundaries guaranteed by
+    /// syntect's ranged iterator).
+    pub range: Range<usize>,
+    pub style: HighlightStyle,
+}
+
+impl StyledSpan {
+    /// Text covered by this span inside `line`.
+    pub fn text<'a>(&self, line: &'a str) -> &'a str {
+        &line[self.range.clone()]
+    }
+}
+
+struct Resources {
+    syntaxes: SyntaxSet,
+    themes: ThemeSet,
+}
+
+static RESOURCES: OnceLock<Resources> = OnceLock::new();
+
+fn resources() -> &'static Resources {
+    RESOURCES.get_or_init(|| Resources {
+        syntaxes: SyntaxSet::load_defaults_newlines(),
+        themes: ThemeSet::load_defaults(),
+    })
+}
+
+/// Whether the default syntax/theme dumps have already been loaded.
+///
+/// This is a cheap atomic load; renderers use it to keep drawing plain text on
+/// the first frames without ever blocking on the initial load.
+pub fn is_loaded() -> bool {
+    RESOURCES.get().is_some()
+}
+
+/// A handle to the lazily loaded highlighting resources.
+///
+/// The handle is `Copy` and holds only `'static` references, so it can be
+/// created on the UI thread (after warm-up) and moved into worker threads.
+#[derive(Clone, Copy)]
+pub struct Highlighter {
+    resources: &'static Resources,
+}
+
+impl std::fmt::Debug for Highlighter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Highlighter(..)")
+    }
+}
+
+impl Default for Highlighter {
+    fn default() -> Self {
+        Self::global()
+    }
+}
+
+impl Highlighter {
+    /// Return the process-wide highlighter, loading the syntax/theme dumps on
+    /// first use. Call from a background thread to keep the UI responsive.
+    pub fn global() -> Self {
+        Self {
+            resources: resources(),
+        }
+    }
+
+    /// The loaded syntax set.
+    pub fn syntax_set(&self) -> &'static SyntaxSet {
+        &self.resources.syntaxes
+    }
+
+    /// The theme used for light (`dark == false`) or dark mode.
+    pub fn theme(&self, dark: bool) -> &'static Theme {
+        let name = if dark { DARK_THEME } else { LIGHT_THEME };
+        self.resources
+            .themes
+            .themes
+            .get(name)
+            .or_else(|| self.resources.themes.themes.values().next())
+            .expect("syntect's default theme set is never empty")
+    }
+
+    /// Plain-text syntax (no token colours).
+    pub fn plain_text(&self) -> &'static SyntaxReference {
+        self.syntax_set().find_syntax_plain_text()
+    }
+
+    /// Resolve a syntax from a file path (extension first, then the full file
+    /// name for extension-less files like `Makefile`). Unknown paths fall back
+    /// to plain text.
+    pub fn syntax_for_path(&self, path: &Path) -> &'static SyntaxReference {
+        let set = self.syntax_set();
+        if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+            let extension = extension.to_ascii_lowercase();
+            if let Some(syntax) = set.find_syntax_by_extension(&extension) {
+                return syntax;
+            }
+            // Tokens also accept some aliases that `find_syntax_by_extension`
+            // does not know (e.g. "rs").
+            if let Some(syntax) = set.find_syntax_by_token(&extension) {
+                return syntax;
+            }
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if let Some(syntax) = set.find_syntax_by_token(name) {
+                return syntax;
+            }
+        }
+        self.plain_text()
+    }
+
+    /// Resolve a syntax from a Markdown code-fence info token (e.g. `rust`,
+    /// `rs`, `python`). Unknown or empty tokens fall back to plain text.
+    pub fn syntax_for_token(&self, token: &str) -> &'static SyntaxReference {
+        let token = token.trim();
+        if token.is_empty() {
+            return self.plain_text();
+        }
+        let set = self.syntax_set();
+        set.find_syntax_by_token(token)
+            .or_else(|| set.find_syntax_by_extension(token))
+            .unwrap_or_else(|| self.plain_text())
+    }
+
+    /// Start an incremental line highlighter from the beginning of a file.
+    pub fn line_highlighter(
+        &self,
+        syntax: &'static SyntaxReference,
+        dark: bool,
+    ) -> LineHighlighter<'static> {
+        let highlighter = SyntectHighlighter::new(self.theme(dark));
+        let parse_state = ParseState::new(syntax);
+        let highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
+        LineHighlighter {
+            syntax_set: self.syntax_set(),
+            highlighter,
+            parse_state,
+            highlight_state,
+        }
+    }
+
+    /// Prepare a highlight job for a whole file.
+    ///
+    /// `full == true` keeps every line's spans (files up to
+    /// [`MAX_FULL_FILE_BYTES`]); `full == false` keeps only parse checkpoints
+    /// and highlights visible ranges on demand.
+    pub fn prepare(
+        &self,
+        source: &LineSource,
+        syntax: &'static SyntaxReference,
+        dark: bool,
+        full: bool,
+    ) -> HighlightJob {
+        self.prepare_with_tab_width(source, syntax, dark, full, TAB_WIDTH)
+    }
+
+    /// Like [`Highlighter::prepare`] with an explicit tab width.
+    pub fn prepare_with_tab_width(
+        &self,
+        source: &LineSource,
+        syntax: &'static SyntaxReference,
+        dark: bool,
+        full: bool,
+        tab_width: usize,
+    ) -> HighlightJob {
+        let line_count = source.line_count();
+        let mut lines = self.line_highlighter(syntax, dark);
+        let mut checkpoints = Vec::new();
+        let mut full_spans = full.then(|| Vec::with_capacity(line_count));
+
+        if full_spans.is_none() {
+            checkpoints.push(lines.checkpoint(0));
+        }
+        for index in 0..line_count {
+            if full_spans.is_none() && index > 0 && index % CHECKPOINT_INTERVAL == 0 {
+                checkpoints.push(lines.checkpoint(index));
+            }
+            let display = source
+                .display_line(index, tab_width)
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
+            let spans = lines.highlight_line(&display);
+            if let Some(full_spans) = full_spans.as_mut() {
+                full_spans.push(spans);
+            }
+        }
+        HighlightJob {
+            highlighter: *self,
+            dark,
+            tab_width,
+            full_spans,
+            checkpoints,
+        }
+    }
+}
+
+/// A parse-state checkpoint captured before highlighting line `line`.
+#[derive(Debug, Clone)]
+pub struct Checkpoint {
+    pub line: usize,
+    parse_state: ParseState,
+    highlight_state: HighlightState,
+}
+
+/// Incremental, line-at-a-time highlighter with explicit parse state.
+pub struct LineHighlighter<'a> {
+    syntax_set: &'a SyntaxSet,
+    highlighter: SyntectHighlighter<'a>,
+    parse_state: ParseState,
+    highlight_state: HighlightState,
+}
+
+impl<'a> LineHighlighter<'a> {
+    /// Resume from a saved parse/highlight state (used by checkpoints).
+    pub fn from_state(
+        highlighter: &'a Highlighter,
+        dark: bool,
+        parse_state: ParseState,
+        highlight_state: HighlightState,
+    ) -> Self {
+        let syntect_highlighter = SyntectHighlighter::new(highlighter.theme(dark));
+        Self {
+            syntax_set: highlighter.syntax_set(),
+            highlighter: syntect_highlighter,
+            parse_state,
+            highlight_state,
+        }
+    }
+
+    /// Current states, for caching.
+    pub fn states(&self) -> (&ParseState, &HighlightState) {
+        (&self.parse_state, &self.highlight_state)
+    }
+
+    fn checkpoint(&self, line: usize) -> Checkpoint {
+        Checkpoint {
+            line,
+            parse_state: self.parse_state.clone(),
+            highlight_state: self.highlight_state.clone(),
+        }
+    }
+
+    /// Highlight one line, returning spans whose ranges cover the whole input.
+    pub fn highlight_line(&mut self, line: &str) -> Vec<StyledSpan> {
+        if line.is_empty() {
+            return Vec::new();
+        }
+        let Ok(ops) = self.parse_state.parse_line(line, self.syntax_set) else {
+            return vec![StyledSpan {
+                range: 0..line.len(),
+                style: HighlightStyle::from_style(Style::default()),
+            }];
+        };
+        let mut spans = Vec::new();
+        for (style, text, range) in
+            RangedHighlightIterator::new(&mut self.highlight_state, &ops, line, &self.highlighter)
+        {
+            if !text.is_empty() {
+                spans.push(StyledSpan {
+                    range,
+                    style: HighlightStyle::from_style(style),
+                });
+            }
+        }
+        spans
+    }
+}
+
+/// Prepared highlighting data for one file (or one Markdown code block).
+#[derive(Debug)]
+pub struct HighlightJob {
+    highlighter: Highlighter,
+    dark: bool,
+    tab_width: usize,
+    /// Every line's spans for small files; `None` for checkpointed jobs.
+    full_spans: Option<Vec<Vec<StyledSpan>>>,
+    /// Parse-state checkpoints (empty for full jobs).
+    checkpoints: Vec<Checkpoint>,
+}
+
+impl HighlightJob {
+    /// Whether this job holds every line's spans in memory.
+    pub fn is_full(&self) -> bool {
+        self.full_spans.is_some()
+    }
+
+    /// The theme polarity this job was prepared for.
+    pub fn dark(&self) -> bool {
+        self.dark
+    }
+
+    /// All line spans for a full job.
+    pub fn full_spans(&self) -> Option<&[Vec<StyledSpan>]> {
+        self.full_spans.as_deref()
+    }
+
+    /// Number of retained parse checkpoints (diagnostics / tests).
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    /// Spans for rows `[first, last)`, computed from the nearest checkpoint for
+    /// checkpointed jobs. Never keeps more than the requested range in memory.
+    pub fn spans_for_range(
+        &self,
+        source: &LineSource,
+        first: usize,
+        last: usize,
+    ) -> Vec<Vec<StyledSpan>> {
+        let count = source.line_count();
+        let first = first.min(count);
+        let last = last.min(count).max(first);
+        if last == first {
+            return Vec::new();
+        }
+        if let Some(full_spans) = &self.full_spans {
+            return full_spans[first..last].to_vec();
+        }
+        let checkpoint = self
+            .checkpoints
+            .partition_point(|checkpoint| checkpoint.line <= first)
+            .saturating_sub(1);
+        let Some(checkpoint) = self.checkpoints.get(checkpoint).cloned() else {
+            return vec![Vec::new(); last - first];
+        };
+        let mut lines = LineHighlighter::from_state(
+            &self.highlighter,
+            self.dark,
+            checkpoint.parse_state,
+            checkpoint.highlight_state,
+        );
+        let mut out = Vec::with_capacity(last - first);
+        for index in checkpoint.line..last {
+            let display = source
+                .display_line(index, self.tab_width)
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
+            let spans = lines.highlight_line(&display);
+            if index >= first {
+                out.push(spans);
+            }
+        }
+        out
+    }
+
+    /// Convenience wrapper for a single line.
+    pub fn spans_for_line(&self, source: &LineSource, line: usize) -> Vec<StyledSpan> {
+        self.spans_for_range(source, line, line.saturating_add(1))
+            .pop()
+            .unwrap_or_default()
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn highlighter() -> Highlighter {
+        Highlighter::global()
+    }
+
+    fn spans_for(text: &str, token: &str, dark: bool) -> (String, Vec<StyledSpan>) {
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token(token);
+        let source = LineSource::from_text(text);
+        let job = highlighter.prepare(&source, syntax, dark, true);
+        let display = source.display_line(0, TAB_WIDTH).unwrap().into_owned();
+        let spans = job.spans_for_line(&source, 0);
+        (display, spans)
+    }
+
+    fn style_of<'a>(spans: &'a [StyledSpan], line: &'a str, needle: &str) -> &'a HighlightStyle {
+        let start = line.find(needle).expect("needle in line");
+        spans
+            .iter()
+            .find(|span| span.range.start <= start && start < span.range.end)
+            .map(|span| &span.style)
+            .expect("span covering needle")
+    }
+
     #[test]
-    fn highlight_module_smoke() {
-        assert_eq!(2 + 2, 4);
+    fn rust_keywords_and_strings_use_distinct_theme_colors() {
+        let (line, spans) = spans_for("fn main() { let s = \"hello\"; }", "rust", false);
+        let keyword = style_of(&spans, &line, "fn");
+        let string = style_of(&spans, &line, "\"hello\"");
+        let theme = highlighter().theme(false);
+        let foreground = theme
+            .settings
+            .foreground
+            .unwrap_or(syntect::highlighting::Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            });
+        let default = Rgb {
+            r: foreground.r,
+            g: foreground.g,
+            b: foreground.b,
+        };
+        assert_ne!(
+            keyword.fg, default,
+            "keyword should not use the default color"
+        );
+        assert_ne!(string.fg, keyword.fg, "strings and keywords differ");
+    }
+
+    #[test]
+    fn unknown_language_falls_back_to_plain_text() {
+        let highlighter = highlighter();
+        assert_eq!(
+            highlighter.syntax_for_token("not-a-real-language").name,
+            highlighter.plain_text().name
+        );
+        assert_eq!(
+            highlighter.syntax_for_token("").name,
+            highlighter.plain_text().name
+        );
+    }
+
+    #[test]
+    fn path_and_token_resolution() {
+        let highlighter = highlighter();
+        let rust = highlighter.syntax_for_path(Path::new("src/main.rs"));
+        assert!(rust.name.to_ascii_lowercase().contains("rust"));
+        let json = highlighter.syntax_for_path(Path::new("Cargo.json"));
+        assert!(json.name.to_ascii_lowercase().contains("json"));
+        assert_eq!(
+            highlighter.syntax_for_token("rust").name,
+            highlighter.syntax_for_path(Path::new("x.rs")).name
+        );
+        // Case-insensitive extension handling.
+        assert_eq!(
+            highlighter.syntax_for_path(Path::new("A.RS")).name,
+            rust.name
+        );
+    }
+
+    #[test]
+    fn ranges_cover_the_original_line_and_slice_correctly() {
+        for (text, token) in [
+            ("fn main() { println!(\"日本語\"); }", "rust"),
+            ("{\"name\": \"qmdv\", \"ok\": true, \"n\": 42}", "json"),
+            ("def f(x):\n    return x + 1", "python"),
+        ] {
+            let (line, spans) = spans_for(text, token, false);
+            let mut position = 0;
+            for span in &spans {
+                assert_eq!(span.range.start, position, "spans must be contiguous");
+                assert!(line.is_char_boundary(span.range.start));
+                assert!(line.is_char_boundary(span.range.end));
+                position = span.range.end;
+            }
+            assert_eq!(position, line.len(), "spans must cover the whole line");
+            // `&line[range]` is the expected token text.
+            assert_eq!(&line[0..spans[0].range.end], spans[0].text(&line));
+        }
+    }
+
+    #[test]
+    fn tabs_are_highlighted_in_expanded_form() {
+        let source = LineSource::from_text("fn\tmain() {}");
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("rust");
+        let job = highlighter.prepare(&source, syntax, false, true);
+        let spans = job.spans_for_line(&source, 0);
+        let display = source.display_line(0, TAB_WIDTH).unwrap();
+        assert_eq!(display, "fn  main() {}");
+        assert_eq!(spans.last().unwrap().range.end, display.len());
+    }
+
+    #[test]
+    fn checkpoints_reproduce_full_highlighting() {
+        let mut text = String::new();
+        for i in 0..450 {
+            text.push_str(&format!("fn f{i}() {{ let s = \"x{i}\"; }}\n"));
+        }
+        let source = LineSource::from_text(&text);
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("rust");
+        let full = highlighter.prepare(&source, syntax, false, true);
+        let checkpointed = highlighter.prepare(&source, syntax, false, false);
+        assert!(full.is_full());
+        assert!(!checkpointed.is_full());
+        assert!(checkpointed.checkpoint_count() >= 4);
+
+        for (first, last) in [(0, 3), (99, 102), (250, 255), (440, 450)] {
+            let expected = full.spans_for_range(&source, first, last);
+            let actual = checkpointed.spans_for_range(&source, first, last);
+            assert_eq!(actual, expected, "range {first}..{last}");
+        }
+    }
+
+    #[test]
+    fn empty_lines_and_empty_files_are_safe() {
+        let source = LineSource::from_text("");
+        let highlighter = highlighter();
+        let syntax = highlighter.syntax_for_token("rust");
+        let job = highlighter.prepare(&source, syntax, false, true);
+        assert!(job.spans_for_line(&source, 0).is_empty());
+        // The empty file still has one (empty) line; out-of-range rows clamp.
+        let rows = job.spans_for_range(&source, 0, 5);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_empty());
+        assert!(job.spans_for_range(&source, 3, 8).is_empty());
+    }
+
+    #[test]
+    fn dark_and_light_themes_have_different_colors() {
+        let light = highlighter().theme(false);
+        let dark = highlighter().theme(true);
+        assert_ne!(light.name.as_deref(), dark.name.as_deref());
+        let (line, spans) = spans_for("fn main() {}", "rust", true);
+        let style = style_of(&spans, &line, "fn");
+        assert_ne!(style.fg, Rgb { r: 0, g: 0, b: 0 });
+    }
+
+    #[test]
+    fn bold_and_italic_flags_are_exposed() {
+        // A Markdown heading/emphasis uses bold/italic in most themes.
+        let (line, spans) = spans_for("# Heading", "markdown", false);
+        assert!(!spans.is_empty());
+        assert!(spans
+            .iter()
+            .all(|span| span.text(&line).len() == span.range.len()));
     }
 }

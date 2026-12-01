@@ -8,6 +8,7 @@
 //! system (and its rasterization cache) is shared by every window/tab, so
 //! multi-window support in Phase 2 does not multiply memory usage.
 
+pub mod code;
 mod draw;
 mod fonts;
 mod layout;
@@ -18,16 +19,19 @@ pub mod tabs;
 mod theme;
 mod ui;
 
+pub use crate::code::{CodeView, TAB_WIDTH};
 pub use crate::draw::{draw, Rect, Viewport};
 pub use crate::fonts::Fonts;
 pub use crate::layout::{
-    content_height, layout_lines, Fragment, Glyph, HeightCache, LayoutKey, LeftBar, Line, Marker,
-    TextStyle,
+    content_height, layout_lines, CodeBlockStyles, Fragment, Glyph, HeightCache, LayoutKey,
+    LeftBar, Line, Marker, TextStyle,
 };
 pub use crate::selection::{CurrentMatch, Highlights, Selection, TextPos};
 pub use crate::theme::{Color, Theme};
 
 use qmdv_core::doc::Document;
+use qmdv_core::lines::LineSource;
+use qmdv_highlight::HighlightJob;
 use tiny_skia::Pixmap;
 
 /// One frame's input: the document slice, viewport metrics and target pixmap.
@@ -42,6 +46,31 @@ pub struct Frame<'a> {
     pub theme: &'a Theme,
 }
 
+/// One frame's input for the code viewer.
+pub struct CodeFrame<'a> {
+    pub source: &'a LineSource,
+    /// Prepared highlighting (plain text when `None`, e.g. before the
+    /// background highlighter finishes loading).
+    pub job: Option<&'a HighlightJob>,
+    pub wrap: bool,
+    pub h_scroll: f32,
+    pub scroll_y: f32,
+    /// Viewport width in logical pixels (including the gutter).
+    pub width: f32,
+    pub height: f32,
+    pub pixmap: &'a mut Pixmap,
+    pub theme: &'a Theme,
+}
+
+/// Metrics returned from one code render pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodeRenderResult {
+    pub total_height: f32,
+    pub gutter_width: f32,
+    pub line_count: usize,
+    pub max_h_scroll: f32,
+}
+
 /// A snapshot of the most recently laid-out lines, used for mouse hit testing
 /// and selection text extraction between frames.
 #[derive(Debug, Clone)]
@@ -51,6 +80,9 @@ pub struct LayoutSnapshot {
     pub origin: (f32, f32),
     /// Document Y coordinate shown at `origin.1`.
     pub scroll_y: f32,
+    /// For code views, device X of the gutter's right edge. Points left of it
+    /// are line numbers and cannot start a selection.
+    pub gutter_right: Option<f32>,
 }
 
 /// A stateful renderer that caches measured block heights across frames so
@@ -63,6 +95,12 @@ pub struct LayoutSnapshot {
 pub struct Renderer {
     heights: HeightCache,
     snapshot: Option<LayoutSnapshot>,
+    code_styles: CodeBlockStyles,
+    code_metrics: code::CodeMetrics,
+    /// Wrap / horizontal scroll state for code tabs (one renderer per tab).
+    code_view: CodeView,
+    /// Longest line width seen by the last code layout, for clamping.
+    code_max_h_scroll: f32,
 }
 
 impl Renderer {
@@ -70,6 +108,10 @@ impl Renderer {
         Self {
             heights: HeightCache::new(),
             snapshot: None,
+            code_styles: CodeBlockStyles::default(),
+            code_metrics: code::CodeMetrics::default(),
+            code_view: CodeView::default(),
+            code_max_h_scroll: 0.0,
         }
     }
 
@@ -78,6 +120,10 @@ impl Renderer {
     pub fn reset(&mut self) {
         self.heights.clear();
         self.snapshot = None;
+        self.code_styles.clear();
+        self.code_metrics.clear();
+        self.code_view.h_scroll = 0.0;
+        self.code_max_h_scroll = 0.0;
     }
 
     /// Drop only the laid-out line snapshot (selection/hit-test data) while
@@ -93,8 +139,14 @@ impl Renderer {
     }
 
     /// Caret position for a device-space point.
+    ///
+    /// Clicks on a code view's line-number gutter return `None`: the gutter is
+    /// not selectable or searchable.
     pub fn position_at(&self, x: f32, y: f32) -> Option<TextPos> {
         let snapshot = self.snapshot.as_ref()?;
+        if snapshot.gutter_right.is_some_and(|right| x < right) {
+            return None;
+        }
         let doc_x = x - snapshot.origin.0;
         let doc_y = y - snapshot.origin.1 + snapshot.scroll_y;
         selection::hit_test(&snapshot.lines, doc_x, doc_y)
@@ -192,8 +244,15 @@ impl Renderer {
             theme.background.a,
         ));
         let y_range = scroll_y..(scroll_y + height);
-        let output =
-            layout::layout_with_heights(fonts, doc, &mut self.heights, y_range, width, theme);
+        let output = layout::layout_with_heights(
+            fonts,
+            doc,
+            &mut self.heights,
+            &mut self.code_styles,
+            y_range,
+            width,
+            theme,
+        );
         let mut view = Viewport::new(width, height, scroll_y).with_origin(origin.0, origin.1);
         if let Some(rect) = clip {
             view = view.with_clip(rect);
@@ -203,10 +262,154 @@ impl Renderer {
             lines: output.lines,
             origin,
             scroll_y,
+            gutter_right: None,
         });
         self.heights
             .total_height(doc, width, theme)
             .max(output.total)
+    }
+
+    /// Lay out and draw a code file.
+    ///
+    /// The whole pixmap is cleared to the theme background first (like
+    /// [`Renderer::render`]); the caller draws window chrome afterwards.
+    pub fn render_code(
+        &mut self,
+        fonts: &mut Fonts,
+        frame: CodeFrame<'_>,
+        origin: (f32, f32),
+        clip: Option<Rect>,
+        highlights: &Highlights<'_>,
+    ) -> CodeRenderResult {
+        let CodeFrame {
+            source,
+            job,
+            wrap,
+            h_scroll,
+            scroll_y,
+            width,
+            height,
+            pixmap,
+            theme,
+        } = frame;
+        pixmap.fill(tiny_skia::Color::from_rgba8(
+            theme.background.r,
+            theme.background.g,
+            theme.background.b,
+            theme.background.a,
+        ));
+
+        self.set_code_wrap(wrap);
+        let output = code::layout_code(
+            fonts,
+            source,
+            job,
+            self.code_view,
+            &mut self.code_metrics,
+            scroll_y..(scroll_y + height),
+            width,
+            theme,
+        );
+        self.code_max_h_scroll = output.max_h_scroll;
+        let h_scroll = h_scroll.clamp(0.0, output.max_h_scroll);
+        self.code_view.h_scroll = h_scroll;
+
+        let content_clip = clip.unwrap_or(Rect::new(0.0, 0.0, width, height));
+        let line_height = theme.line_height_for(theme.base_font_size);
+        code::draw_code_gutter(
+            fonts,
+            pixmap,
+            &output.gutter,
+            theme,
+            theme.base_font_size,
+            output.gutter_width,
+            origin,
+            scroll_y,
+            content_clip,
+            line_height,
+        );
+
+        let text_clip = code::clip_for_gutter(content_clip, output.gutter_width);
+        let view = code::code_viewport(
+            width,
+            height,
+            scroll_y,
+            origin,
+            output.gutter_width,
+            h_scroll,
+            text_clip,
+        );
+        draw(fonts, &output.lines, pixmap, theme, &view, highlights);
+
+        self.snapshot = Some(LayoutSnapshot {
+            lines: output.lines,
+            origin: (origin.0 + output.gutter_width - h_scroll, origin.1),
+            scroll_y,
+            gutter_right: Some(origin.0 + output.gutter_width),
+        });
+
+        CodeRenderResult {
+            total_height: output.total,
+            gutter_width: output.gutter_width,
+            line_count: source.line_count(),
+            max_h_scroll: output.max_h_scroll,
+        }
+    }
+
+    /// Wrap width changes only; keeps the horizontal offset for wrap-off views.
+    pub fn set_code_wrap(&mut self, wrap: bool) {
+        if self.code_view.wrap == wrap {
+            return;
+        }
+        self.code_view.wrap = wrap;
+        self.code_view.h_scroll = 0.0;
+        self.code_metrics.clear();
+    }
+
+    /// Current horizontal scroll offset of the code view.
+    pub fn code_h_scroll(&self) -> f32 {
+        self.code_view.h_scroll
+    }
+
+    /// Largest horizontal scroll offset from the last code layout.
+    pub fn code_max_h_scroll(&self) -> f32 {
+        self.code_max_h_scroll
+    }
+
+    /// Scroll the code view horizontally (only effective while wrapping is
+    /// off). The offset is clamped to the last measured line width.
+    pub fn scroll_code_horizontal(&mut self, dx: f32) {
+        if self.code_view.wrap || !dx.is_finite() {
+            return;
+        }
+        self.code_view.h_scroll = (self.code_view.h_scroll + dx).clamp(0.0, self.code_max_h_scroll);
+    }
+
+    /// Total height of a code source at `width` (measured rows where known,
+    /// estimated otherwise). Used for scroll clamping before the next frame.
+    pub fn code_total_height(
+        &mut self,
+        source: &LineSource,
+        width: f32,
+        theme: &Theme,
+        wrap: bool,
+    ) -> f32 {
+        let gutter = code::gutter_width(source.line_count(), theme.base_font_size);
+        let text_width = code::text_width(width, gutter);
+        self.code_metrics.prepare(source, text_width, theme, wrap);
+        self.code_metrics.total()
+    }
+
+    /// Document Y of a logical code line, for scrolling search hits into view.
+    pub fn code_line_top(&self, line: usize) -> Option<f32> {
+        self.code_metrics
+            .is_prepared()
+            .then(|| self.code_metrics.top_of(line))
+    }
+
+    /// Drop only the code block highlighting cache (theme change).
+    pub fn clear_code_block_styles(&mut self) {
+        self.code_styles.clear();
     }
 }
 

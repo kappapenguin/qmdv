@@ -45,6 +45,8 @@ pub struct Theme {
     pub link: Color,
     pub code_text: Color,
     pub code_bg: Color,
+    /// Muted line numbers in the code view gutter.
+    pub code_line_number: Color,
     pub quote_text: Color,
     pub quote_bar: Color,
     pub rule: Color,
@@ -90,6 +92,8 @@ pub struct Theme {
     pub block_gap: f32,
     /// Horizontal margin around the content.
     pub margin: f32,
+    /// Whether this is the dark theme (selects the syntect token palette).
+    pub dark: bool,
 }
 
 impl Default for Theme {
@@ -108,6 +112,7 @@ impl Theme {
             link: Color::rgb(0x09, 0x69, 0xda),
             code_text: Color::rgb(0x24, 0x29, 0x2f),
             code_bg: Color::rgb(0xf6, 0xf8, 0xfa),
+            code_line_number: Color::rgb(0x8c, 0x95, 0x9f),
             quote_text: Color::rgb(0x57, 0x60, 0x6a),
             quote_bar: Color::rgb(0xd0, 0xd7, 0xde),
             rule: Color::rgb(0xd0, 0xd7, 0xde),
@@ -138,6 +143,7 @@ impl Theme {
             heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
             block_gap: 8.0,
             margin: 24.0,
+            dark: false,
         }
     }
 
@@ -150,6 +156,7 @@ impl Theme {
             link: Color::rgb(0x2f, 0x81, 0xf7),
             code_text: Color::rgb(0xe6, 0xed, 0xf3),
             code_bg: Color::rgb(0x16, 0x1b, 0x22),
+            code_line_number: Color::rgb(0x6e, 0x76, 0x81),
             quote_text: Color::rgb(0x8b, 0x94, 0x9e),
             quote_bar: Color::rgb(0x3d, 0x44, 0x4d),
             rule: Color::rgb(0x30, 0x36, 0x3d),
@@ -180,6 +187,7 @@ impl Theme {
             heading_scale: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85],
             block_gap: 8.0,
             margin: 24.0,
+            dark: true,
         }
     }
 

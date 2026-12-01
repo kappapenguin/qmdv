@@ -4,12 +4,40 @@
 //! offsets. It is intended for huge files: only the requested line range is
 //! copied out, and no per-line `String` allocations are made up front.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// UTF-8 BOM (byte order mark) that may prefix a file.
 const BOM: &str = "\u{feff}";
 /// The same BOM as raw bytes (cheaper to strip before decoding).
 const BOM_BYTES: &[u8] = b"\xEF\xBB\xBF";
+
+/// Expand tab characters to spaces using `tab_width`-column tab stops.
+///
+/// The common case (no tabs) borrows the input without allocating. Column
+/// counting follows the same approximation as the layout estimates: ASCII is
+/// one column wide and everything else (CJK, emoji) is two.
+pub fn expand_tabs(text: &str, tab_width: usize) -> Cow<'_, str> {
+    if !text.contains('\t') {
+        return Cow::Borrowed(text);
+    }
+    let tab_width = tab_width.max(1);
+    let mut out = String::with_capacity(text.len() + tab_width);
+    let mut column = 0usize;
+    for ch in text.chars() {
+        if ch == '\t' {
+            let spaces = tab_width - (column % tab_width);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            column += spaces;
+        } else {
+            out.push(ch);
+            column += if ch.is_ascii() { 1 } else { 2 };
+        }
+    }
+    Cow::Owned(out)
+}
 
 /// A UTF-8 text blob with a precomputed line index.
 ///
@@ -141,6 +169,14 @@ impl LineSource {
         let offset = offset.min(self.text.len());
         self.line_starts.partition_point(|&s| s <= offset)
     }
+
+    /// The 0-based line `index` with tabs expanded at `tab_width` columns.
+    ///
+    /// Code layout and syntax highlighting both work on this display form so
+    /// byte offsets stay consistent between shaped glyphs and token spans.
+    pub fn display_line(&self, index: usize, tab_width: usize) -> Option<Cow<'_, str>> {
+        self.line(index).map(|line| expand_tabs(line, tab_width))
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +274,21 @@ mod tests {
         assert_eq!(ls.lines(0, 3), Some("aa\nbb\ncc"));
         assert_eq!(ls.lines(0, 0), None);
         assert_eq!(ls.lines(2, 4), None);
+    }
+
+    #[test]
+    fn expand_tabs_uses_four_column_stops() {
+        use super::expand_tabs;
+        assert_eq!(expand_tabs("no tabs", 4), "no tabs");
+        assert_eq!(expand_tabs("\tx", 4), "    x");
+        assert_eq!(expand_tabs("a\tb", 4), "a   b");
+        assert_eq!(expand_tabs("ab\tc", 4), "ab  c");
+        assert_eq!(expand_tabs("abcd\te", 4), "abcd    e");
+        assert_eq!(expand_tabs("\t\t", 4), "        ");
+        assert_eq!(expand_tabs("日本\tx", 4), "日本    x");
+        let ls = LineSource::from_text("a\tb\nc");
+        assert_eq!(ls.display_line(0, 4).as_deref(), Some("a   b"));
+        assert_eq!(ls.display_line(1, 4).as_deref(), Some("c"));
     }
 
     #[test]

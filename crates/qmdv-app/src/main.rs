@@ -15,12 +15,15 @@ use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use qmdv_core::lines::LineSource;
 use qmdv_core::search::{text_index, SearchState, TextIndex};
-use qmdv_core::tabs::{TabId, TabSet};
+use qmdv_core::tabs::{TabId, TabKind, TabSet};
 use qmdv_core::tree::TreeState;
+use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_FULL_FILE_BYTES};
 use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
 use qmdv_render::sidebar::{draw_sidebar, SidebarStyle};
 use qmdv_render::tabs::{draw_tab_bar, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
-use qmdv_render::{fill_area, Fonts, Frame, Highlights, Rect, Renderer, Selection, Theme};
+use qmdv_render::{
+    fill_area, CodeFrame, Fonts, Frame, Highlights, Rect, Renderer, Selection, Theme, TAB_WIDTH,
+};
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
@@ -29,7 +32,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Theme as WindowTheme, Window, WindowId};
 
-const USAGE: &str = "usage: qmdv <file.md> [--bench-startup <file.md>]";
+const USAGE: &str = "usage: qmdv <file> [--bench-startup <file>]";
 const INITIAL_WIDTH: f64 = 1000.0;
 const INITIAL_HEIGHT: f64 = 800.0;
 const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
@@ -42,10 +45,24 @@ const ZOOM_STEP: f32 = 0.1;
 /// Coalesce a burst of watcher events for the same file.
 const RELOAD_DEBOUNCE_MS: u64 = 80;
 
-/// Events delivered from background threads (file watcher) to the UI thread.
+/// A prepared highlight job coming back from a worker thread.
+#[derive(Debug)]
+struct HighlightReady {
+    window: WindowId,
+    tab: TabId,
+    path: Option<PathBuf>,
+    content_hash: u64,
+    job: Arc<HighlightJob>,
+}
+
+/// Events delivered from background threads to the UI thread.
 #[derive(Debug)]
 enum UserEvent {
     FileChanged(PathBuf),
+    /// The syntax/theme dumps finished loading; plain text can be recoloured.
+    HighlighterReady,
+    /// A code file's highlight job (full or checkpointed) is ready.
+    HighlightReady(HighlightReady),
 }
 
 fn main() {
@@ -206,13 +223,12 @@ struct SearchUi {
 }
 
 impl SearchUi {
-    /// Rebuild the searchable text for `document`, keeping the current query.
-    fn refresh(&mut self, document: Option<&qmdv_core::doc::Document>) {
-        match document {
-            Some(document) => {
+    /// Replace the searchable text, keeping the current query.
+    fn refresh_index(&mut self, index: Option<TextIndex>) {
+        match index {
+            Some(index) => {
                 // The folded copy and its offset map are built once here, not
                 // on every keystroke or rendered frame.
-                let index = text_index(document);
                 self.state.reindex(&index);
                 self.index = Some(index);
             }
@@ -221,6 +237,12 @@ impl SearchUi {
                 self.state.clear();
             }
         }
+    }
+
+    /// Rebuild the searchable text for a Markdown `document` (tests).
+    #[cfg(test)]
+    fn refresh(&mut self, document: Option<&qmdv_core::doc::Document>) {
+        self.refresh_index(document.map(text_index));
     }
 
     /// Rebuild the index lazily if it was released. Returns whether indices
@@ -330,6 +352,8 @@ struct WindowState {
     tabs: TabSet,
     /// Layout caches keyed by stable tab id (removed when a tab closes).
     renderers: HashMap<TabId, Renderer>,
+    /// Prepared syntax highlighting for code tabs (background jobs).
+    code_highlights: HashMap<TabId, Arc<HighlightJob>>,
     theme: Theme,
     dark: bool,
     /// The user toggled the theme manually; stop following the OS theme.
@@ -399,6 +423,7 @@ impl WindowState {
             surface,
             tabs,
             renderers,
+            code_highlights: HashMap::new(),
             theme,
             dark,
             manual_theme: false,
@@ -536,9 +561,18 @@ impl WindowState {
         let Some(tab) = self.tabs.tab(id) else {
             return 0.0;
         };
-        let height = match self.renderers.get_mut(&id) {
-            Some(renderer) => renderer.total_height(&tab.document, width, &self.theme),
-            None => 0.0,
+        let height = if tab.kind == TabKind::Code {
+            match (tab.code.as_ref(), self.renderers.get_mut(&id)) {
+                (Some(code), Some(renderer)) => {
+                    renderer.code_total_height(code, width, &self.theme, tab.wrap)
+                }
+                _ => 0.0,
+            }
+        } else {
+            match self.renderers.get_mut(&id) {
+                Some(renderer) => renderer.total_height(&tab.document, width, &self.theme),
+                None => 0.0,
+            }
         };
         (height - self.content_size().1).max(0.0)
     }
@@ -595,8 +629,7 @@ impl WindowState {
         // only the query and rebuilds lazily when F3 is pressed.
         self.search.invalidate();
         if self.search.open {
-            let document = self.tabs.active().map(|tab| &tab.document);
-            self.search.refresh(document);
+            self.refresh_search();
         }
         self.release_inactive_snapshots();
         self.clamp_scroll();
@@ -621,21 +654,34 @@ impl WindowState {
         let Some(tab) = self.tabs.tab(id) else {
             return 0.0;
         };
-        self.renderers
-            .get_mut(&id)
-            .map(|renderer| renderer.total_height(&tab.document, width, &self.theme))
-            .unwrap_or(0.0)
+        let Some(renderer) = self.renderers.get_mut(&id) else {
+            return 0.0;
+        };
+        if tab.kind == TabKind::Code {
+            tab.code
+                .as_ref()
+                .map(|code| renderer.code_total_height(code, width, &self.theme, tab.wrap))
+                .unwrap_or(0.0)
+        } else {
+            renderer.total_height(&tab.document, width, &self.theme)
+        }
     }
 
     fn apply_theme(&mut self) {
         let mut theme = Theme::for_dark(self.dark);
         theme.base_font_size *= self.zoom;
+        let dark_changed = self.theme.dark != theme.dark;
         self.theme = theme;
         self.tab_style = TabBarStyle::from_theme(&theme);
         self.sidebar_style = SidebarStyle::from_theme(&theme);
         self.search_style = SearchBarStyle::from_theme(&theme);
         for renderer in self.renderers.values_mut() {
             renderer.reset();
+        }
+        // Token colors are theme-specific; only a light/dark switch discards
+        // highlight jobs (zoom keeps them, only the glyph size changes).
+        if dark_changed {
+            self.code_highlights.clear();
         }
         self.clear_selection();
         self.clamp_scroll();
@@ -699,16 +745,82 @@ impl WindowState {
     // Search
     // ------------------------------------------------------------------
 
+    /// Build a searchable text index for the active tab.
+    ///
+    /// Markdown tabs use the document projection; code tabs search their raw
+    /// line text so the code viewer is searchable too.
+    fn search_index(&self) -> Option<TextIndex> {
+        let tab = self.tabs.active()?;
+        match tab.kind {
+            TabKind::Code => tab
+                .code
+                .as_ref()
+                .map(|code| TextIndex::from_text(code.text())),
+            _ => Some(text_index(&tab.document)),
+        }
+    }
+
     fn refresh_search(&mut self) {
-        let document = self.tabs.active().map(|tab| &tab.document);
-        self.search.refresh(document);
+        let index = self.search_index();
+        self.search.refresh_index(index);
     }
 
     /// Build the active tab's search index if it was released (F3 after tab
     /// switch / after the bar was closed).
     fn ensure_search_index(&mut self) {
-        let document = self.tabs.active().map(|tab| &tab.document);
-        self.search.ensure_index(document);
+        if self.search.index.is_some() {
+            return;
+        }
+        let is_code = self
+            .tabs
+            .active()
+            .is_some_and(|tab| tab.kind == TabKind::Code);
+        if is_code {
+            let index = self.search_index();
+            self.search.refresh_index(index);
+        } else {
+            let document = self.tabs.active().map(|tab| &tab.document);
+            self.search.ensure_index(document);
+        }
+    }
+
+    /// Toggle soft wrapping for the active code tab (Alt+Z).
+    fn toggle_code_wrap(&mut self) -> bool {
+        let Some(id) = self.tabs.active_id() else {
+            return false;
+        };
+        let Some(tab) = self.tabs.tab_mut(id) else {
+            return false;
+        };
+        if tab.kind != TabKind::Code {
+            return false;
+        }
+        tab.wrap = !tab.wrap;
+        let wrap = tab.wrap;
+        if let Some(renderer) = self.renderers.get_mut(&id) {
+            renderer.set_code_wrap(wrap);
+        }
+        self.clear_selection();
+        self.clamp_scroll();
+        true
+    }
+
+    /// Scroll the active code tab horizontally (Shift+wheel / Shift+arrows).
+    fn scroll_code_horizontal(&mut self, dx: f32) {
+        let Some(id) = self.tabs.active_id() else {
+            return;
+        };
+        let movable = self
+            .tabs
+            .tab(id)
+            .is_some_and(|tab| tab.kind == TabKind::Code && !tab.wrap);
+        if !movable {
+            return;
+        }
+        self.clear_selection();
+        if let Some(renderer) = self.renderers.get_mut(&id) {
+            renderer.scroll_code_horizontal(dx);
+        }
     }
 
     /// Place the IME candidate window at the search bar caret.
@@ -736,17 +848,34 @@ impl WindowState {
     }
 
     fn scroll_to_match(&mut self, range: Range<usize>) {
-        let Some(index) = self.search.index.as_ref() else {
-            return;
-        };
-        let Some(block_index) = index.block_at(range.start) else {
-            return;
-        };
         let Some(tab_id) = self.tabs.active_id() else {
             return;
         };
-        let width = self.content_size().0;
-        let top = {
+        let is_code = self
+            .tabs
+            .tab(tab_id)
+            .is_some_and(|tab| tab.kind == TabKind::Code);
+        let top = if is_code {
+            // Code search offsets map directly to logical lines.
+            let line = self
+                .tabs
+                .tab(tab_id)
+                .and_then(|tab| tab.code.as_ref())
+                .map(|code| code.line_of_offset(range.start).saturating_sub(1))
+                .unwrap_or(0);
+            self.renderers
+                .get(&tab_id)
+                .and_then(|renderer| renderer.code_line_top(line))
+        } else {
+            let Some(block_index) = self
+                .search
+                .index
+                .as_ref()
+                .and_then(|index| index.block_at(range.start))
+            else {
+                return;
+            };
+            let width = self.content_size().0;
             let Some(tab) = self.tabs.tab(tab_id) else {
                 return;
             };
@@ -881,7 +1010,14 @@ impl WindowState {
     fn copy_selection(&self) -> Option<String> {
         let tab = self.tabs.active()?;
         let text = if self.whole_document_selected {
-            text_index(&tab.document).text
+            match tab.kind {
+                TabKind::Code => tab
+                    .code
+                    .as_ref()
+                    .map(|code| code.text().to_owned())
+                    .unwrap_or_default(),
+                _ => text_index(&tab.document).text,
+            }
         } else {
             let selection = self.selection?;
             self.renderers.get(&tab.id)?.selection_text(&selection)
@@ -976,6 +1112,9 @@ impl WindowState {
                 self.theme.background.a,
             ));
         } else {
+            // Clone the Arc (cheap) before borrowing the renderer; the job may
+            // still be in flight, in which case the code view draws plain text.
+            let code_job = active.and_then(|id| self.code_highlights.get(&id).cloned());
             if let Some(id) = active {
                 if let (Some(tab), Some(renderer)) =
                     (self.tabs.tab(id), self.renderers.get_mut(&id))
@@ -985,20 +1124,43 @@ impl WindowState {
                         query,
                         current: current_match,
                     };
-                    renderer.render_in_marked(
-                        fonts,
-                        Frame {
-                            doc: &tab.document,
-                            scroll_y,
-                            width: content_w,
-                            height: content_h,
-                            pixmap,
-                            theme: &self.theme,
-                        },
-                        (content_rect.x, content_rect.y),
-                        Some(content_rect),
-                        &highlights,
-                    );
+                    if tab.kind == TabKind::Code {
+                        if let Some(source) = tab.code.as_deref() {
+                            let h_scroll = renderer.code_h_scroll();
+                            renderer.render_code(
+                                fonts,
+                                CodeFrame {
+                                    source,
+                                    job: code_job.as_deref(),
+                                    wrap: tab.wrap,
+                                    h_scroll,
+                                    scroll_y,
+                                    width: content_w,
+                                    height: content_h,
+                                    pixmap,
+                                    theme: &self.theme,
+                                },
+                                (content_rect.x, content_rect.y),
+                                Some(content_rect),
+                                &highlights,
+                            );
+                        }
+                    } else {
+                        renderer.render_in_marked(
+                            fonts,
+                            Frame {
+                                doc: &tab.document,
+                                scroll_y,
+                                width: content_w,
+                                height: content_h,
+                                pixmap,
+                                theme: &self.theme,
+                            },
+                            (content_rect.x, content_rect.y),
+                            Some(content_rect),
+                            &highlights,
+                        );
+                    }
                 }
             } else {
                 pixmap.fill(tiny_skia::Color::from_rgba8(
@@ -1131,6 +1293,13 @@ struct App {
     /// alive for the content to remain available after the copy call, so the
     /// handle is kept for the life of the process instead of being dropped.
     clipboard: Option<arboard::Clipboard>,
+    /// Background highlighter warm-up has been started.
+    highlight_started: bool,
+    /// The syntax/theme dumps are loaded and highlight jobs can be prepared.
+    highlight_ready: bool,
+    /// Highlight jobs currently computing, so redraws do not spawn duplicates.
+    /// The trailing flag is the theme polarity the job was prepared for.
+    pending_highlights: HashSet<(WindowId, TabId, u64, bool)>,
 }
 
 impl App {
@@ -1155,7 +1324,100 @@ impl App {
             pending_reloads: Vec::new(),
             open_path_keys: HashSet::new(),
             clipboard: None,
+            highlight_started: false,
+            highlight_ready: false,
+            pending_highlights: HashSet::new(),
         }
+    }
+
+    /// Load the (large) syntax/theme dumps on a worker thread after the first
+    /// text frame. The viewer keeps drawing plain text until it finishes.
+    fn start_highlighter(&mut self) {
+        if self.highlight_started {
+            return;
+        }
+        self.highlight_started = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = Highlighter::global();
+            let _ = proxy.send_event(UserEvent::HighlighterReady);
+        });
+    }
+
+    /// Start a background highlight job for the active code tab when needed.
+    fn maybe_schedule_active_highlight(&mut self, window_id: WindowId) {
+        if !self.highlight_ready {
+            return;
+        }
+        let Some(state) = self.windows.get(&window_id) else {
+            return;
+        };
+        let Some(tab) = state.tabs.active() else {
+            return;
+        };
+        if tab.kind != TabKind::Code {
+            return;
+        }
+        let Some(code) = tab.code.clone() else {
+            return;
+        };
+        // Very large files are shown plain: a full parse would cost more CPU
+        // than the colors are worth and checkpoint walking is still O(file).
+        if code.text().len() > MAX_CHECKPOINT_FILE_BYTES {
+            return;
+        }
+        if state.code_highlights.contains_key(&tab.id) {
+            return;
+        }
+        let dark = state.dark;
+        let key = (window_id, tab.id, tab.content_hash, dark);
+        if self.pending_highlights.contains(&key) {
+            return;
+        }
+        let path = tab.path.clone();
+        let content_hash = tab.content_hash;
+        let tab_id = tab.id;
+        let proxy = self.proxy.clone();
+        self.pending_highlights.insert(key);
+        std::thread::spawn(move || {
+            let highlighter = Highlighter::global();
+            let syntax = path
+                .as_deref()
+                .map(|path| highlighter.syntax_for_path(path))
+                .unwrap_or_else(|| highlighter.plain_text());
+            let full = code.text().len() <= MAX_FULL_FILE_BYTES;
+            let job = highlighter.prepare_with_tab_width(&code, syntax, dark, full, TAB_WIDTH);
+            let _ = proxy.send_event(UserEvent::HighlightReady(HighlightReady {
+                window: window_id,
+                tab: tab_id,
+                path,
+                content_hash,
+                job: Arc::new(job),
+            }));
+        });
+    }
+
+    fn on_highlight_ready(&mut self, ready: HighlightReady) {
+        let dark = ready.job.dark();
+        self.pending_highlights
+            .remove(&(ready.window, ready.tab, ready.content_hash, dark));
+        let Some(state) = self.windows.get_mut(&ready.window) else {
+            return;
+        };
+        // The file may have been reloaded or the tab closed while the job ran,
+        // and the theme may have switched away from this job's palette.
+        let Some(tab) = state.tabs.tab(ready.tab) else {
+            return;
+        };
+        if tab.kind != TabKind::Code
+            || tab.content_hash != ready.content_hash
+            || tab.path != ready.path
+            || state.dark != dark
+        {
+            return;
+        }
+        state.code_highlights.insert(ready.tab, ready.job);
+        state.request_redraw();
     }
 
     fn create_window(
@@ -1201,6 +1463,8 @@ impl App {
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         self.windows.remove(&id);
+        self.pending_highlights
+            .retain(|(window, _, _, _)| *window != id);
         if self.bench_window == Some(id) {
             self.bench_window = None;
         }
@@ -1211,6 +1475,7 @@ impl App {
     }
 
     fn redraw_window(&mut self, id: WindowId) {
+        self.maybe_schedule_active_highlight(id);
         let fonts_loaded = self.fonts_loaded;
         if fonts_loaded {
             // Bound the glyph raster cache (see Fonts::tick_frame).
@@ -1253,6 +1518,12 @@ impl App {
                     rss as f64 / 1_048_576.0
                 );
             }
+        }
+
+        // Keep syntect's dumps (and code highlighting) off the startup and
+        // benchmark path; load them once on a worker thread instead.
+        if self.fonts_loaded && !self.bench && !self.highlight_started {
+            self.start_highlighter();
         }
     }
 
@@ -1317,6 +1588,7 @@ impl App {
                 let was_active = state.tabs.active_id() == Some(tab_id);
                 let result = state.tabs.close(tab_id);
                 state.renderers.remove(&tab_id);
+                state.code_highlights.remove(&tab_id);
                 if result.closed && !result.empty {
                     // Closing a background tab must not reset the active tab's
                     // selection/search state.
@@ -1330,6 +1602,8 @@ impl App {
             }
             None => false,
         };
+        self.pending_highlights
+            .retain(|(w, t, _, _)| *w != window_id || *t != tab_id);
         if empty {
             self.close_window(event_loop, window_id);
         } else {
@@ -1369,8 +1643,18 @@ impl App {
 
     fn open_dialog(&mut self, window_id: WindowId) {
         let file = rfd::FileDialog::new()
-            .set_title("Markdown を開く")
-            .add_filter("Markdown / Text", &["md", "markdown", "mdown", "txt"])
+            .set_title("ファイルを開く")
+            .add_filter(
+                "Markdown / Text",
+                &["md", "markdown", "mdown", "mkd", "txt"],
+            )
+            .add_filter(
+                "Source code",
+                &[
+                    "rs", "toml", "json", "js", "ts", "py", "go", "c", "h", "cpp", "java", "sh",
+                    "ps1", "html", "css", "yaml", "yml", "ini", "cfg", "log",
+                ],
+            )
             .pick_file();
         // The synchronous dialog swallows the key-release events for modifiers
         // held while it opened; reset them so Ctrl/Cmd cannot stick down.
@@ -1406,6 +1690,7 @@ impl App {
                             if let Some(renderer) = state.renderers.get_mut(&id) {
                                 renderer.reset();
                             }
+                            state.code_highlights.remove(&id);
                         }
                     }
                 }
@@ -1440,6 +1725,7 @@ impl App {
             if let Some(old) = placeholder {
                 state.tabs.close(old);
                 state.renderers.remove(&old);
+                state.code_highlights.remove(&old);
             }
             state.on_active_changed();
             state.update_title();
@@ -1646,6 +1932,16 @@ impl App {
             }
         }
 
+        // Alt+Z toggles soft wrapping for the active code tab.
+        if modifiers.alt_key() && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyZ)) {
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                if state.toggle_code_wrap() {
+                    state.request_redraw();
+                }
+            }
+            return;
+        }
+
         if self.handle_command(
             event_loop,
             window_id,
@@ -1684,7 +1980,14 @@ impl App {
         };
         let (_, content_h) = state.content_size();
         let line = state.theme.line_height_for(state.theme.base_font_size);
+        let h_step = state.theme.base_font_size * 3.0;
         match event.physical_key {
+            PhysicalKey::Code(KeyCode::ArrowLeft) if modifiers.shift_key() => {
+                state.scroll_code_horizontal(-h_step)
+            }
+            PhysicalKey::Code(KeyCode::ArrowRight) if modifiers.shift_key() => {
+                state.scroll_code_horizontal(h_step)
+            }
             PhysicalKey::Code(KeyCode::ArrowUp) => state.scroll_by(-line),
             PhysicalKey::Code(KeyCode::ArrowDown) => state.scroll_by(line),
             PhysicalKey::Code(KeyCode::PageUp) => state.scroll_by(-content_h),
@@ -1894,7 +2197,8 @@ impl App {
 
     fn apply_reload(&mut self, path: &Path, text: &str) {
         let key = normalize_path_key(path);
-        for state in self.windows.values_mut() {
+        let mut reloaded: Vec<(WindowId, TabId)> = Vec::new();
+        for (window_id, state) in self.windows.iter_mut() {
             let active = state.tabs.active_id();
             let ids: Vec<TabId> = state
                 .tabs
@@ -1914,8 +2218,11 @@ impl App {
                     if let Some(renderer) = state.renderers.get_mut(&id) {
                         renderer.reset();
                     }
+                    // The old highlight job describes the old text.
+                    state.code_highlights.remove(&id);
                     changed = true;
                     active_changed |= Some(id) == active;
+                    reloaded.push((*window_id, id));
                 }
             }
             if changed {
@@ -1936,6 +2243,12 @@ impl App {
                 }
                 state.request_redraw();
             }
+        }
+        // Start fresh highlight jobs outside the window borrow.
+        for (window_id, tab_id) in reloaded {
+            self.pending_highlights
+                .retain(|(w, t, _, _)| *w != window_id || *t != tab_id);
+            self.maybe_schedule_active_highlight(window_id);
         }
     }
 
@@ -2105,10 +2418,18 @@ impl ApplicationHandler<UserEvent> for App {
                         MouseScrollDelta::LineDelta(_, y) => -y * line,
                         MouseScrollDelta::PixelDelta(pos) => -pos.y as f32 / scale,
                     };
+                    let code_horizontal = state.modifiers.shift_key()
+                        && state
+                            .tabs
+                            .active()
+                            .is_some_and(|tab| tab.kind == TabKind::Code && !tab.wrap);
                     if tree {
                         let row = state.sidebar_style.row_height;
                         let amount = sidebar_scroll_delta(dy, row);
                         state.tree_scroll_by(amount);
+                    } else if code_horizontal {
+                        // Shift+wheel scrolls long unwrapped code lines.
+                        state.scroll_code_horizontal(dy * 2.0);
                     } else {
                         state.scroll_by(dy);
                     }
@@ -2127,6 +2448,13 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::FileChanged(path) => self.on_file_changed(path),
+            UserEvent::HighlighterReady => {
+                self.highlight_ready = true;
+                // Recolour Markdown code blocks and let the next frame start
+                // code-tab highlight jobs.
+                self.request_redraw_all();
+            }
+            UserEvent::HighlightReady(ready) => self.on_highlight_ready(ready),
         }
     }
 

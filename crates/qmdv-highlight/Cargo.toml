@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 description = "qmdv syntax highlighting with lazy-loaded syntax definitions (syntect)"
 
-# Phase 3 で使用開始:
-# [dependencies]
-# qmdv-core.workspace = true
+[dependencies]
+qmdv-core.workspace = true
+# `default-fancy` selects the pure-Rust `fancy-regex` engine, so no C compiler
+# (oniguruma) is required. The syntax/theme dumps are only loaded lazily, on the
+# first highlight request, keeping them off the viewer startup path.
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }

@@ -9,14 +9,27 @@
 //! are keyed by [`TabId`], which stays stable for the lifetime of a tab.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::doc::Document;
 use crate::lines::LineSource;
+use crate::tree::is_code;
 
 /// Stable identifier of a tab within a [`TabSet`].
 pub type TabId = u64;
 
-/// One open tab: file identity, parsed document and view state.
+/// How a tab's content is displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabKind {
+    /// Rendered Markdown (GFM).
+    Markdown,
+    /// Read-only source-code / plain-text view with a line-number gutter.
+    Code,
+    /// The file could not be read, is binary, or has an unsupported extension.
+    Error,
+}
+
+/// One open tab: file identity, parsed document (or code lines) and view state.
 #[derive(Debug, Clone)]
 pub struct Tab {
     pub id: TabId,
@@ -24,7 +37,15 @@ pub struct Tab {
     pub path: Option<PathBuf>,
     /// Base title (normally the file name).
     pub title: String,
+    pub kind: TabKind,
     pub document: Document,
+    /// Line-indexed source text for [`TabKind::Code`] tabs.
+    ///
+    /// `Arc` so background highlight jobs can borrow the text without copying
+    /// the whole file; the tab and the job both only keep a reference.
+    pub code: Option<Arc<LineSource>>,
+    /// Code view soft-wrap toggle (Alt+Z). Always `true` for new tabs.
+    pub wrap: bool,
     /// Vertical scroll offset in logical pixels.
     pub scroll_y: f32,
     /// The file changed on disk while this tab was inactive.
@@ -46,6 +67,74 @@ impl Tab {
             self.title.clone()
         }
     }
+
+    /// Whether this tab uses the code (line-based) viewer.
+    pub fn is_code(&self) -> bool {
+        self.kind == TabKind::Code
+    }
+}
+
+/// Plain-text extensions that are shown in the code viewer even though they
+/// are not source code (logs, config files, patches…).
+const PLAIN_TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "text", "log", "ini", "cfg", "conf", "env", "diff", "patch", "csv", "tsv",
+];
+
+/// Well-known files without a useful extension.
+const PLAIN_TEXT_FILES: &[&str] = &[
+    "makefile",
+    "dockerfile",
+    "license",
+    "licence",
+    "readme",
+    "changelog",
+    "authors",
+    "notice",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+    ".env",
+];
+
+/// Classify a loaded file into the viewer mode for it.
+///
+/// Markdown extensions render as Markdown. Known source / plain-text
+/// extensions (and a few extension-less well-known files) use the code viewer.
+/// Files containing NUL bytes (a cheap binary detector) or unknown extensions
+/// produce an error tab rather than dumping mojibake or binary data.
+pub fn classify(path: Option<&Path>, text: &str) -> TabKind {
+    if text.as_bytes().contains(&0) {
+        return TabKind::Error;
+    }
+    let Some(path) = path else {
+        // Untitled tabs are Markdown editors/placeholders.
+        return TabKind::Markdown;
+    };
+    if crate::tree::is_markdown(path) {
+        return TabKind::Markdown;
+    }
+    if is_code(path) {
+        return TabKind::Code;
+    }
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if let Some(extension) = extension {
+        if PLAIN_TEXT_EXTENSIONS.contains(&extension.as_str()) {
+            return TabKind::Code;
+        }
+        return TabKind::Error;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if PLAIN_TEXT_FILES.contains(&name.as_str()) {
+        return TabKind::Code;
+    }
+    TabKind::Error
 }
 
 /// Result of [`TabSet::close`].
@@ -114,15 +203,28 @@ impl TabSet {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    /// Open a tab from already-loaded text. The new tab becomes active.
+    /// Open a tab from already-loaded text, choosing Markdown or the code
+    /// viewer from the path (see [`classify`]). Binary/unsupported files are
+    /// opened as an error tab, exactly like a read failure.
     pub fn open_text(&mut self, path: Option<PathBuf>, text: &str) -> TabId {
+        let kind = classify(path.as_deref(), text);
+        if kind == TabKind::Error {
+            return self.open_error(
+                path,
+                "未対応のファイル形式、またはバイナリファイルです（NUL バイトを検出）",
+            );
+        }
         let id = self.alloc_id();
         let title = title_for(path.as_deref());
+        let (document, code) = content_for(kind, text);
         let tab = Tab {
             id,
             path,
             title,
-            document: Document::parse(text),
+            kind,
+            document,
+            code,
+            wrap: true,
             scroll_y: 0.0,
             updated: false,
             error: None,
@@ -143,7 +245,10 @@ impl TabSet {
             id,
             path,
             title,
+            kind: TabKind::Error,
             document: Document::parse(&body),
+            code: None,
+            wrap: true,
             scroll_y: 0.0,
             updated: false,
             error: Some(message),
@@ -161,7 +266,10 @@ impl TabSet {
             id,
             path: None,
             title: UNTITLED.to_owned(),
+            kind: TabKind::Markdown,
             document: Document::default(),
+            code: None,
+            wrap: true,
             scroll_y: 0.0,
             updated: false,
             error: None,
@@ -260,9 +368,19 @@ impl TabSet {
         if tab.content_hash == hash {
             return false;
         }
-        tab.document = Document::parse(text);
+        let kind = classify(tab.path.as_deref(), text);
+        let (mut document, code) = content_for(kind, text);
+        if kind == TabKind::Error {
+            let message = "未対応のファイル形式、またはバイナリファイルです（NUL バイトを検出）";
+            document = Document::parse(&error_document(tab.path.as_deref(), message));
+            tab.error = Some(message.to_owned());
+        } else {
+            tab.error = None;
+        }
+        tab.kind = kind;
+        tab.document = document;
+        tab.code = code;
         tab.content_hash = hash;
-        tab.error = None;
         tab.updated = active != Some(id);
         true
     }
@@ -283,6 +401,19 @@ impl TabSet {
     fn push_active(&mut self, tab: Tab) {
         self.active = Some(tab.id);
         self.tabs.push(tab);
+    }
+}
+
+/// Build the document / code source pair for a classified tab.
+fn content_for(kind: TabKind, text: &str) -> (Document, Option<Arc<LineSource>>) {
+    match kind {
+        TabKind::Markdown => (Document::parse(text), None),
+        TabKind::Code => (
+            Document::default(),
+            Some(Arc::new(LineSource::from_text(text))),
+        ),
+        // Error tabs show their generated Markdown body, never code.
+        TabKind::Error => (Document::default(), None),
     }
 }
 
@@ -471,5 +602,85 @@ mod tests {
     fn content_hash_changes_with_content() {
         assert_ne!(content_hash("a"), content_hash("b"));
         assert_eq!(content_hash("same"), content_hash("same"));
+    }
+
+    // --- Phase 3a: code tabs -------------------------------------------
+
+    #[test]
+    fn classify_chooses_markdown_code_and_error_modes() {
+        assert_eq!(
+            classify(Some(Path::new("docs/README.md")), "# hi"),
+            TabKind::Markdown
+        );
+        assert_eq!(
+            classify(Some(Path::new("src/main.rs")), "fn main() {}"),
+            TabKind::Code
+        );
+        assert_eq!(
+            classify(Some(Path::new("logs/app.log")), "line\n"),
+            TabKind::Code
+        );
+        assert_eq!(
+            classify(Some(Path::new("data.bin")), "a\0b"),
+            TabKind::Error
+        );
+        assert_eq!(
+            classify(Some(Path::new("weird.unknown-ext")), "plain text"),
+            TabKind::Error
+        );
+        assert_eq!(classify(None, "untitled"), TabKind::Markdown);
+        assert_eq!(
+            classify(Some(Path::new("project/Makefile")), "all:\n"),
+            TabKind::Code
+        );
+    }
+
+    #[test]
+    fn opening_a_code_file_stores_lines_instead_of_a_document() {
+        let mut set = TabSet::new();
+        let id = set.open_text(Some(PathBuf::from("src/lib.rs")), "fn main() {}\n");
+        let tab = set.tab(id).unwrap();
+        assert_eq!(tab.kind, TabKind::Code);
+        assert!(tab.is_code());
+        assert!(tab.document.blocks.is_empty());
+        let code = tab.code.as_ref().expect("code source");
+        assert_eq!(code.text(), "fn main() {}\n");
+        assert_eq!(code.line(0), Some("fn main() {}"));
+        assert!(tab.wrap, "code wrapping is on by default");
+    }
+
+    #[test]
+    fn binary_file_opens_as_an_error_tab() {
+        let mut set = TabSet::new();
+        let id = set.open_text(Some(PathBuf::from("image.rs")), "PNG\0data");
+        let tab = set.tab(id).unwrap();
+        assert_eq!(tab.kind, TabKind::Error);
+        assert!(tab.error.is_some());
+        assert!(tab.code.is_none());
+        assert!(!tab.document.blocks.is_empty());
+    }
+
+    #[test]
+    fn reloading_a_code_tab_replaces_its_line_source() {
+        let mut set = TabSet::new();
+        let id = set.open_text(Some(PathBuf::from("a.rs")), "one\n");
+        assert!(set.reload(id, "one\ntwo\n"));
+        let tab = set.tab(id).unwrap();
+        assert_eq!(tab.kind, TabKind::Code);
+        assert_eq!(tab.code.as_ref().unwrap().line_count(), 2);
+        assert_eq!(tab.code.as_ref().unwrap().line(1), Some("two"));
+        // Same content is a no-op.
+        assert!(!set.reload(id, "one\ntwo\n"));
+    }
+
+    #[test]
+    fn wrap_toggle_is_per_tab() {
+        let mut set = TabSet::new();
+        let a = set.open_text(Some(PathBuf::from("a.rs")), "fn a() {}\n");
+        let b = set.open_text(Some(PathBuf::from("b.rs")), "fn b() {}\n");
+        assert!(set.tab(a).unwrap().wrap);
+        set.tab_mut(a).unwrap().wrap = false;
+        assert!(!set.tab(a).unwrap().wrap);
+        assert!(set.tab(b).unwrap().wrap);
     }
 }

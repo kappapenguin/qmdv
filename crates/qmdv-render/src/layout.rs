@@ -7,11 +7,16 @@
 //! blocks are never skipped from the *height accumulation*, so the total
 //! document height (and the scroll bar) stays stable while scrolling.
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Wrap};
 use qmdv_core::doc::{Block, BlockKind, Document, Inline};
+use qmdv_core::lines::LineSource;
+use qmdv_highlight::{HighlightJob, Highlighter};
 
+use crate::code::{shape_code_row, CodeRowSpec, TAB_WIDTH};
 use crate::fonts::Fonts;
 use crate::theme::{Color, Theme};
 
@@ -19,6 +24,12 @@ use crate::theme::{Color, Theme};
 const INDENT_STEP: f32 = 24.0;
 /// Vertical overscan (extra margin) applied around the viewport.
 const OVERSCAN_LINES: f32 = 2.0;
+/// Largest Markdown code block that is prepared for highlighting. Bigger
+/// blocks stay plain rather than walking megabytes on the UI thread.
+const MAX_HIGHLIGHTED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+/// Code blocks above this size keep only checkpoints and highlight the visible
+/// rows on demand instead of storing every line's spans.
+const MAX_FULL_BLOCK_BYTES: usize = 256 * 1024;
 
 /// Style flags of a text fragment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -220,12 +231,91 @@ impl HeightCache {
     }
 }
 
+/// Cached syntax highlighting for Markdown code blocks.
+///
+/// Each entry owns a line index of the block text plus (once the highlighter is
+/// loaded) a full [`HighlightJob`]. Blocks are rebuilt only when their text
+/// length, language or theme polarity changes.
+#[derive(Debug, Default)]
+pub struct CodeBlockStyles {
+    entries: HashMap<usize, CachedBlock>,
+}
+
+#[derive(Debug)]
+struct CachedBlock {
+    lang: String,
+    text_len: usize,
+    dark: bool,
+    source: Arc<LineSource>,
+    job: Option<Arc<HighlightJob>>,
+    attempted: bool,
+}
+
+impl CodeBlockStyles {
+    /// Drop all cached block highlighting (new document / font reset).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn highlight_for(
+        &mut self,
+        block: usize,
+        text: &str,
+        lang: &str,
+        dark: bool,
+    ) -> (Arc<LineSource>, Option<Arc<HighlightJob>>) {
+        let stale_source = self
+            .entries
+            .get(&block)
+            .map_or(true, |entry| entry.text_len != text.len());
+        if stale_source {
+            self.entries.insert(
+                block,
+                CachedBlock {
+                    lang: lang.to_owned(),
+                    text_len: text.len(),
+                    dark,
+                    source: Arc::new(LineSource::from_text(text)),
+                    job: None,
+                    attempted: false,
+                },
+            );
+        }
+        let entry = self.entries.get_mut(&block).expect("inserted above");
+        if entry.lang != lang || entry.dark != dark {
+            entry.lang = lang.to_owned();
+            entry.dark = dark;
+            entry.job = None;
+            entry.attempted = false;
+        }
+        if !entry.attempted && qmdv_highlight::is_loaded() {
+            entry.attempted = true;
+            if !lang.is_empty() && text.len() <= MAX_HIGHLIGHTED_BLOCK_BYTES {
+                let highlighter = Highlighter::global();
+                let syntax = highlighter.syntax_for_token(lang);
+                let full = text.len() <= MAX_FULL_BLOCK_BYTES;
+                let job = highlighter.prepare_with_tab_width(
+                    &entry.source,
+                    syntax,
+                    dark,
+                    full,
+                    TAB_WIDTH,
+                );
+                entry.job = Some(Arc::new(job));
+            }
+        }
+        (entry.source.clone(), entry.job.clone())
+    }
+}
+
 /// Layout context threaded through recursive layout calls.
 struct Ctx<'a> {
     fonts: &'a mut Fonts,
     theme: &'a Theme,
     y_range: Range<f32>,
     cache: &'a mut HeightCache,
+    /// Syntax highlighting for code blocks (loaded lazily).
+    code_styles: &'a mut CodeBlockStyles,
     /// Ordinal (index into `Document::blocks`) of the top-level block, shared
     /// by every nested line (for search highlighting).
     block: usize,
@@ -265,7 +355,17 @@ pub fn layout_lines(
     theme: &Theme,
 ) -> Vec<Line> {
     let mut cache = HeightCache::new();
-    layout_with_heights(fonts, doc, &mut cache, y_range, width, theme).lines
+    let mut code_styles = CodeBlockStyles::default();
+    layout_with_heights(
+        fonts,
+        doc,
+        &mut cache,
+        &mut code_styles,
+        y_range,
+        width,
+        theme,
+    )
+    .lines
 }
 
 /// Total estimated height of the document at the given viewport width
@@ -283,6 +383,7 @@ pub(crate) fn layout_with_heights(
     fonts: &mut Fonts,
     doc: &Document,
     cache: &mut HeightCache,
+    code_styles: &mut CodeBlockStyles,
     y_range: Range<f32>,
     width: f32,
     theme: &Theme,
@@ -311,6 +412,7 @@ pub(crate) fn layout_with_heights(
                 theme,
                 y_range: y_range.clone(),
                 cache: &mut *cache,
+                code_styles: &mut *code_styles,
                 block: top_index,
             };
             layout_block(&mut ctx, block, area, &mut out)
@@ -390,7 +492,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             items,
         } => layout_list(ctx, *ordered, *start, items, area, out),
         BlockKind::Quote { blocks, .. } => layout_quote(ctx, blocks, area, out),
-        BlockKind::CodeBlock { text, .. } => layout_code_block(ctx, text, area, out),
+        BlockKind::CodeBlock { text, lang } => layout_code_block(ctx, text, lang, area, out),
         BlockKind::Rule => {
             let height = ctx.theme.line_height_for(ctx.theme.base_font_size);
             push_line(
@@ -561,9 +663,17 @@ fn layout_quote(ctx: &mut Ctx, blocks: &[Block], area: Area, out: &mut Vec<Line>
 
 /// Layout a code block with a full-width background and no wrapping.
 ///
-/// Only the rows intersecting the viewport are shaped; the total height is
-/// computed from the line count and the fixed line height.
-fn layout_code_block(ctx: &mut Ctx, text: &str, area: Area, out: &mut Vec<Line>) -> f32 {
+/// Only rows intersecting the viewport are shaped; the total height is the
+/// line count times the fixed line height. When the highlighter is loaded (it
+/// is prepared on a background thread), token colors come from
+/// [`CodeBlockStyles`]; until then rows are drawn in the plain code color.
+fn layout_code_block(
+    ctx: &mut Ctx,
+    text: &str,
+    lang: &str,
+    area: Area,
+    out: &mut Vec<Line>,
+) -> f32 {
     let font_size = ctx.theme.base_font_size;
     let line_height = ctx.theme.line_height_for(font_size);
     let line_count = code_line_count(text);
@@ -580,71 +690,38 @@ fn layout_code_block(ctx: &mut Ctx, text: &str, area: Area, out: &mut Vec<Line>)
         return total;
     }
 
-    let (slice_start, slice_end) = code_line_span(text, first, last);
-    let slice = &text[slice_start..slice_end];
-    let metrics = Metrics::new(font_size, line_height);
-    let attrs = Attrs::new()
-        .family(Family::Monospace)
-        .color(ctx.theme.code_text.to_cosmic());
-    let mut buffer = Buffer::new_empty(metrics);
-    {
-        let fs = ctx.fonts.font_system_mut();
-        buffer.set_wrap(fs, Wrap::None);
-        buffer.set_size(fs, Some(area.width.max(1.0)), None);
-        buffer.set_text(fs, slice, &attrs, Shaping::Advanced, None);
-    }
-    let base_y = area.y + first as f32 * line_height;
-    let max_rows = last - first;
-    for (row, run) in buffer.layout_runs().enumerate() {
-        // A trailing newline in the slice makes cosmic-text emit one extra
-        // empty run; never turn it into a background row.
-        if row >= max_rows {
-            break;
-        }
-        let line_top = area.y + (first + row) as f32 * line_height;
-        // `LayoutRun::text` is this row only and glyph offsets are 0-based
-        // within it, which is exactly what `Fragment::text`/`Glyph::byte`
-        // expect for selection and highlighting.
-        let row_text = run.text.strip_suffix('\n').unwrap_or(run.text);
-        let mut glyphs = Vec::new();
-        for glyph in run.glyphs {
-            let start = glyph.start.min(row_text.len());
-            let end = glyph.end.max(glyph.start).min(row_text.len());
-            let phys = glyph.physical((area.x, base_y + run.line_y), 1.0);
-            glyphs.push(Glyph {
-                cache_key: phys.cache_key,
-                x: phys.x,
-                y: phys.y,
-                color: ctx.theme.code_text,
-                w: glyph.w,
-                font_size: glyph.font_size,
-                strike: false,
-                byte: start,
-                byte_end: end.max(start),
-            });
-        }
-        push_line(
-            out,
-            Line {
-                y: line_top,
-                height: line_height,
+    let (source, job) = ctx
+        .code_styles
+        .highlight_for(ctx.block, text, lang, ctx.theme.dark);
+    let span_rows = job
+        .as_ref()
+        .map(|job| job.spans_for_range(&source, first, last));
+
+    for row in first..last {
+        let display = source
+            .display_line(row, TAB_WIDTH)
+            .unwrap_or(std::borrow::Cow::Borrowed(""));
+        let spans = span_rows
+            .as_ref()
+            .and_then(|rows| rows.get(row - first))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        shape_code_row(
+            ctx.fonts,
+            CodeRowSpec {
+                text: &display,
+                spans,
                 x: area.x,
+                top: area.y + row as f32 * line_height,
+                width: area.width.max(1.0),
+                font_size,
+                line_height,
+                wrap: false,
+                default_color: ctx.theme.code_text,
                 block: ctx.block,
-                fragments: vec![Fragment {
-                    text: row_text.to_owned(),
-                    byte_range: 0..row_text.len(),
-                    style: TextStyle {
-                        code: true,
-                        ..Default::default()
-                    },
-                    glyphs,
-                }],
                 background: Some(ctx.theme.code_bg),
-                left_bars: Vec::new(),
-                rule: false,
-                marker: None,
             },
-            &ctx.y_range,
+            out,
         );
     }
     total
@@ -654,27 +731,6 @@ fn layout_code_block(ctx: &mut Ctx, text: &str, area: Area, out: &mut Vec<Line>)
 /// extra line).
 fn code_line_count(text: &str) -> usize {
     text.split_inclusive('\n').count().max(1)
-}
-
-/// Byte span of lines `[first, last)` of a code block.
-fn code_line_span(text: &str, first: usize, last: usize) -> (usize, usize) {
-    if last <= first {
-        return (0, 0);
-    }
-    let mut offset = 0;
-    let mut start = 0;
-    let mut end = text.len();
-    for (index, line) in text.split_inclusive('\n').enumerate() {
-        if index == first {
-            start = offset;
-        }
-        if index + 1 == last {
-            end = offset + line.len();
-            break;
-        }
-        offset += line.len();
-    }
-    (start.min(text.len()), end.min(text.len()))
 }
 
 /// Shape a sequence of styled runs (a paragraph/heading) into visual lines.
@@ -1094,7 +1150,15 @@ mod tests {
         let doc = Document::parse(&md);
 
         let mut cache = HeightCache::new();
-        let first = layout_with_heights(&mut fonts, &doc, &mut cache, 0.0..200.0, 320.0, &theme);
+        let first = layout_with_heights(
+            &mut fonts,
+            &doc,
+            &mut cache,
+            &mut CodeBlockStyles::default(),
+            0.0..200.0,
+            320.0,
+            &theme,
+        );
         let total_at_top = cache.total_height(&doc, 320.0, &theme);
         assert!(first.total > 0.0);
 
@@ -1105,6 +1169,7 @@ mod tests {
             &mut fonts,
             &doc,
             &mut cache,
+            &mut CodeBlockStyles::default(),
             deep_y..(deep_y + 200.0),
             320.0,
             &theme,
@@ -1118,7 +1183,15 @@ mod tests {
         );
 
         // Scrolling back to the top must not shrink it either.
-        let _ = layout_with_heights(&mut fonts, &doc, &mut cache, 0.0..200.0, 320.0, &theme);
+        let _ = layout_with_heights(
+            &mut fonts,
+            &doc,
+            &mut cache,
+            &mut CodeBlockStyles::default(),
+            0.0..200.0,
+            320.0,
+            &theme,
+        );
         let total_back = cache.total_height(&doc, 320.0, &theme);
         assert!((total_back - total_scrolled).abs() <= total_at_top * 0.05);
     }
@@ -1131,11 +1204,27 @@ mod tests {
         let theme = Theme::light();
         let doc = Document::parse(&"wrap me ".repeat(200));
         let mut cache = HeightCache::new();
-        layout_with_heights(&mut fonts, &doc, &mut cache, 0.0..200.0, 320.0, &theme);
+        layout_with_heights(
+            &mut fonts,
+            &doc,
+            &mut cache,
+            &mut CodeBlockStyles::default(),
+            0.0..200.0,
+            320.0,
+            &theme,
+        );
         let narrow = cache.total_height(&doc, 320.0, &theme);
         // Force measurement at a different width; estimates must be rebuilt.
         let key_before = cache.key.clone();
-        let _ = layout_with_heights(&mut fonts, &doc, &mut cache, 0.0..200.0, 900.0, &theme);
+        let _ = layout_with_heights(
+            &mut fonts,
+            &doc,
+            &mut cache,
+            &mut CodeBlockStyles::default(),
+            0.0..200.0,
+            900.0,
+            &theme,
+        );
         assert_ne!(cache.key, key_before);
         let wide = cache.total_height(&doc, 900.0, &theme);
         assert!(
@@ -1158,7 +1247,15 @@ mod tests {
         let doc = Document::parse(&md);
         let line_height = theme.line_height_for(theme.base_font_size);
         let mut cache = HeightCache::new();
-        let top = layout_with_heights(&mut fonts, &doc, &mut cache, 0.0..300.0, 400.0, &theme);
+        let top = layout_with_heights(
+            &mut fonts,
+            &doc,
+            &mut cache,
+            &mut CodeBlockStyles::default(),
+            0.0..300.0,
+            400.0,
+            &theme,
+        );
         let expected = line_height * 5000.0 + theme.block_gap;
         assert!((top.total - expected).abs() < 1.0, "total {}", top.total);
         // Only a handful of rows should be shaped even for 5000 lines.
@@ -1168,6 +1265,7 @@ mod tests {
             &mut fonts,
             &doc,
             &mut cache,
+            &mut CodeBlockStyles::default(),
             expected / 2.0..(expected / 2.0 + 300.0),
             400.0,
             &theme,
@@ -1289,6 +1387,30 @@ mod tests {
             );
             assert_eq!(text_for(&lines, &selection), expected[index]);
         }
+    }
+
+    #[test]
+    fn markdown_code_block_uses_token_colors_when_loaded() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        // Force the lazy syntect resources to load (the app does this on a
+        // background thread after the first frame).
+        let _ = Highlighter::global();
+        let theme = Theme::light();
+        let doc = Document::parse("```rust\nfn main() { let s = \"hello\"; }\n```\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+        let colors: std::collections::HashSet<_> = lines
+            .iter()
+            .filter(|line| line.background.is_some())
+            .flat_map(|line| &line.fragments)
+            .flat_map(|fragment| &fragment.glyphs)
+            .map(|glyph| (glyph.color.r, glyph.color.g, glyph.color.b))
+            .collect();
+        assert!(
+            colors.len() > 1,
+            "expected highlighted code-block tokens, got {colors:?}"
+        );
     }
 
     #[test]
