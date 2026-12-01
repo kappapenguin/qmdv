@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="qmdv_blue">#0969DA</color>
+    <color name="qmdv_blue_dark">#0757B3</color>
+    <color name="qmdv_tab_active">#04377A</color>
+</resources>

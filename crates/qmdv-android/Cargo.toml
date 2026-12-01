@@ -1,0 +1,23 @@
+[package]
+name = "qmdv-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "qmdv Android front-end: JNI bridge and OS-independent Markdown/code HTML renderer for the WebView UI"
+
+[lib]
+# `rlib` keeps `cargo test --workspace` working on the host, `cdylib` produces
+# the `libqmdv_android.so` shipped inside the APK's `jniLibs`.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qmdv-core.workspace = true
+qmdv-highlight.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The JNI crate is only needed (and only links) on Android; the host build of
+# this crate is a plain rlib so the workspace tests stay platform-free.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

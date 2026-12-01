@@ -6,7 +6,7 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 4.5 完了（Phase 4 レビュー指摘の修正）→ Phase 5 待ち**
+- 現在フェーズ: **Phase 5a 完了（Android 版 + APK 実ビルド検証）→ Phase 5b 待ち**
 
 ## 全体進捗チェックリスト
 
@@ -26,7 +26,8 @@
   - [x] Phase 4a: LaTeX 数式（パーサ・レイアウト・描画・共通 LRU キャッシュ）
   - [x] Phase 4b: Mermaid 図（mermaid.js WebView プライマリ + Pure Rust フォールバック）
   - [x] Phase 4c: KaTeX デフォルトエンジン（gzip 同梱・共用 WebView でオフライン PNG 描画・Pure Rust フォールバック）
-- [ ] Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
+- [x] Phase 5a: Android 版（`qmdv-android` JNI + `android/` Kotlin/Gradle アプリ + 同梱 Mermaid/KaTeX + APK 実ビルド検証）
+- [ ] Phase 5b: 性能最適化 + 最終レビュー
 
 ## 直近の完了内容
 
@@ -169,12 +170,24 @@
   - テスト **307 件 → 323 件**（app 15 / core 119 / highlight 14 / math 20 / mermaid 32 / render 123）。`build / test / clippy -D warnings / fmt` クリーン。release **12.03MB**。
   - 実機（Windows / WebView2）: CSP + NavigationGate 下で `sample5.md` の KaTeX PNG **16 枚**、`sample6.md` の mermaid.js SVG ラスタ **2 枚**（可視分）が IPC で到着し、7〜10 秒生存（stderr 0 行）。WS 37.22MB / 38.84MB。
 
+- 2026-12-02: **Phase 5a 完了（Android 版 + APK 実ビルド検証）**。
+  - `crates/qmdv-android`（新規・Workspace メンバー）: `crate-type = ["cdylib", "rlib"]`。`qmdv-core` / `qmdv-highlight` / `serde` / `serde_json` 依存、JNI は `cfg(target_os = "android")` のみ（ホストの `cargo test --workspace` はそのまま通る）。`src/html_render.rs` が OS 非依存の HTML レンダラ、`src/jni_bridge.rs` が `dev.qmdv.app.NativeBridge` 向け JNI。
+  - レンダラ: `Document::parse` → GitHub 互換 HTML（見出し `id=slug`・段落 align・強調/打ち消し/インラインコード/`<kbd>`/`<sup>`/`<sub>`・ネストリスト・タスクリスト・引用/5 種 Alerts・テーブル整列・脚注参照+末尾定義・`<details>`・水平線）。コードフェンスは `qmdv-highlight` のトークン色を inline `style` に展開（>512KiB はプレーン）。数式は `class="qmdv-math-inline|qmdv-math-block" data-tex="…"`、Mermaid は `<div class="mermaid">…</div>` を厳格エスケープで出力し、WebView 側の同梱 KaTeX 0.19.1 / mermaid.js 12.4.0 が描画。`render_code` は行番号+ハイライト（20,000 行上限・超過は先頭+案内、>16MiB はプレーン）。
+  - セキュリティ: HTML エスケープ（`& < > " '`）を全文に適用。生 HTML/`RawHtml` は必ずエスケープ。リンクは `classify_link` で `http(s)`/`mailto:` のみ実 `href`、相対ファイルは不活性リンク、他スキームは拒否。画像はローカルもリモートもプレースホルダ（`src` を出力しない）。ページに厳格 CSP（`default-src 'none'` / `connect-src 'none'` 等）。XSS 回帰テスト（`<script>`・`javascript:`・`onerror`）付き。
+  - JNI: `renderMarkdownJson(String, Boolean): String` / `renderCodeHtml(String, String, Boolean): String` / `version(): String`。すべて `catch_unwind` で保護。`.so` に 3 シンボルを確認済み（`llvm-nm --dynamic`）。
+  - `android/`: Gradle 8.11.1 wrapper + AGP 8.7.3 + Kotlin 2.0.21（JDK 17）。`applicationId=dev.qmdv.app` / minSdk 26 / targetSdk 35 / compileSdk 35。`app/build.gradle.kts` の `syncQmdvAssets` が `assets/mermaid/mermaid.min.js` と `assets/katex/{katex.min.js,katex.min.css,fonts/*.woff2}` を `app/build/generated/qmdvAssets/` へコピーし `assets.srcDir` に追加（**git に重複アセットを置かない**）。
+  - UI（Kotlin）: 横スクロールタブバー（タップ切替・×で閉じる・＋で追加、スクロール位置/TOC/検索語/HTML をタブごとに保持）、左ドロワー（SAF `ACTION_OPEN_DOCUMENT_TREE` の遅延展開フォルダツリー `DocumentFile` / Rust 提供 TOC のアウトライン）、SAF `ACTION_OPEN_DOCUMENT` と `ACTION_VIEW` intent-filter（`text/markdown`・`text/plain`・`*.md` 等）、初回起動は内蔵 `welcome.md`（GFM+数式+Mermaid+コード）。WebView は `WebViewAssetLoader`（`https://appassets.androidplatform.net/assets/`）で同梱 JS/CSS/woff2 を完全オフライン配信し、`shouldInterceptRequest` で他ホストを 403、`shouldOverrideUrlLoading` で `#slug` はページ内・`http(s)`/`mailto` は外部 Intent・他スキーム拒否。`allowFileAccess=false` / `allowContentAccess=false` / `blockNetworkImage=true` / **INTERNET パーミッションなし**。ピンチズーム・標準テキスト選択、検索バー（`findAllAsync` + 前/次 + 一致数）、テーマ切替（OS ダークモード追従 + 手動）、リロード対応。
+  - `android/build-android.ps1`: JAVA_HOME/ANDROID_HOME/NDK を既定パスから補完し、`cargo ndk -t arm64-v8a ... build --release` → `gradlew.bat assembleDebug` を実行。`-Target` / `-SkipNative` / `-DebugNative` 対応。単体実行で成功確認済み。
+  - `.gitignore`: `android/.gradle/` `android/build/` `android/app/build/` `android/local.properties` `android/app/src/main/jniLibs/` `*.apk` 等を追加。
+  - 品質ゲート: `cargo build --workspace` 警告 0 / `cargo test --workspace` **339 件パス**（既存 323 + qmdv-android 16）/ `cargo clippy --workspace --all-targets -- -D warnings` クリーン / `cargo fmt --all -- --check` クリーン。Windows `cargo build --release -p qmdv-app` 成功（`qmdv.exe` **12.03MB**、退行なし）。
+  - Android 実ビルド: `libqmdv_android.so` **2,986,888 bytes（2.85MB）**。`app-debug.apk` **11,036,038 bytes（10.52MB）**、ZIP エントリ 915。中身検証: `lib/arm64-v8a/libqmdv_android.so`、`assets/mermaid/mermaid.min.js`、`assets/katex/katex.min.js`、`assets/katex/katex.min.css`、`assets/katex/fonts/*.woff2` **20 個**、`assets/welcome.md` を確認。APK 内アセットはソースと SHA-256 一致（mermaid/katex js/css/fonts を抽出比較）。`aapt dump badging` で package=`dev.qmdv.app` / minSdk 26 / targetSdk 35 / compileSdk 35、INTERNET パーミッションなしを確認。
+  - 注意（未検証・制約）: 接続端末/エミュレータが無いため **Android 実機での起動・表示は未検証**（ビルドと APK 内容検証まで）。画像はローカル・リモートともプレースホルダ表示（SAF 文書の画像読み込みは未実装）。相対ファイルリンクは不活性。タブ切替のたびに HTML を再ロードするため Mermaid/KaTeX を再描画する（タブごとに WebView を保持する最適化は Phase 5b 候補）。`x86_64` などの追加 ABI は `cargo ndk -t x86_64 ...` + スクリプト `-Target` でビルド可能だが、今回の APK は arm64-v8a のみ。AGP が build-tools 34.0.0 を自動導入（compileSdk 35 のため問題なし）。
+
 ## 次に着手すべきタスク（優先順）
 
-1. **Phase 4 レビュー**（google/gemini-4-neon、4a/4b/4c をまとめて 1 回）
-   - 重点: KaTeX のオフライン PNG 経路（foreignObject → canvas、フォント data URI、taint なし）、共通 10MB LRU の競合（Pure Rust ラスタ / KaTeX / Mermaid / 画像）、`seen` による再要求ガード、WebView 遅延初期化の維持、高さ安定（予約ボックス）。
-   - Windows 実機は WebView2 で確認済み。Android 実機は Phase 5 の Android 化で `android/` 側 WebView に同梱アセットを移植する想定（AGENTS.md 2026-12-02 更新）。
-2. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ（Windows / Android）+ 最終レビュー
+1. **Phase 5b: 性能最適化 + 最終レビュー**
+   - 重点: Android 実機/エミュレータでの起動・WebView 表示・検索・ツリー・タブ復元の確認、Mermaid/KaTeX の再描画コスト削減（タブ別 HTML キャッシュ/WebView 再利用）、Windows 版の SwashCache LRU 等の残 TODO。
+   - Windows 実機は WebView2 で確認済み。Android は Phase 5a で APK ビルドまで検証済み（実機表示は未検証）。
 
 ## 性能計測ログ
 
@@ -266,11 +279,12 @@
 - LaTeX 数式（Phase 4a）: `qmdv-math` はウィンドウ非依存のパーサ + box レイアウトで、`TextMeasurer` により em 単位のメトリクスを受け取る。`qmdv-render` の `CosmicMeasurer` が cosmic-text で計測し、`render_math` が tiny-skia の Pixmap に文字（SwashCache）と罫線/パスを描いて straight RGBA へ変換する。レイアウトはレイアウトパス内で同期実行し、`Line::math`（`MathPlacement`）として本文と同じ描画パイプラインに載せる（`draw` が `blit_image` で転送）。インラインは直前行のベースライン（`line.y + height*0.78`）に合わせ、収まらなければ専用行。直後のテキストは同じ行に収まる範囲で同じ行へ継続する。ディスプレイは中央寄せの専用行。キャッシュは `MathKey { source_hash, width, height, dark }` で `SharedImages` の共通 10MB LRU に入り、`source_hash` は tex + display フラグ、size はラスタ寸法（ズームで変化）。エラー時は `$tex$` をコードスタイルで表示する。
 - Mermaid（Phase 4b）: **mermaid.js 12.4.0（同梱・gzip 1.66MB）を `wry` の単一 WebView で実行して SVG を得る**のがプライマリ。WebView は Mermaid ブロックが初めて画面に出たときだけ隠しウィンドウとして遅延生成し、`htmlLabels:false` / `useMaxWidth:false` / `securityLevel:'strict'` で描画、Promise キューで直列化し IPC で SVG を返す。`qmdv-render::render_svg` が resvg で**Pure Rust レイアウトが予約した箱**へ contain ラスタライズし、`MediaKey::Mermaid`（`svg_mermaid_key`、Pure Rust キーとは別ハッシュ）で共通 10MB LRU に保存する。WebView 不在・失敗時は `qmdv-mermaid` の Pure Rust パーサ/レイアウト/描画（`render_mermaid`）を即時表示し、それも失敗する場合は `mermaid` コードブロック + エラー行にフォールバックする。**高さは初回フレームで Pure Rust レイアウトから確定**し、SVG 到着後も同じ箱に収めるのでスクロール位置が跳ねない（図のアスペクト比が違う場合は左右/上下に余白が出る）。SVG の `<text>` は usvg 既定の空フォント DB では消えるため、`qmdv-render` が遅延ロードの共有 `fontdb` を SVG レンダリングに渡す。raster 上限は 4096px / 2MP。`--bench-startup` は WebView を初期化しない。
 - KaTeX（Phase 4c）: **KaTeX 0.19.1（同梱・gzip: JS 76KB / CSS 266KB）を Mermaid と同一の `wry` WebView で実行して PNG を得る**のがプライマリ。CSS は全 woff2 を `data:font/woff2;base64,…` にインライン化し（woff/ttf は除去）、WebView ページの `<style>` と、`<foreignObject>` を含む SVG の両方へ埋め込む。これにより SVG-as-image が外部フォントを読まずに描画でき、`canvas.toDataURL('image/png')` も taint されない（完全オフライン）。JS は `renderToString` → オフスクリーン DOM 実測（`document.fonts.ready` 待ち）→ 最大幅で縮小 → 2x HiDPI canvas → base64 PNG。Rust 側は `decode_katex_png`（PNG ヘッダで 4096px / 2MP / base64 12MB を検証）で RGBA 化し、`MediaKey::Math`（`web_math_key`、Pure Rust キーとはドメイン分離）で共通 10MB LRU に保存する。レイアウトは可視数式ごとに Pure Rust のラスタ寸法を**予約ボックス**としてキーに使い、KaTeX PNG 到着後も `MathPlacement.w/h` を変えない（高さ・スクロール安定）。`RequestBook` は実行中キーを `in_flight` に保持し、成功時は LRU 在庫で再要求を抑止（LRU 追い出し後は再要求可）、失敗キーのみ上限付き `failed` に固定する。WebView は数式も Mermaid もない文書では生成しない。
+- Android（Phase 5a）: Windows と同じ `qmdv-core` AST を `qmdv-android::html_render` で HTML に変換し、Android WebView（`WebViewAssetLoader` の `appassets.androidplatform.net` オリジン）で表示する。JNI（`dev.qmdv.app.NativeBridge`）は `renderMarkdownJson` / `renderCodeHtml` / `version` の 3 メソッドのみを `catch_unwind` 付きで公開し、レンダリングは Kotlin 側の単一バックグラウンド executor で実行する。Mermaid/KaTeX は APK 内の同梱アセット（Gradle の `syncQmdvAssets` がリポジトリの `assets/` からビルド時コピー）をオフラインで読み、CSP・ホスト遮断・INTERNET パーミッションなしでネットワークを完全に禁止する。タブ/ツリー/アウトライン/検索などの UI 状態は Kotlin 側が保持する。
 
 ## 既知の課題・ブロッカー
 
 - **Phase 4c（KaTeX）の既知 TODO / 制約**:
-  - **KaTeX は Windows の WebView2 で実機確認済み**。macOS / Linux / Android は未検証（AGENTS.md 2026-12-02 更新で実機対応は Windows・Android。Android は `android/` 側 WebView へ同梱アセットを移植する想定）。
+  - **KaTeX は Windows の WebView2 で実機確認済み**。macOS / Linux は未検証。Android は Phase 5a で同梱アセットの APK 収録とビルドを検証済み（実機/エミュレータでの表示は未検証）。
   - WebView は Mermaid を含む文書・数式を含む文書の**どちらでも 1 つだけ**生成し、両エンジンを同居させる。初回生成時に mermaid.js（5.5MB 展開）と katex（約 370KB CSS + 280KB JS）を読み込むため、数式だけの文書でも mermaid.js のパース分だけ初回が遅い（外部エンジン依存箇所として性能要件の対象外）。必要なら Phase 5 で用途別の遅延注入を検討。
   - KaTeX のラスタは Pure Rust の**予約ボックス**へ contain 相当（JS 側で最大幅に縮小）して収める。KaTeX の自然幅が Pure Rust より広い場合は縮小され、Pure Rust よりやや小さく見えることがある。高さは予約ボックスで固定なのでスクロールは跳ねない。
   - PNG 予算は 4096px / 2MP / base64 12MB。超える数式は KaTeX を諦めて Pure Rust のまま表示（エラーは stderr のみ）。

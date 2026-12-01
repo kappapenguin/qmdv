@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">qmdv</string>
+    <string name="drawer_open">ナビゲーションを開く</string>
+    <string name="drawer_close">ナビゲーションを閉じる</string>
+    <string name="search_hint">ドキュメント内を検索</string>
+    <string name="folder_mode">フォルダ</string>
+    <string name="outline_mode">アウトライン</string>
+</resources>

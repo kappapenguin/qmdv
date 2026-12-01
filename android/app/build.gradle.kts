@@ -1,0 +1,87 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+// The repo root holds the single source of truth for the bundled (gzip source,
+// uncompressed copy for the WebView) Mermaid / KaTeX assets. They are copied
+// into the generated Android asset tree at build time; the ~6 MB copy never
+// enters git (`android/app/build/` and the generated tree are ignored).
+val repoRoot = rootProject.projectDir.parentFile
+val bundledAssets = repoRoot.resolve("assets")
+val generatedAssets = layout.buildDirectory.dir("generated/qmdvAssets")
+
+val syncQmdvAssets by tasks.registering(Copy::class) {
+    group = "qmdv"
+    description = "Copies the pinned Mermaid/KaTeX assets next to the app assets."
+    from(bundledAssets.resolve("mermaid")) {
+        include("mermaid.min.js")
+        into("mermaid")
+    }
+    from(bundledAssets.resolve("katex")) {
+        include("katex.min.js", "katex.min.css", "fonts/**")
+        into("katex")
+    }
+    into(generatedAssets)
+}
+
+android {
+    namespace = "dev.qmdv.app"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "dev.qmdv.app"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1.0"
+    }
+
+    sourceSets["main"].assets.srcDir(generatedAssets)
+
+    buildTypes {
+        debug {
+            isMinifyEnabled = false
+        }
+        release {
+            isMinifyEnabled = false
+            // No shrinking rules are needed: everything is either Kotlin or a
+            // JNI entry point referenced from `NativeBridge`.
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    packaging {
+        // The bundled JS/CSS are already compressed where it matters; keep the
+        // assets verbatim so `WebViewAssetLoader` can serve them as-is.
+        resources.excludes += setOf("META-INF/*.kotlin_module")
+    }
+}
+
+dependencies {
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.drawerlayout:drawerlayout:1.2.0")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("androidx.webkit:webkit:1.11.0")
+    implementation("com.google.android.material:material:1.12.0")
+}
+
+// `preBuild` runs before asset merging, so the generated directory is fully
+// populated when `mergeDebugAssets` reads it.
+tasks.named("preBuild") {
+    dependsOn(syncQmdvAssets)
+}

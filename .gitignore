@@ -1,2 +1,12 @@
 /target
 **/*.rs.bk
+
+# Android build outputs and generated native libraries (never committed).
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+android/.idea/
+*.apk
+*.aab
