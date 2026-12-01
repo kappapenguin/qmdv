@@ -137,6 +137,15 @@ pub fn classify(path: Option<&Path>, text: &str) -> TabKind {
     TabKind::Error
 }
 
+/// Whether a path would be displayed by qmdv (Markdown or the code viewer).
+///
+/// This is a path-only check used by the sidebar to hide binary and
+/// unsupported files without reading them. Directories are not covered here;
+/// callers decide how to display them.
+pub fn is_viewable_path(path: &Path) -> bool {
+    matches!(classify(Some(path), ""), TabKind::Markdown | TabKind::Code)
+}
+
 /// Result of [`TabSet::close`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloseResult {
@@ -682,5 +691,18 @@ mod tests {
         set.tab_mut(a).unwrap().wrap = false;
         assert!(!set.tab(a).unwrap().wrap);
         assert!(set.tab(b).unwrap().wrap);
+    }
+
+    #[test]
+    fn viewable_paths_match_the_displayable_tab_kinds() {
+        assert!(is_viewable_path(Path::new("README.md")));
+        assert!(is_viewable_path(Path::new("docs/guide.MARKDOWN")));
+        assert!(is_viewable_path(Path::new("src/main.rs")));
+        assert!(is_viewable_path(Path::new("Cargo.lock")));
+        assert!(is_viewable_path(Path::new("notes.txt")));
+        assert!(is_viewable_path(Path::new("project/Makefile")));
+        assert!(!is_viewable_path(Path::new("photo.png")));
+        assert!(!is_viewable_path(Path::new("archive.zip")));
+        assert!(!is_viewable_path(Path::new("no-extension")));
     }
 }

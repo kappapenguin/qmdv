@@ -61,6 +61,7 @@ qmdv README.md            # ファイルを開く
 qmdv docs                 # ディレクトリをツリーに載せて起動（README.md があれば開く）
 qmdv a.md b.md            # 複数ファイルをタブで開く
 qmdv --bench-startup README.md   # 起動時間と RAM を計測して終了
+qmdv --help / --version   # 使い方 / バージョンを表示
 ```
 
 起動後は GUI から、ファイル・フォルダのオープン、新規タブ/ウィンドウ、検索、テーマ、ズーム、

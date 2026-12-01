@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! qmdv application binary: a read-only Markdown viewer with multiple
 //! windows, tabs, automatic reload, a directory sidebar, document search,
 //! text selection/copy, light/dark themes and zoom.
@@ -18,7 +19,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use qmdv_core::links::{classify_link, LinkTarget};
 use qmdv_core::search::{text_index, SearchState, TextIndex};
 use qmdv_core::tabs::{TabId, TabKind, TabSet};
-use qmdv_core::tree::{path_key as normalize_path_key, TreeState};
+use qmdv_core::tree::{path_key as normalize_path_key, path_starts_with, TreeState};
 use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_FULL_FILE_BYTES};
 use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
 use qmdv_render::sidebar::{draw_outline, draw_sidebar, outline_row_at, OutlineRow, SidebarStyle};
@@ -36,7 +37,33 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Theme as WindowTheme, Window, WindowId};
 
-const USAGE: &str = "usage: qmdv <file> [--bench-startup <file>]";
+const USAGE: &str = "usage: qmdv [<file>|<dir> ...] [--bench-startup <file>] [--help] [--version]";
+/// Built-in Markdown shown when qmdv starts without a file.
+const WELCOME_MD: &str = r#"# qmdv へようこそ
+
+qmdv は Markdown とコードの**閲覧に特化した**軽量ビューアです。
+
+## 起動方法
+
+- `qmdv <file>` — ファイルを開く
+- `qmdv <dir>` / `qmdv .` — フォルダをツリーに表示（`README.md` があれば開く）
+- `qmdv`（引数なし）— カレントディレクトリをツリーに表示
+
+## 主な操作
+
+| 操作 | キー |
+| --- | --- |
+| ファイルを開く | `Ctrl+O` |
+| フォルダを開く | `Ctrl+Shift+K` |
+| タブ切替 | `Ctrl+Tab` |
+| 検索 | `Ctrl+F` |
+| ツリー / アウトライン切替 | `Ctrl+Shift+O` |
+| テーマ切替 | `Ctrl+Shift+P` |
+| ズーム | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
+| コードの折り返し | `Alt+Z` |
+
+左のツリーからファイルを選ぶと、タブで開きます。
+"#;
 const INITIAL_WIDTH: f64 = 1000.0;
 const INITIAL_HEIGHT: f64 = 800.0;
 const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
@@ -85,57 +112,247 @@ enum UserEvent {
     },
 }
 
-fn main() {
-    let started = Instant::now();
+/// Syntactically parsed command line (no filesystem access).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Cli {
+    /// Positional arguments: files and/or directories, in command-line order.
+    paths: Vec<PathBuf>,
+    /// `--bench-startup` was given.
+    bench: bool,
+    /// The file following `--bench-startup`, when present.
+    bench_path: Option<PathBuf>,
+    help: bool,
+    version: bool,
+}
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut bench = false;
-    let mut positional: Option<String> = None;
-    let mut bench_path: Option<String> = None;
+/// Parse command-line arguments. Unknown options are rejected.
+fn parse_args(args: &[String]) -> Result<Cli, String> {
+    let mut cli = Cli::default();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
+            "--help" | "-h" => {
+                cli.help = true;
+                i += 1;
+            }
+            "--version" | "-V" => {
+                cli.version = true;
+                i += 1;
+            }
             "--bench-startup" => {
-                bench = true;
+                cli.bench = true;
                 // The file may follow the flag (`--bench-startup a.md`) or be
                 // given positionally (`a.md --bench-startup`).
-                if let Some(next) = args.get(i + 1).filter(|p| !p.starts_with("--")) {
-                    bench_path = Some(next.clone());
-                    i += 2;
-                } else {
-                    i += 1;
+                match args.get(i + 1) {
+                    Some(next) if !next.starts_with('-') => {
+                        cli.bench_path = Some(PathBuf::from(next));
+                        i += 2;
+                    }
+                    _ => i += 1,
                 }
             }
-            other if other.starts_with("--") => {
-                eprintln!("qmdv: unknown option {other}");
-                eprintln!("{USAGE}");
-                std::process::exit(2);
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option {other}"));
             }
             other => {
-                positional = Some(other.to_owned());
+                cli.paths.push(PathBuf::from(other));
                 i += 1;
             }
         }
     }
-    let path = bench_path.or(positional);
+    Ok(cli)
+}
 
-    let Some(path) = path else {
+/// What a normal launch opens: the initial tabs and the sidebar root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Launch {
+    files: Vec<PathBuf>,
+    root: PathBuf,
+}
+
+/// Resolve a possibly relative command-line path against `cwd`.
+fn resolve_path(cwd: &Path, path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// First `README.md` (case-insensitive) directly inside `dir`.
+fn find_readme(dir: &Path) -> Option<PathBuf> {
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("readme.md")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+/// Decide which files to open and which directory the sidebar should show.
+///
+/// A directory argument becomes the tree root; when it is the only argument
+/// and contains a `README.md`, that file is opened instead of the welcome tab.
+fn plan_launch(cli: &Cli, cwd: &Path) -> Launch {
+    if cli.bench {
+        // The benchmark always measures one file (the flag argument wins).
+        if let Some(raw) = cli
+            .bench_path
+            .clone()
+            .or_else(|| cli.paths.first().cloned())
+        {
+            let path = resolve_path(cwd, raw);
+            let root = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| cwd.to_path_buf());
+            return Launch {
+                files: vec![path],
+                root,
+            };
+        }
+        return Launch {
+            files: Vec::new(),
+            root: cwd.to_path_buf(),
+        };
+    }
+
+    let mut files = Vec::new();
+    let mut dir: Option<PathBuf> = None;
+    for raw in &cli.paths {
+        let path = resolve_path(cwd, raw.clone());
+        if path.is_dir() {
+            // Several directories: the first one wins as the tree root.
+            if dir.is_none() {
+                dir = Some(path);
+            }
+        } else {
+            files.push(path);
+        }
+    }
+    let root = if let Some(dir) = &dir {
+        dir.clone()
+    } else if let Some(parent) = files.first().and_then(|path| path.parent()) {
+        parent.to_path_buf()
+    } else {
+        cwd.to_path_buf()
+    };
+    if files.is_empty() {
+        if let Some(readme) = dir.as_deref().and_then(find_readme) {
+            files.push(readme);
+        }
+    }
+    Launch { files, root }
+}
+
+/// Whether the launch needs a console for CLI output.
+fn args_want_console(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--bench-startup" | "--help" | "-h" | "--version" | "-V"
+        )
+    })
+}
+
+/// Reattach to the launching terminal so `--bench-startup` / `--help` /
+/// `--version` can print even though the binary is a GUI-subsystem app.
+///
+/// Platform exception (see AGENTS.md): this is the only Windows console API
+/// use in the app layer; it stays confined to this function.
+#[cfg(windows)]
+fn ensure_console() {
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetConsoleWindow, ATTACH_PARENT_PROCESS,
+    };
+    // SAFETY: both calls are process-global console queries/attachments with
+    // no pointers or lifetime requirements.
+    unsafe {
+        if GetConsoleWindow().is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_console() {}
+
+fn print_help() {
+    println!("qmdv {} - Quick Markdown Viewer", env!("CARGO_PKG_VERSION"));
+    println!();
+    println!("{USAGE}");
+    println!();
+    println!("  <file> ...          open files as tabs");
+    println!("  <dir>, .            use a directory as the sidebar tree");
+    println!("                      (opens its README.md when present)");
+    println!("  (no arguments)      use the current directory, show welcome");
+    println!("  --bench-startup <f> measure startup for <f> and exit");
+    println!("  --help              show this help and exit");
+    println!("  --version           show the version and exit");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // On Windows the binary no longer owns a console, so CLI output would be
+    // lost. Attach to the launching terminal before std's stdio is first used.
+    // Normal GUI launches never touch the console.
+    if args_want_console(&args) {
+        ensure_console();
+    }
+    let started = Instant::now();
+
+    let cli = match parse_args(&args) {
+        Ok(cli) => cli,
+        Err(message) => {
+            eprintln!("qmdv: {message}");
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if cli.help {
+        print_help();
+        return;
+    }
+    if cli.version {
+        println!("qmdv {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let launch = plan_launch(&cli, &cwd);
+    if cli.bench && launch.files.is_empty() {
+        eprintln!("qmdv: --bench-startup requires a file");
         eprintln!("{USAGE}");
         std::process::exit(2);
-    };
+    }
+    let tree_root = canonical_path(&launch.root);
 
-    // Load the initial file into a tab. A read failure becomes an error tab so
-    // the user still gets a window instead of a silent exit.
-    let path = canonical_path(Path::new(&path));
+    // Load every initial file into a tab. A read failure becomes an error tab
+    // so the user still gets a window instead of a silent exit.
     let mut initial_tabs = TabSet::new();
-    match read_text(&path) {
-        Ok(text) => {
-            initial_tabs.open_text(Some(path), &text);
+    for path in &launch.files {
+        let path = canonical_path(path);
+        match read_text(&path) {
+            Ok(text) => {
+                initial_tabs.open_text(Some(path), &text);
+            }
+            Err(e) => {
+                initial_tabs.open_error(Some(path), e.to_string());
+            }
         }
-        Err(e) => {
-            initial_tabs.open_error(Some(path), e.to_string());
-        }
+    }
+    if initial_tabs.is_empty() {
+        // No file: a path-less Markdown tab with built-in help content.
+        let id = initial_tabs.open_text(None, WELCOME_MD);
+        initial_tabs.set_title(id, "Welcome");
     }
 
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
@@ -148,7 +365,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
 
-    let mut app = App::new(initial_tabs, bench, started, proxy);
+    let mut app = App::new(initial_tabs, Some(tree_root), cli.bench, started, proxy);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("qmdv: event loop error: {e}");
         std::process::exit(1);
@@ -391,7 +608,12 @@ struct WindowState {
 }
 
 impl WindowState {
-    fn new(window: Arc<Window>, tabs: TabSet, dark: bool) -> Result<Self, String> {
+    fn new(
+        window: Arc<Window>,
+        tabs: TabSet,
+        dark: bool,
+        tree_root: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let context = softbuffer::Context::new(window.clone())
             .map_err(|e| format!("failed to create softbuffer context: {e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone())
@@ -404,11 +626,15 @@ impl WindowState {
         }
 
         let theme = Theme::for_dark(dark);
-        let root = tabs
-            .active()
-            .and_then(|tab| tab.path.as_deref())
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
+        // An explicit launch root (directory argument / current dir) wins,
+        // then the active file's parent, then the process working directory.
+        let root = tree_root
+            .or_else(|| {
+                tabs.active()
+                    .and_then(|tab| tab.path.as_deref())
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
         let mut sidebar = TreeState::new(root);
@@ -769,6 +995,22 @@ impl WindowState {
     fn sync_tree_selection(&mut self) {
         if let Some(path) = self.tabs.active().and_then(|tab| tab.path.clone()) {
             self.sidebar.focus_path(&path);
+        }
+        self.clamp_tree_scroll();
+    }
+
+    /// Switch the sidebar to a new root directory, keeping every open tab and
+    /// its file watcher untouched. The active file stays selected only when it
+    /// lives inside the new tree (focusing an outside path would switch the
+    /// root straight back).
+    fn set_tree_root(&mut self, root: PathBuf) {
+        self.sidebar.set_root(root);
+        self.sidebar_mode = SidebarMode::Tree;
+        self.tree_scroll = 0.0;
+        if let Some(path) = self.tabs.active().and_then(|tab| tab.path.clone()) {
+            if path_starts_with(&path, self.sidebar.root()) {
+                self.sidebar.focus_path(&path);
+            }
         }
         self.clamp_tree_scroll();
     }
@@ -1458,6 +1700,8 @@ struct App {
     fonts: Fonts,
     fonts_loaded: bool,
     initial_tabs: Option<TabSet>,
+    /// Sidebar root chosen from the command line for the first window.
+    initial_root: Option<PathBuf>,
     bench: bool,
     bench_window: Option<WindowId>,
     bench_startup_ms: Option<f64>,
@@ -1501,6 +1745,7 @@ struct App {
 impl App {
     fn new(
         initial_tabs: TabSet,
+        initial_root: Option<PathBuf>,
         bench: bool,
         started: Instant,
         proxy: EventLoopProxy<UserEvent>,
@@ -1511,6 +1756,7 @@ impl App {
             fonts: Fonts::new(),
             fonts_loaded: false,
             initial_tabs: Some(initial_tabs),
+            initial_root,
             bench,
             bench_window: None,
             bench_startup_ms: None,
@@ -1868,6 +2114,7 @@ impl App {
         event_loop: &ActiveEventLoop,
         tabs: TabSet,
         bench_window: bool,
+        tree_root: Option<PathBuf>,
     ) -> Option<WindowId> {
         let title = tabs
             .active()
@@ -1884,7 +2131,7 @@ impl App {
             }
         };
         let dark = matches!(window.theme(), Some(WindowTheme::Dark));
-        let state = match WindowState::new(window, tabs, dark) {
+        let state = match WindowState::new(window, tabs, dark, tree_root) {
             Ok(state) => state,
             Err(e) => {
                 eprintln!("qmdv: {e}");
@@ -2096,7 +2343,7 @@ impl App {
                 tabs.open_placeholder();
             }
         }
-        self.create_window(event_loop, tabs, false);
+        self.create_window(event_loop, tabs, false, None);
     }
 
     fn open_dialog(&mut self, window_id: WindowId) {
@@ -2121,6 +2368,28 @@ impl App {
         }
         if let Some(path) = file {
             self.open_path_in_window(window_id, path);
+        }
+    }
+
+    /// Pick a folder and use it as the sidebar root (Ctrl+Shift+K).
+    ///
+    /// Open tabs and their file watchers are kept; only the tree changes.
+    fn open_folder_dialog(&mut self, window_id: WindowId) {
+        let folder = rfd::FileDialog::new()
+            .set_title("フォルダを開く")
+            .pick_folder();
+        // The synchronous dialog swallows the key-release events for modifiers
+        // held while it opened; reset them so Ctrl/Cmd cannot stick down.
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            state.modifiers = ModifiersState::default();
+        }
+        let Some(folder) = folder else {
+            return;
+        };
+        let root = canonical_path(&folder);
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            state.set_tree_root(root);
+            state.request_redraw();
         }
     }
 
@@ -2566,6 +2835,7 @@ impl App {
             return false;
         };
         match code {
+            KeyCode::KeyK if modifiers.shift_key() => self.open_folder_dialog(window_id),
             KeyCode::KeyN if modifiers.shift_key() => {
                 self.new_window_for(event_loop, window_id);
             }
@@ -2823,7 +3093,12 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         };
-        if self.create_window(event_loop, tabs, self.bench).is_none() && self.windows.is_empty() {
+        let root = self.initial_root.take();
+        if self
+            .create_window(event_loop, tabs, self.bench, root)
+            .is_none()
+            && self.windows.is_empty()
+        {
             event_loop.exit();
         }
     }
@@ -3017,6 +3292,143 @@ impl ApplicationHandler<UserEvent> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Owns a temporary directory and removes it on drop.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir()
+                .join(format!("qmdv-app-{tag}-{}-{unique}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_args_accepts_files_directories_and_flags() {
+        let cli = parse_args(&args(&[])).unwrap();
+        assert!(cli.paths.is_empty());
+        assert!(!cli.bench && !cli.help && !cli.version);
+
+        let cli = parse_args(&args(&["a.md", "b.rs"])).unwrap();
+        assert_eq!(
+            cli.paths,
+            vec![PathBuf::from("a.md"), PathBuf::from("b.rs")]
+        );
+
+        let cli = parse_args(&args(&["--bench-startup", "sample.md"])).unwrap();
+        assert!(cli.bench);
+        assert_eq!(cli.bench_path, Some(PathBuf::from("sample.md")));
+        assert!(cli.paths.is_empty());
+
+        // A positional file before the flag is still the benchmark target.
+        let cli = parse_args(&args(&["sample.md", "--bench-startup"])).unwrap();
+        assert!(cli.bench);
+        assert_eq!(cli.bench_path, None);
+        assert_eq!(cli.paths, vec![PathBuf::from("sample.md")]);
+
+        assert!(parse_args(&args(&["--help"])).unwrap().help);
+        assert!(parse_args(&args(&["--version"])).unwrap().version);
+        assert!(parse_args(&args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn plan_launch_uses_a_directory_argument_as_the_tree_root() {
+        let temp = TempDir::new("launch-dir");
+        let docs = temp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("readme.MD"), "# docs\n").unwrap();
+
+        let cli = Cli {
+            paths: vec![docs.clone()],
+            ..Cli::default()
+        };
+        let launch = plan_launch(&cli, temp.path());
+        assert_eq!(launch.root, docs);
+        assert_eq!(launch.files, vec![docs.join("readme.MD")]);
+
+        let plain = TempDir::new("launch-empty-dir");
+        let cli = Cli {
+            paths: vec![plain.path().to_path_buf()],
+            ..Cli::default()
+        };
+        let launch = plan_launch(&cli, temp.path());
+        assert_eq!(launch.root, plain.path());
+        assert!(launch.files.is_empty(), "no README: welcome tab instead");
+    }
+
+    #[test]
+    fn plan_launch_opens_multiple_files_with_the_first_parent_as_root() {
+        let temp = TempDir::new("launch-files");
+        let docs = temp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let first = temp.path().join("a.md");
+        let second = docs.join("b.md");
+        std::fs::write(&first, "# a\n").unwrap();
+        std::fs::write(&second, "# b\n").unwrap();
+
+        let cli = Cli {
+            paths: vec![first.clone(), second.clone()],
+            ..Cli::default()
+        };
+        let launch = plan_launch(&cli, temp.path());
+        assert_eq!(launch.files, vec![first, second]);
+        assert_eq!(launch.root, temp.path());
+    }
+
+    #[test]
+    fn plan_launch_without_arguments_uses_the_current_directory() {
+        let temp = TempDir::new("launch-cwd");
+        let launch = plan_launch(&Cli::default(), temp.path());
+        assert!(launch.files.is_empty());
+        assert_eq!(launch.root, temp.path());
+    }
+
+    #[test]
+    fn plan_launch_benchmark_targets_one_file() {
+        let temp = TempDir::new("launch-bench");
+        let cli = Cli {
+            bench: true,
+            bench_path: Some(PathBuf::from("sample.md")),
+            ..Cli::default()
+        };
+        let launch = plan_launch(&cli, temp.path());
+        assert_eq!(launch.files, vec![temp.path().join("sample.md")]);
+        assert_eq!(launch.root, temp.path());
+    }
+
+    #[test]
+    fn args_want_console_only_for_cli_modes() {
+        assert!(args_want_console(&args(&["--bench-startup", "a.md"])));
+        assert!(args_want_console(&args(&["--help"])));
+        assert!(args_want_console(&args(&["-h"])));
+        assert!(args_want_console(&args(&["--version"])));
+        assert!(!args_want_console(&args(&[])));
+        assert!(!args_want_console(&args(&["a.md"])));
+        assert!(!args_want_console(&args(&["."])));
+    }
 
     #[test]
     fn sidebar_wheel_scrolls_in_wheel_direction() {

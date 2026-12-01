@@ -7,6 +7,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::tabs::is_viewable_path;
+
 /// One visible row of the flattened tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeRow {
@@ -257,8 +259,13 @@ fn read_dir_sorted(dir: &Path) -> Vec<DirEntryData> {
         return entries;
     };
     for entry in read_dir.flatten() {
-        let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Hidden entries (`.git`, `.env`, …) and build/dependency caches are
+        // never shown; skip them before any metadata syscall.
+        if is_ignored_name(&name) {
+            continue;
+        }
+        let path = entry.path();
         let is_dir = match entry.file_type() {
             // `read_dir` reports symlinks as files; follow the link to decide
             // whether it points at a directory so it can be expanded.
@@ -268,12 +275,35 @@ fn read_dir_sorted(dir: &Path) -> Vec<DirEntryData> {
             Ok(kind) => kind.is_dir(),
             Err(_) => path.is_dir(),
         };
+        // Files the viewer cannot display (binaries, unknown extensions) are
+        // hidden from the tree instead of opening an error tab.
+        if !is_dir && !is_viewable_path(&path) {
+            continue;
+        }
         entries.push(DirEntryData { name, path, is_dir });
     }
     // Directories first, then case-insensitive name order. Compute the sort
     // keys once instead of lowercasing both names on every comparison.
     entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
     entries
+}
+
+/// Directory names that are always hidden from the sidebar (case-insensitive).
+const IGNORED_DIR_NAMES: &[&str] = &[
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".gradle",
+    ".idea",
+    ".vscode",
+];
+
+/// Whether a file/directory name should be hidden from the tree.
+///
+/// Every dot-prefixed name (`.git`, `.env`, …) is hidden along with common
+/// dependency/build directories such as `node_modules` and `target`.
+fn is_ignored_name(name: &str) -> bool {
+    name.starts_with('.') || IGNORED_DIR_NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// Filesystem-independent identity key for a path.
@@ -392,14 +422,39 @@ mod tests {
         root: PathBuf,
     }
 
+    fn temp_root(tag: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("qmdv-tree-{tag}-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    /// Owns a temporary directory and removes it on drop.
+    struct TempDir {
+        root: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            Self {
+                root: temp_root(tag),
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     impl TempTree {
         fn new(tag: &str) -> Self {
-            let unique = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let root = std::env::temp_dir()
-                .join(format!("qmdv-tree-{tag}-{}-{unique}", std::process::id()));
+            let root = temp_root(tag);
             std::fs::create_dir_all(root.join("sub")).expect("create sub");
             std::fs::write(root.join("b.md"), "# b\n").expect("write b");
             std::fs::write(root.join("a.txt"), "a\n").expect("write a");
@@ -567,5 +622,40 @@ mod tests {
         assert!(is_code(Path::new("main.rs")));
         assert!(is_code(Path::new("style.CSS")));
         assert!(!is_code(Path::new("README.md")));
+    }
+
+    #[test]
+    fn tree_hides_unviewable_files_and_ignored_directories() {
+        let temp = TempDir::new("filter");
+        std::fs::create_dir_all(temp.root.join(".git")).expect("create .git");
+        std::fs::create_dir_all(temp.root.join("node_modules")).expect("create node_modules");
+        std::fs::create_dir_all(temp.root.join("target")).expect("create target");
+        std::fs::create_dir_all(temp.root.join("src")).expect("create src");
+        std::fs::write(temp.root.join("notes.md"), "# notes\n").expect("write md");
+        std::fs::write(temp.root.join("main.rs"), "fn main() {}\n").expect("write rs");
+        std::fs::write(temp.root.join("photo.png"), b"\x89PNG\r\n").expect("write png");
+        std::fs::write(temp.root.join("data.bin"), b"\0\0\0").expect("write bin");
+        std::fs::write(temp.root.join(".hidden.md"), "# hidden\n").expect("write hidden");
+
+        let state = TreeState::new(&temp.root);
+        let listed = names(&state);
+        let root_name = temp.root.file_name().unwrap().to_string_lossy();
+        assert_eq!(listed[0], root_name);
+        assert!(listed.contains(&"src".to_owned()));
+        assert!(listed.contains(&"notes.md".to_owned()));
+        assert!(listed.contains(&"main.rs".to_owned()));
+        for hidden in [
+            ".git",
+            "node_modules",
+            "target",
+            "photo.png",
+            "data.bin",
+            ".hidden.md",
+        ] {
+            assert!(
+                !listed.contains(&hidden.to_owned()),
+                "{hidden} must be hidden from the tree"
+            );
+        }
     }
 }
