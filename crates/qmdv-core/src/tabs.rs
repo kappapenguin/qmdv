@@ -141,6 +141,12 @@ impl TabSet {
         &self.tabs
     }
 
+    /// Mutable access to every tab (e.g. to rescale scroll offsets on a DPI
+    /// change without losing the inactive tabs' positions).
+    pub fn tabs_mut(&mut self) -> &mut [Tab] {
+        &mut self.tabs
+    }
+
     pub fn active_id(&self) -> Option<TabId> {
         self.active
     }

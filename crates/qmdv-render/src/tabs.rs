@@ -69,8 +69,11 @@ impl TabBarStyle {
         Self {
             height: base.height * scale,
             font_size: base.font_size * scale,
+            padding_x: base.padding_x * scale,
+            tab_gap: base.tab_gap * scale,
+            min_width: base.min_width * scale,
+            max_width: base.max_width * scale,
             close_size: base.close_size * scale,
-            ..base
         }
     }
 }
@@ -351,6 +354,41 @@ mod tests {
         theme.base_font_size = 64.0;
         let at_4x = TabBarStyle::from_theme(&theme);
         assert!((at_4x.height - TabBarStyle::default().height * 4.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tab_width_metrics_scale_with_dpi() {
+        let base = TabBarStyle::default();
+        for (font_size, factor) in [(32.0, 2.0), (48.0, 3.0)] {
+            let mut theme = Theme::light();
+            theme.base_font_size = font_size;
+            let style = TabBarStyle::from_theme(&theme);
+            assert!((style.padding_x - base.padding_x * factor).abs() < 0.01);
+            assert!((style.tab_gap - base.tab_gap * factor).abs() < 0.01);
+            assert!((style.min_width - base.min_width * factor).abs() < 0.01);
+            assert!((style.max_width - base.max_width * factor).abs() < 0.01);
+            // The close button must always fit inside the smallest tab, or it
+            // would overlap the title after scaling.
+            assert!(
+                style.min_width >= style.close_size + style.padding_x * 2.0,
+                "min_width {} < close {} + padding {}",
+                style.min_width,
+                style.close_size,
+                style.padding_x
+            );
+            let items = items(&["a.md", "b.md"]);
+            let layout = TabBarLayout::compute(&items, 1600.0 * factor, style);
+            for tab in &layout.tabs {
+                assert!(tab.close.x + tab.close.width <= tab.rect.x + tab.rect.width + 0.01);
+            }
+        }
+        let mut theme = Theme::light();
+        theme.base_font_size = 32.0;
+        let at_2x = TabBarStyle::from_theme(&theme);
+        assert!(
+            (at_2x.min_width - TabBarStyle::default().min_width * 2.0).abs() < 0.01,
+            "min_width must scale with the DPI"
+        );
     }
 
     #[test]

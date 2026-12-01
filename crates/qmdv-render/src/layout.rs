@@ -24,8 +24,18 @@ use crate::media::{resolve_source, ImageRequest, ImageSource, MediaContext};
 use crate::mermaid::{self, MermaidRequest};
 use crate::theme::{Color, Theme};
 
-/// Horizontal indent applied per list/quote nesting level.
+/// Horizontal indent applied per list/quote nesting level, in logical pixels.
 const INDENT_STEP: f32 = 24.0;
+
+/// Indent step for the current physical font size.
+///
+/// `Theme::base_font_size` is in physical pixels (settings x zoom x DPI), so
+/// the nesting indent must follow it. Without this, 200% windows keep a 24px
+/// indent under a 36-48px body font, and list numbers / checkboxes overlap the
+/// body text.
+fn indent_step(theme: &Theme) -> f32 {
+    INDENT_STEP * (theme.base_font_size / 16.0).clamp(0.5, 4.0)
+}
 /// Vertical overscan (extra margin) applied around the viewport.
 const OVERSCAN_LINES: f32 = 2.0;
 /// Padding around a block-level image.
@@ -1552,12 +1562,12 @@ fn layout_details(
     if !open {
         return summary_height;
     }
-    let inner_width = (area.width - INDENT_STEP).max(1.0);
+    let inner_width = (area.width - indent_step(ctx.theme)).max(1.0);
     let inner = layout_blocks(
         ctx,
         blocks,
         Area {
-            x: area.x + INDENT_STEP,
+            x: area.x + indent_step(ctx.theme),
             y: area.y + summary_height,
             width: inner_width,
         },
@@ -1832,8 +1842,9 @@ fn layout_list(
     area: Area,
     out: &mut Vec<Line>,
 ) -> f32 {
-    let item_x = area.x + INDENT_STEP;
-    let item_width = (area.width - INDENT_STEP).max(1.0);
+    let indent = indent_step(ctx.theme);
+    let item_x = area.x + indent;
+    let item_width = (area.width - indent).max(1.0);
     let overscan = overscan(ctx.theme);
     let mut cur_y = area.y;
     let mut number = start;
@@ -1899,8 +1910,8 @@ fn layout_quote(
     out: &mut Vec<Line>,
 ) -> f32 {
     let alert = kind.is_alert();
-    let inner_x = area.x + INDENT_STEP;
-    let inner_width = (area.width - INDENT_STEP).max(1.0);
+    let inner_x = area.x + indent_step(ctx.theme);
+    let inner_width = (area.width - indent_step(ctx.theme)).max(1.0);
     let before = out.len();
     let mut content_y = area.y;
 
@@ -2728,7 +2739,7 @@ fn estimate_into(
         }
         BlockKind::Paragraph { inlines, .. } => estimate_paragraph(inlines, width, theme, media),
         BlockKind::List { items, .. } => {
-            let item_width = (width - INDENT_STEP).max(1.0);
+            let item_width = (width - indent_step(theme)).max(1.0);
             items
                 .iter()
                 .flat_map(|i| &i.blocks)
@@ -2736,7 +2747,7 @@ fn estimate_into(
                 .sum()
         }
         BlockKind::Quote { kind, blocks } => {
-            let inner_width = (width - INDENT_STEP).max(1.0);
+            let inner_width = (width - indent_step(theme)).max(1.0);
             let title = if kind.is_alert() {
                 theme.line_height_for(theme.base_font_size)
             } else {
@@ -2756,7 +2767,7 @@ fn estimate_into(
             let summary_height =
                 estimate_lines(inline_units(summary), width, theme.base_font_size, theme);
             if *open {
-                let inner_width = (width - INDENT_STEP).max(1.0);
+                let inner_width = (width - indent_step(theme)).max(1.0);
                 summary_height
                     + blocks
                         .iter()
@@ -3600,6 +3611,48 @@ mod tests {
                     .all(|g| g.byte_end <= fragment.text.len()));
             }
         }
+    }
+
+    #[test]
+    fn nesting_indent_follows_the_physical_font_size() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let doc = Document::parse("- item\n  - nested\n");
+        let mut normal = Theme::light();
+        let mut doubled = Theme::light();
+        // Isolate the nesting indent from the (separately tested) page margin.
+        normal.margin = 0.0;
+        doubled.margin = 0.0;
+        doubled.base_font_size *= 2.0;
+
+        assert!((indent_step(&normal) - INDENT_STEP).abs() < 0.01);
+        assert!((indent_step(&doubled) - INDENT_STEP * 2.0).abs() < 0.01);
+
+        let base_x = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &normal)
+            .iter()
+            .find(|line| line.marker.is_some())
+            .map(|line| line.x)
+            .expect("list item");
+        let dpi_x = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &doubled)
+            .iter()
+            .find(|line| line.marker.is_some())
+            .map(|line| line.x)
+            .expect("list item at 2x");
+        assert!(base_x > 0.0, "list items are indented: {base_x}");
+        assert!(
+            (dpi_x / base_x - 2.0).abs() < 0.01,
+            "indent must double with the DPI: {base_x} -> {dpi_x}"
+        );
+        // The nested item adds one more (scaled) step, so markers stay clear of
+        // the body text at 2x.
+        let nested_dpi = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &doubled)
+            .iter()
+            .filter(|line| line.marker.is_some())
+            .map(|line| line.x)
+            .next_back()
+            .expect("nested item");
+        assert!(nested_dpi >= dpi_x + INDENT_STEP * 2.0 - 0.01);
     }
 
     // --- Phase 3b: tables, task lists, alerts, links, footnotes, code bg ---

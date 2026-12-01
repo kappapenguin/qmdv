@@ -83,7 +83,9 @@ impl SettingsPanelStyle {
         let scale = (theme.base_font_size / 16.0).clamp(0.5, 4.0);
         let base = Self::default();
         Self {
-            width: base.width,
+            // The card keeps its logical 420px width on high DPI; `compute`
+            // clamps it to the window anyway.
+            width: base.width * scale,
             margin: base.margin * scale,
             padding: base.padding * scale,
             title_height: base.title_height * scale,
@@ -288,7 +290,9 @@ impl SettingsPanel {
                 text: info.label.to_owned(),
                 role: TextRole::Primary,
                 align: TextAlign::Left,
-                command: Some(info.id.to_owned()),
+                // The command name must stay visible while the key is being
+                // captured; only the right column shows the capture hint.
+                command: None,
             });
             texts.push(PanelText {
                 rect: Rect::new(
@@ -361,6 +365,15 @@ impl SettingsPanel {
     /// Whether a window-space point is inside the panel card.
     pub fn contains(&self, x: f32, y: f32) -> bool {
         contains(self.rect, x, y)
+    }
+
+    /// Visible clip of a content-space row, intersected with the scroll area so
+    /// rows never paint over the title strip or the footer.
+    pub fn row_clip(&self, rect: Rect) -> Rect {
+        intersect(
+            Rect::new(rect.x, rect.y - self.scroll, rect.width, rect.height),
+            self.content_rect,
+        )
     }
 
     /// Scroll amount so that `delta` moves the content without overshooting.
@@ -619,7 +632,15 @@ pub fn draw_settings_panel(
             SettingsAction::Close => ("閉じる".to_owned(), theme.menu_text),
             _ => continue,
         };
-        draw_centered(fonts, pixmap, &item_rect, &text, style.font_size, color);
+        draw_centered(
+            fonts,
+            pixmap,
+            &item_rect,
+            &text,
+            style.font_size,
+            color,
+            panel.row_clip(item.rect),
+        );
     }
 
     // Text rows (section labels, values, shortcut rows).
@@ -652,6 +673,7 @@ pub fn draw_settings_panel(
             style.font_size,
             color,
             row.align,
+            panel.row_clip(row.rect),
         );
     }
 
@@ -684,6 +706,12 @@ pub fn draw_settings_panel(
             style.font_size,
             color,
             TextAlign::Left,
+            Rect::new(
+                footer.x + style.padding * 0.5,
+                footer.y,
+                (footer.width - style.padding).max(0.0),
+                footer.height,
+            ),
         );
     }
 }
@@ -712,6 +740,7 @@ fn draw_centered(
     text: &str,
     font_size: f32,
     color: Color,
+    clip: Rect,
 ) {
     draw_aligned(
         fonts,
@@ -721,6 +750,7 @@ fn draw_centered(
         font_size,
         color,
         TextAlign::Center,
+        clip,
     );
 }
 
@@ -733,6 +763,7 @@ fn draw_aligned(
     font_size: f32,
     color: Color,
     align: TextAlign,
+    clip: Rect,
 ) {
     if text.is_empty() || rect.width <= 0.0 {
         return;
@@ -753,7 +784,8 @@ fn draw_aligned(
             y: rect.y + (rect.height - line_height) * 0.5,
             font_size,
             color,
-            clip: Rect::new(rect.x, rect.y, rect.width, rect.height),
+            // Buttons and rows are clipped to the scrollable content area.
+            clip,
         },
     );
 }
@@ -920,5 +952,100 @@ mod tests {
         let zoomed = SettingsPanelStyle::from_theme(&theme);
         assert!(zoomed.font_size > normal.font_size);
         assert!(zoomed.row_height > normal.row_height);
+        assert!(
+            zoomed.width > normal.width,
+            "the card width follows the DPI"
+        );
+    }
+
+    #[test]
+    fn high_dpi_panel_keeps_every_button_inside_the_card() {
+        let mut theme = Theme::light();
+        theme.base_font_size = 32.0; // 2× DPI
+        let panel = SettingsPanel::compute(1400.0, 1600.0, &theme, &Settings::default(), 0.0);
+        assert!(panel.rect.width <= 420.0 * 2.0 + 0.01);
+        assert!(panel.rect.width > 420.0, "2× card is twice as wide");
+        let left = panel.rect.x;
+        let right = panel.rect.x + panel.rect.width;
+        for item in &panel.items {
+            assert!(item.rect.x >= left - 0.01, "item starts left of the card");
+            assert!(
+                item.rect.x + item.rect.width <= right + 0.01,
+                "item {} overflows the card",
+                item.rect.x
+            );
+        }
+        // The theme buttons share the inner width without spilling over.
+        let theme_buttons: Vec<&PanelItem> = panel
+            .items
+            .iter()
+            .filter(|item| matches!(item.action, SettingsAction::SetTheme(_)))
+            .collect();
+        assert_eq!(theme_buttons.len(), 4);
+        assert!(
+            theme_buttons[3].rect.x + theme_buttons[3].rect.width
+                <= left + panel.rect.width - panel.style.padding + 0.01
+        );
+    }
+
+    #[test]
+    fn capture_hint_replaces_only_the_key_column() {
+        let panel =
+            SettingsPanel::compute(1000.0, 800.0, &Theme::light(), &Settings::default(), 0.0);
+        let label = panel
+            .texts
+            .iter()
+            .find(|row| row.text == "設定")
+            .expect("settings shortcut row");
+        assert_eq!(
+            label.command, None,
+            "the command name is not a capture slot"
+        );
+        let keys = panel
+            .texts
+            .iter()
+            .find(|row| row.command.as_deref() == Some("settings"))
+            .expect("key column");
+        assert_eq!(keys.text, "Ctrl+,");
+        // While capturing, only the right column would show the hint.
+        assert!(
+            panel
+                .texts
+                .iter()
+                .filter(|row| row.command.as_deref() == Some("settings"))
+                .count()
+                == 1
+        );
+    }
+
+    #[test]
+    fn row_clips_stay_inside_the_scroll_area() {
+        let panel =
+            SettingsPanel::compute(700.0, 480.0, &Theme::light(), &Settings::default(), 0.0);
+        let content = panel.content_rect;
+        // A row in the middle of the visible area keeps its full height.
+        let middle = Rect::new(content.x, content.y + content.height * 0.5, 100.0, 20.0);
+        let clip = panel.row_clip(middle);
+        assert!((clip.y - middle.y).abs() < 0.01);
+        assert!((clip.height - middle.height).abs() < 0.01);
+
+        // Scrolled to the bottom, a row above the viewport is fully clipped.
+        let scrolled = SettingsPanel::compute(
+            700.0,
+            480.0,
+            &Theme::light(),
+            &Settings::default(),
+            panel.max_scroll,
+        );
+        let above = Rect::new(content.x, content.y + 5.0, 100.0, 20.0);
+        let clip = scrolled.row_clip(above);
+        assert!(clip.height <= 0.01, "rows above the viewport are clipped");
+        assert!(clip.y >= content.y - 0.01);
+
+        // A row below the viewport is clipped at the content bottom.
+        let below = Rect::new(content.x, content.y + content.height - 4.0, 100.0, 20.0);
+        let clip = scrolled.row_clip(below);
+        assert!(clip.height <= 4.01);
+        assert!(clip.y + clip.height <= content.y + content.height + 0.01);
     }
 }

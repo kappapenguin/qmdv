@@ -378,12 +378,14 @@ impl KeySpec {
 
     /// Canonical form used for equality, conflict detection and lookups.
     ///
-    /// Shift is dropped for punctuation keys (the symbol already encodes it,
-    /// e.g. `+` on a US keyboard is Shift+`=`), and `=` / `_` are treated as
-    /// `+` / `-` so zoom shortcuts work on every layout.
+    /// `=` / `_` are treated as `+` / `-` so zoom shortcuts work on every
+    /// layout, and Shift is ignored for those two symbols because the symbol
+    /// itself already implies it (`Ctrl+Shift+=` on a US keyboard produces
+    /// `+`). Every other punctuation key keeps its Shift state, so bindings
+    /// such as `Ctrl+Shift+,` round-trip through saving, display and matching.
     pub fn canonical(&self) -> String {
         let key = canonical_key(&self.key);
-        let shift = self.shift && !is_punctuation_key(&key);
+        let shift = self.shift && !is_shift_implied_key(&key);
         let mut out = String::new();
         if self.ctrl {
             out.push_str("ctrl+");
@@ -508,12 +510,8 @@ fn canonical_key(key: &str) -> String {
     }
 }
 
-fn is_punctuation_key(key: &str) -> bool {
-    let mut chars = key.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) => !ch.is_alphanumeric(),
-        _ => false,
-    }
+fn is_shift_implied_key(key: &str) -> bool {
+    matches!(key, "+" | "-")
 }
 
 fn display_key(key: &str) -> String {
@@ -858,6 +856,32 @@ mod tests {
         let next = KeySpec::parse("Ctrl+Tab").unwrap();
         assert!(next.matches("tab", KeyModifiers::new(true, false, false, false)));
         assert!(!next.matches("tab", KeyModifiers::new(true, true, false, false)));
+    }
+
+    #[test]
+    fn shifted_punctuation_keys_round_trip_and_match() {
+        // `Ctrl+Shift+,` must survive save → load → display → match. The event
+        // side reports the logical `<` on a US layout; the app normalizes it to
+        // `,` + Shift, which is what `matches` receives here.
+        let spec = KeySpec::parse("Ctrl+Shift+,").expect("spec");
+        assert_eq!(spec.to_string(), "Ctrl+Shift+,");
+        assert_eq!(spec.canonical(), "ctrl+shift+,");
+        assert!(spec.matches(",", KeyModifiers::new(true, true, false, false)));
+        // Without Shift it is a different binding (the settings default).
+        assert!(!spec.matches(",", KeyModifiers::new(true, false, false, false)));
+        let plain = KeySpec::parse("Ctrl+,").expect("plain");
+        assert!(plain.matches(",", KeyModifiers::new(true, false, false, false)));
+        assert!(!plain.matches(",", KeyModifiers::new(true, true, false, false)));
+
+        // `Ctrl++` / `Ctrl+=` keep matching each other (Shift implied by `+`).
+        let zoom_in = KeySpec::parse("Ctrl++").expect("zoom");
+        assert!(zoom_in.matches("+", KeyModifiers::new(true, true, false, false)));
+        assert!(zoom_in.matches("=", KeyModifiers::new(true, false, false, false)));
+
+        // Super (Cmd) is normalized but stays distinct from Ctrl in the spec.
+        let cmd = KeySpec::parse("Cmd+Q").expect("cmd");
+        assert_eq!(cmd.canonical(), "super+q");
+        assert!(!cmd.matches("q", KeyModifiers::new(true, false, false, false)));
     }
 
     #[test]

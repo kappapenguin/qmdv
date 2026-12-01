@@ -91,6 +91,10 @@ const INITIAL_HEIGHT: f64 = 800.0;
 const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
 const SIDEBAR_MIN_WIDTH: f32 = 150.0;
 const SIDEBAR_MAX_RATIO: f32 = 0.6;
+/// Minimum logical width kept for the document body. Even in a very narrow
+/// window the drawer may never squeeze the body below this (or the window
+/// width), so `content_rect` can never become negative.
+const BODY_MIN_WIDTH: f32 = 160.0;
 const SPLITTER_WIDTH: f32 = 4.0;
 /// Logical size of the document body margin / block gap before DPI scaling.
 const BODY_MARGIN: f32 = 24.0;
@@ -140,11 +144,135 @@ struct Autoscroll {
 ///
 /// Positive `dy` (pointer below the anchor) scrolls down. Travel inside the
 /// dead zone stops the scroll, and non-finite input is treated as no motion.
-fn autoscroll_velocity(dy: f32) -> f32 {
-    if !dy.is_finite() || dy.abs() <= AUTOSCROLL_DEAD_ZONE {
+/// The dead zone and the speed cap are in physical pixels, so both follow the
+/// window DPI (a 200% window needs twice the pixel travel for the same feel).
+fn autoscroll_velocity(dy: f32, scale: f32) -> f32 {
+    let scale = sanitized_scale(scale);
+    if !dy.is_finite() || dy.abs() <= AUTOSCROLL_DEAD_ZONE * scale {
         return 0.0;
     }
-    (dy * AUTOSCROLL_GAIN).clamp(-AUTOSCROLL_MAX_SPEED, AUTOSCROLL_MAX_SPEED)
+    (dy * AUTOSCROLL_GAIN).clamp(-AUTOSCROLL_MAX_SPEED * scale, AUTOSCROLL_MAX_SPEED * scale)
+}
+
+/// One integration step of an autoscroll session.
+///
+/// Returns the new scroll offset and whether it actually moved. At the top or
+/// bottom edge the requested velocity no longer changes the offset, and the
+/// caller must not schedule a redraw for an idle timer.
+fn autoscroll_step(scroll_y: f32, max_scroll: f32, velocity: f32, dt: f32) -> (f32, bool) {
+    if !scroll_y.is_finite() || !max_scroll.is_finite() || !velocity.is_finite() || !dt.is_finite()
+    {
+        return (scroll_y, false);
+    }
+    let next = (scroll_y + velocity * dt).clamp(0.0, max_scroll.max(0.0));
+    let moved = (next - scroll_y).abs() > 0.0001;
+    (next, moved)
+}
+
+/// Physical-pixel scale with a safe fallback for non-finite / zero values.
+fn sanitized_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.max(0.1)
+    } else {
+        1.0
+    }
+}
+
+/// Rescale every tab's scroll offset by `ratio` (DPI changes).
+///
+/// Inactive tabs must keep their relative position too; scaling only the active
+/// tab leaves background tabs at a stale physical offset.
+fn rescale_tab_scrolls(tabs: &mut TabSet, ratio: f32) {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return;
+    }
+    for tab in tabs.tabs_mut() {
+        if tab.scroll_y.is_finite() {
+            tab.scroll_y *= ratio;
+        } else {
+            tab.scroll_y = 0.0;
+        }
+    }
+}
+
+/// Whether a configurable shortcut may fire for this key press.
+///
+/// Auto-repeat is ignored (holding a key must not reopen the file dialog or
+/// close several tabs); plain modifier-less bindings are suspended while the
+/// search bar is open (typing is text, not a command) or an IME composition is
+/// in progress. Shortcuts with Ctrl/Alt/Cmd stay available everywhere.
+fn shortcut_allowed(
+    repeat: bool,
+    has_command_modifier: bool,
+    search_open: bool,
+    composing: bool,
+) -> bool {
+    if repeat || composing {
+        return false;
+    }
+    has_command_modifier || !search_open
+}
+
+/// What the search bar does with a key press while it is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchKeyAction {
+    /// Close the bar (Esc).
+    Close,
+    /// Move to the next / previous match (Enter / F3).
+    Step { forward: bool },
+    /// Delete the last query character.
+    Backspace,
+    /// Append the event text to the query.
+    InsertText,
+    /// Not a search key: let the shortcut table and scrolling handle it.
+    Pass,
+}
+
+/// Route a key press to the open search bar.
+///
+/// Digit and shifted-symbol keys are plain text: they must edit the query and
+/// never reach the `Ctrl+1..9` tab selection or a single-key shortcut.
+fn search_key_action(
+    code: Option<KeyCode>,
+    shift: bool,
+    command_modifier: bool,
+    composing: bool,
+    has_text: bool,
+) -> SearchKeyAction {
+    match code {
+        Some(KeyCode::Escape) => SearchKeyAction::Close,
+        Some(KeyCode::Enter) | Some(KeyCode::F3) => SearchKeyAction::Step { forward: !shift },
+        Some(KeyCode::Backspace) if !command_modifier && !composing => SearchKeyAction::Backspace,
+        _ if !command_modifier && !composing && has_text => SearchKeyAction::InsertText,
+        _ => SearchKeyAction::Pass,
+    }
+}
+
+/// 0-based tab index for a `Ctrl+1..9` press.
+///
+/// Requires Ctrl (Cmd is accepted as the macOS command modifier) and rejects
+/// Alt/Shift, so typing digits — with or without Shift — never switches tabs.
+fn tab_select_index(physical: PhysicalKey, modifiers: ModifiersState) -> Option<usize> {
+    let PhysicalKey::Code(code) = physical else {
+        return None;
+    };
+    let index = match code {
+        KeyCode::Digit1 => 0,
+        KeyCode::Digit2 => 1,
+        KeyCode::Digit3 => 2,
+        KeyCode::Digit4 => 3,
+        KeyCode::Digit5 => 4,
+        KeyCode::Digit6 => 5,
+        KeyCode::Digit7 => 6,
+        KeyCode::Digit8 => 7,
+        KeyCode::Digit9 => 8,
+        _ => return None,
+    };
+    let command = modifiers.control_key() || modifiers.super_key();
+    if !command || modifiers.alt_key() || modifiers.shift_key() {
+        return None;
+    }
+    Some(index)
 }
 
 /// Whether pressing `button` ends an active autoscroll session.
@@ -328,13 +456,12 @@ fn plan_launch(cli: &Cli, cwd: &Path) -> Launch {
 }
 
 /// Whether the launch needs a console for CLI output.
+///
+/// Any dash-prefixed argument counts, so the "unknown option" error branch can
+/// attach to the launching terminal and actually show its message (GUI
+/// subsystem builds have no console otherwise).
 fn args_want_console(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--bench-startup" | "--help" | "-h" | "--version" | "-V"
-        )
-    })
+    args.iter().any(|arg| arg.starts_with('-'))
 }
 
 /// Reattach to the launching terminal so `--bench-startup` / `--help` /
@@ -386,6 +513,10 @@ fn main() {
     let cli = match parse_args(&args) {
         Ok(cli) => cli,
         Err(message) => {
+            // The pre-check above already attached the console for dash
+            // arguments, but make it explicit in case the argument list was
+            // unusual (e.g. `-` alone).
+            ensure_console();
             eprintln!("qmdv: {message}");
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -595,14 +726,21 @@ fn ui_size(physical_w: u32, physical_h: u32) -> (f32, f32) {
 }
 
 /// Physical drawer width limits for a physical window width and scale.
+///
+/// The drawer can never consume the whole window: even in an extremely narrow
+/// window it leaves [`BODY_MIN_WIDTH`] (or whatever width exists) for the body,
+/// so `content_rect` never gets a negative width.
 fn sidebar_limits_for(width: f32, scale: f32) -> (f32, f32) {
-    let scale = if scale.is_finite() {
-        scale.max(0.1)
+    let scale = sanitized_scale(scale);
+    let width = if width.is_finite() {
+        width.max(0.0)
     } else {
-        1.0
+        0.0
     };
-    let min = SIDEBAR_MIN_WIDTH * scale;
-    let max = (width * SIDEBAR_MAX_RATIO).max(min);
+    let available = (width - BODY_MIN_WIDTH * scale).max(0.0);
+    let preferred_min = SIDEBAR_MIN_WIDTH * scale;
+    let min = preferred_min.min(available);
+    let max = (width * SIDEBAR_MAX_RATIO).clamp(min, available.max(min));
     (min, max)
 }
 
@@ -725,6 +863,26 @@ fn build_shortcut_index(settings: &Settings) -> HashMap<String, String> {
     index
 }
 
+/// Canonical lookup keys for a key spec, including the Ctrl↔Cmd (Super) alias.
+///
+/// The first entry is the spec itself; when exactly one of Ctrl/Super is set,
+/// the swapped spelling is appended so macOS `Cmd` events find the `Ctrl`
+/// defaults and vice versa.
+fn shortcut_canonical_candidates(spec: &KeySpec) -> Vec<String> {
+    let mut keys = vec![spec.canonical()];
+    if spec.ctrl != spec.super_key {
+        let alias = KeySpec {
+            ctrl: spec.super_key,
+            shift: spec.shift,
+            alt: spec.alt,
+            super_key: spec.ctrl,
+            key: spec.key.clone(),
+        };
+        keys.push(alias.canonical());
+    }
+    keys
+}
+
 /// Whether two settings snapshots require a full layout/glyph reset.
 fn settings_appearance_differs(a: &Settings, b: &Settings) -> bool {
     a.theme != b.theme
@@ -744,7 +902,7 @@ fn min_deadline(current: Option<Instant>, candidate: Option<Instant>) -> Option<
 
 /// Convert a `winit` key event into a normalized [`KeySpec`].
 fn event_key_spec(event: &winit::event::KeyEvent, modifiers: ModifiersState) -> Option<KeySpec> {
-    let key = event_key_name(event)?;
+    let key = event_key_name(event, modifiers.shift_key())?;
     KeySpec::new(
         modifiers.control_key(),
         modifiers.shift_key(),
@@ -758,10 +916,17 @@ fn event_key_spec(event: &winit::event::KeyEvent, modifiers: ModifiersState) -> 
 ///
 /// Logical characters win (layout aware); named keys cover function keys and
 /// navigation; the physical code is only a fallback for dead/composition keys.
-fn event_key_name(event: &winit::event::KeyEvent) -> Option<String> {
+/// While Shift is held, shifted symbols are mapped back to their base key so a
+/// binding such as `Ctrl+Shift+,` round-trips through capture and matching.
+fn event_key_name(event: &winit::event::KeyEvent, shift: bool) -> Option<String> {
     if let Key::Character(text) = &event.logical_key {
         let mut chars = text.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if shift {
+                if let Some(base) = unshift_symbol(ch) {
+                    return Some(base.to_owned());
+                }
+            }
             return Some(ch.to_lowercase().collect());
         }
     }
@@ -771,6 +936,36 @@ fn event_key_name(event: &winit::event::KeyEvent) -> Option<String> {
         }
     }
     physical_key_name(event.physical_key)
+}
+
+/// Physical base key of a symbol produced with Shift on a US layout.
+///
+/// `+` and `_` are intentionally absent: they are treated as the unshifted
+/// `=` / `-` spellings through [`qmdv_core::settings::KeySpec::canonical`], so
+/// capturing `Ctrl++` keeps displaying `Ctrl++`.
+fn unshift_symbol(ch: char) -> Option<&'static str> {
+    Some(match ch {
+        '!' => "1",
+        '@' => "2",
+        '#' => "3",
+        '$' => "4",
+        '%' => "5",
+        '^' => "6",
+        '&' => "7",
+        '*' => "8",
+        '(' => "9",
+        ')' => "0",
+        '<' => ",",
+        '>' => ".",
+        '?' => "/",
+        ':' => ";",
+        '"' => "'",
+        '{' => "[",
+        '}' => "]",
+        '|' => "\\",
+        '~' => "`",
+        _ => return None,
+    })
 }
 
 fn named_key_name(key: NamedKey) -> Option<&'static str> {
@@ -873,6 +1068,23 @@ fn physical_key_name(key: PhysicalKey) -> Option<String> {
         KeyCode::Minus => "-",
         KeyCode::Equal => "=",
         KeyCode::Backquote => "`",
+        // Numpad fallback: `Ctrl++` / `Ctrl+=` and digits work from the keypad
+        // when the logical key is dead or unidentified.
+        KeyCode::NumpadAdd => "+",
+        KeyCode::NumpadSubtract => "-",
+        KeyCode::NumpadMultiply => "*",
+        KeyCode::NumpadDivide => "/",
+        KeyCode::NumpadDecimal => ".",
+        KeyCode::Numpad0 => "0",
+        KeyCode::Numpad1 => "1",
+        KeyCode::Numpad2 => "2",
+        KeyCode::Numpad3 => "3",
+        KeyCode::Numpad4 => "4",
+        KeyCode::Numpad5 => "5",
+        KeyCode::Numpad6 => "6",
+        KeyCode::Numpad7 => "7",
+        KeyCode::Numpad8 => "8",
+        KeyCode::Numpad9 => "9",
         _ => return None,
     };
     Some(name.to_owned())
@@ -1473,6 +1685,10 @@ impl WindowState {
 
     /// Advance the autoscroll integration. Returns the next timer deadline
     /// while a session is active (used to drive `ControlFlow::WaitUntil`).
+    ///
+    /// A redraw is requested only when the scroll offset actually moved: at an
+    /// edge the velocity can stay non-zero while the view is pinned, and an
+    /// unconditional redraw would spin the CPU at 60 fps for nothing.
     fn autoscroll_tick(&mut self, now: Instant) -> Option<Instant> {
         let mut session = self.autoscroll?;
         let due = session.last_tick + AUTOSCROLL_TICK;
@@ -1486,12 +1702,35 @@ impl WindowState {
             .clamp(0.0, 0.05);
         session.last_tick = now;
         self.autoscroll = Some(session);
-        let velocity = autoscroll_velocity(self.cursor.1 - session.anchor.1);
+        let velocity = autoscroll_velocity(self.cursor.1 - session.anchor.1, self.scale);
         if velocity != 0.0 {
-            self.scroll_by(velocity * dt);
-            self.request_redraw();
+            let max = self.max_scroll();
+            let current = self.active_scroll_y();
+            let (next, moved) = autoscroll_step(current, max, velocity, dt);
+            if moved {
+                self.set_active_scroll(next);
+                self.request_redraw();
+            }
         }
         Some(now + AUTOSCROLL_TICK)
+    }
+
+    /// Scroll offset of the active tab (0 without a tab).
+    fn active_scroll_y(&self) -> f32 {
+        self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0)
+    }
+
+    /// Move the active tab to an absolute scroll offset without touching the
+    /// overlay-scrollbar linger timer.
+    fn set_active_scroll(&mut self, scroll: f32) {
+        if !scroll.is_finite() {
+            return;
+        }
+        self.clear_selection();
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.scroll_y = scroll;
+        }
+        self.mark_scrolled();
     }
 
     /// The overlay scrollbar for the active tab, if the content overflows.
@@ -1835,13 +2074,17 @@ impl WindowState {
         }
         let ratio = dpi_ratio(new_scale, self.scale);
         self.scale = new_scale;
-        if let Some(tab) = self.tabs.active_mut() {
-            tab.scroll_y *= ratio;
-        }
+        // Every tab (not only the active one) keeps its relative position.
+        rescale_tab_scrolls(&mut self.tabs, ratio);
         self.tree_scroll *= ratio;
-        let width = self.sidebar_width * ratio;
-        let (min, max) = self.sidebar_limits();
-        self.sidebar_width = width.clamp(min, max);
+        // `ScaleFactorChanged` can arrive before the matching `Resized`, so the
+        // physical window size here may still be the old one. Rescale now and
+        // let `redraw` / `Resized` clamp the drawer once the new width is known.
+        if self.sidebar_width.is_finite() {
+            self.sidebar_width = (self.sidebar_width * ratio).max(0.0);
+        } else {
+            self.sidebar_width = SIDEBAR_DEFAULT_WIDTH * new_scale;
+        }
         self.clear_selection();
         self.splitter_drag = false;
         self.scrollbar_drag = None;
@@ -1849,6 +2092,11 @@ impl WindowState {
         // every height cache (fonts, margins and scroll sizes all changed).
         self.apply_theme();
         self.last_scale = new_scale;
+    }
+
+    /// Radius of the middle-click autoscroll indicator in physical pixels.
+    fn autoscroll_indicator_radius(&self) -> f32 {
+        AUTOSCROLL_INDICATOR_RADIUS * self.scale
     }
 
     /// Adopt new settings values (the app owns the canonical copy).
@@ -1882,6 +2130,9 @@ impl WindowState {
 
     /// Open/close the settings overlay.
     fn toggle_settings_panel(&mut self) {
+        // The overlay is modal: an active autoscroll would keep scrolling the
+        // body behind it.
+        self.stop_autoscroll();
         self.settings_open = !self.settings_open;
         self.settings_capture = None;
         self.context_menu = None;
@@ -2102,6 +2353,9 @@ impl WindowState {
     }
 
     fn open_search(&mut self) {
+        // Keyboard focus moves to the search bar: stop the autoscroll session
+        // so it cannot fight with typing / arrow navigation.
+        self.stop_autoscroll();
         if !self.search.begin() {
             // Already open: Ctrl+F only refocuses, keeping the match cursor.
             self.update_ime_cursor_area();
@@ -2265,7 +2519,9 @@ impl WindowState {
         self.physical_h = size.height.max(1);
         self.last_scale = self.scale;
 
-        // Re-clamp after resize / scale changes or new measurements.
+        // The settled physical width is known now: clamp the drawer (a DPI
+        // change rescales it before `Resized` arrives) and the scroll offsets.
+        self.sidebar_width = self.clamped_sidebar_width();
         self.clamp_scroll();
         self.clamp_tree_scroll();
 
@@ -2321,6 +2577,7 @@ impl WindowState {
         let toolbar_state = self.toolbar_state();
         let tab_bar_top = self.body_top() - self.tab_bar_height();
         let toolbar_hover = self.toolbar_hover;
+        let autoscroll_radius = self.autoscroll_indicator_radius();
         let menu_style = ContextMenuStyle::from_theme(&self.theme);
         let context_menu = self.context_menu.clone();
         // Computed before the pixmap borrow: the panel geometry needs `self`.
@@ -2485,7 +2742,7 @@ impl WindowState {
                     pixmap,
                     session.anchor.0,
                     session.anchor.1,
-                    AUTOSCROLL_INDICATOR_RADIUS,
+                    autoscroll_radius,
                     &self.theme,
                 );
             }
@@ -2827,13 +3084,19 @@ impl App {
     }
 
     /// Command id triggered by a key event, if any.
+    ///
+    /// The lookup accepts the macOS `Cmd` (Super) / `Ctrl` aliasing in both
+    /// directions, so the `Ctrl+O` default also fires on `Cmd+O` and a
+    /// `Cmd+…` binding works with `Ctrl` on other platforms.
     fn match_shortcut(
         &self,
         event: &winit::event::KeyEvent,
         modifiers: ModifiersState,
     ) -> Option<String> {
         let spec = event_key_spec(event, modifiers)?;
-        self.shortcut_index.get(&spec.canonical()).cloned()
+        shortcut_canonical_candidates(&spec)
+            .into_iter()
+            .find_map(|key| self.shortcut_index.get(&key).cloned())
     }
 
     /// Scroll the settings panel by `delta` logical pixels.
@@ -3615,6 +3878,12 @@ impl App {
     }
 
     fn open_dialog(&mut self, window_id: WindowId) {
+        // A modal native dialog must not fight with a running autoscroll.
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            if state.stop_autoscroll() {
+                state.request_redraw();
+            }
+        }
         let file = rfd::FileDialog::new()
             .set_title("ファイルを開く")
             .add_filter(
@@ -3643,6 +3912,12 @@ impl App {
     ///
     /// Open tabs and their file watchers are kept; only the tree changes.
     fn open_folder_dialog(&mut self, window_id: WindowId) {
+        // A modal native dialog must not fight with a running autoscroll.
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            if state.stop_autoscroll() {
+                state.request_redraw();
+            }
+        }
         let folder = rfd::FileDialog::new()
             .set_title("フォルダを開く")
             .pick_folder();
@@ -4346,10 +4621,12 @@ impl App {
                 }
                 return;
             }
-            if let Some(command) = self.match_shortcut(&event, modifiers) {
-                if command == "settings" {
-                    self.run_shortcut_command(event_loop, window_id, "settings");
-                    return;
+            if !event.repeat {
+                if let Some(command) = self.match_shortcut(&event, modifiers) {
+                    if command == "settings" {
+                        self.run_shortcut_command(event_loop, window_id, "settings");
+                        return;
+                    }
                 }
             }
             // Wheel-less scrolling for keyboard users.
@@ -4385,65 +4662,68 @@ impl App {
             }
         }
 
-        // Settings shortcuts run before the document and the search input, so
-        // a remapped command works everywhere. Plain characters never match a
-        // binding, so typing in the search bar is unaffected.
-        if let Some(command) = self.match_shortcut(&event, modifiers) {
-            if self.run_shortcut_command(event_loop, window_id, &command) {
-                return;
-            }
-        }
+        // Keyboard priority: search-bar input → IME guard → configurable
+        // shortcuts → `Ctrl+1..9` → scrolling.
+        let (search_open, composing) = self
+            .windows
+            .get(&window_id)
+            .map(|state| {
+                (
+                    state.search.open,
+                    state.ime_enabled && !state.search.preedit.is_empty(),
+                )
+            })
+            .unwrap_or((false, false));
+        let shift = modifiers.shift_key();
+        let command_modifier =
+            modifiers.control_key() || modifiers.super_key() || modifiers.alt_key();
 
-        // Ctrl+1..9 select a tab by position (not rebindable).
-        if self.handle_command(window_id, event.physical_key) {
-            return;
-        }
-        if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
-            return;
-        }
-
-        // Search input mode: typed characters edit the query, Enter/F3 move
-        // between matches and Esc closes the bar.
-        if let Some(state) = self.windows.get_mut(&window_id) {
-            if state.search.open {
-                let command =
-                    modifiers.control_key() || modifiers.super_key() || modifiers.alt_key();
-                let code = match event.physical_key {
-                    PhysicalKey::Code(code) => Some(code),
-                    _ => None,
-                };
-                match code {
-                    Some(KeyCode::Escape) => {
+        // 1. Search bar input comes first: while it is open, typed characters
+        //    (digits `1`..`9` and shifted symbols included) edit the query and
+        //    must never reach tab selection or a modifier-less shortcut.
+        if search_open {
+            let code = match event.physical_key {
+                PhysicalKey::Code(code) => Some(code),
+                _ => None,
+            };
+            match search_key_action(
+                code,
+                shift,
+                command_modifier,
+                composing,
+                event.text.is_some(),
+            ) {
+                SearchKeyAction::Close => {
+                    if let Some(state) = self.windows.get_mut(&window_id) {
                         state.close_search();
                         state.request_redraw();
-                        return;
                     }
-                    Some(KeyCode::Enter) => {
-                        state.search_step(!modifiers.shift_key());
+                    return;
+                }
+                SearchKeyAction::Step { forward } => {
+                    if let Some(state) = self.windows.get_mut(&window_id) {
+                        state.search_step(forward);
                         state.request_redraw();
-                        return;
                     }
-                    Some(KeyCode::F3) => {
-                        state.search_step(!modifiers.shift_key());
-                        state.request_redraw();
-                        return;
-                    }
-                    Some(KeyCode::Backspace) if !command => {
+                    return;
+                }
+                SearchKeyAction::Backspace => {
+                    if let Some(state) = self.windows.get_mut(&window_id) {
                         state.pop_search_char();
                         state.request_redraw();
-                        return;
                     }
-                    _ => {}
+                    return;
                 }
-                // Do not append raw key text while an IME composition is
-                // active; the committed text arrives via `Ime::Commit`.
-                let composing = state.ime_enabled && !state.search.preedit.is_empty();
-                if !command && !composing {
-                    if let Some(text) = event.text.as_ref() {
+                SearchKeyAction::InsertText => {
+                    // Control characters are filtered; if nothing remains this
+                    // falls through to the normal shortcut/scroll handling.
+                    if let Some(state) = self.windows.get_mut(&window_id) {
                         let mut changed = false;
-                        for ch in text.chars().filter(|ch| !ch.is_control()) {
-                            state.push_search_char(ch);
-                            changed = true;
+                        if let Some(text) = event.text.as_ref() {
+                            for ch in text.chars().filter(|ch| !ch.is_control()) {
+                                state.push_search_char(ch);
+                                changed = true;
+                            }
                         }
                         if changed {
                             state.request_redraw();
@@ -4451,7 +4731,33 @@ impl App {
                         }
                     }
                 }
+                SearchKeyAction::Pass => {}
             }
+        }
+
+        // 2. Configurable shortcuts. Auto-repeat never runs a command, and
+        //    plain single-key bindings are suspended while typing in the
+        //    search bar or composing with the IME (that text is not a command).
+        if shortcut_allowed(event.repeat, command_modifier, search_open, composing) {
+            if let Some(command) = self.match_shortcut(&event, modifiers) {
+                if self.run_shortcut_command(event_loop, window_id, &command) {
+                    return;
+                }
+            }
+        }
+
+        // 3. Ctrl+1..9 select a tab by position (not rebindable). The command
+        //    modifier is required and Alt/Shift are rejected, so plain digits
+        //    (or `!@#$%^&*(`) never switch tabs. IME composition wins over the
+        //    key so the committed text is not interrupted.
+        if !event.repeat
+            && !composing
+            && self.handle_command(window_id, event.physical_key, modifiers)
+        {
+            return;
+        }
+        if command_modifier {
+            return;
         }
 
         // Function keys for search navigation outside the search bar.
@@ -4532,22 +4838,16 @@ impl App {
 
     /// Handle the remaining hard-coded commands (`Ctrl+1..9` tab selection).
     /// Everything else is driven by the configurable shortcut table.
-    fn handle_command(&mut self, window_id: WindowId, physical: PhysicalKey) -> bool {
-        let PhysicalKey::Code(code) = physical else {
+    fn handle_command(
+        &mut self,
+        window_id: WindowId,
+        physical: PhysicalKey,
+        modifiers: ModifiersState,
+    ) -> bool {
+        let Some(index) = tab_select_index(physical, modifiers) else {
             return false;
         };
-        match code {
-            KeyCode::Digit1 => self.select_tab(window_id, 0),
-            KeyCode::Digit2 => self.select_tab(window_id, 1),
-            KeyCode::Digit3 => self.select_tab(window_id, 2),
-            KeyCode::Digit4 => self.select_tab(window_id, 3),
-            KeyCode::Digit5 => self.select_tab(window_id, 4),
-            KeyCode::Digit6 => self.select_tab(window_id, 5),
-            KeyCode::Digit7 => self.select_tab(window_id, 6),
-            KeyCode::Digit8 => self.select_tab(window_id, 7),
-            KeyCode::Digit9 => self.select_tab(window_id, 8),
-            _ => return false,
-        }
+        self.select_tab(window_id, index);
         true
     }
 
@@ -4829,6 +5129,11 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.windows.get_mut(&id) {
                     state.physical_w = size.width.max(1);
                     state.physical_h = size.height.max(1);
+                    // The anchor is in physical pixels and the viewport changed.
+                    state.stop_autoscroll();
+                    // Clamp the drawer against the *new* physical width (a DPI
+                    // event may have rescaled it before this resize arrived).
+                    state.sidebar_width = state.clamped_sidebar_width();
                     // Body width/height changed: caret offsets are stale.
                     state.clear_selection();
                     state.scrollbar_drag = None;
@@ -4908,29 +5213,56 @@ impl ApplicationHandler<UserEvent> for App {
                         state.request_redraw();
                         return;
                     }
-                    // Scrollbar drag keeps the grabbed point under the pointer.
-                    if let Some(drag) = state.scrollbar_drag {
-                        if let Some(geometry) = state.scrollbar_geometry() {
-                            let scroll = geometry.scroll_for_grab(drag.grab_offset, state.cursor.1);
-                            state.set_body_scroll(scroll);
+                    // Modal overlays: while the settings panel, a context menu
+                    // or a scrollbar drag is active, only the overlay itself
+                    // tracks the pointer. The body/toolbar behind it must not
+                    // change hover state or the cursor icon.
+                    if state.settings_open
+                        || state.context_menu.is_some()
+                        || state.scrollbar_drag.is_some()
+                    {
+                        let mut changed = false;
+                        if state.toolbar_hover.take().is_some() {
+                            changed = true;
+                        }
+                        if state.scrollbar_hover {
+                            state.scrollbar_hover = false;
+                            changed = true;
+                        }
+                        if state.pointer_cursor {
+                            state.pointer_cursor = false;
+                            state.window.set_cursor(CursorIcon::Default);
+                        }
+                        // Scrollbar drag keeps the grabbed point under the pointer.
+                        if let Some(drag) = state.scrollbar_drag {
+                            if let Some(geometry) = state.scrollbar_geometry() {
+                                let scroll =
+                                    geometry.scroll_for_grab(drag.grab_offset, state.cursor.1);
+                                state.set_body_scroll(scroll);
+                                state.request_redraw();
+                            }
+                        }
+                        // Context menu row hover is the only background-free
+                        // hover state updated while an overlay is open.
+                        if state.context_menu.is_some() {
+                            let style = ContextMenuStyle::from_theme(&state.theme);
+                            let hover = state.context_menu.as_ref().and_then(|(menu, _)| {
+                                menu.hover_at(state.cursor.0, state.cursor.1, style)
+                            });
+                            if let Some((menu, _)) = state.context_menu.as_mut() {
+                                if menu.hover != hover {
+                                    menu.hover = hover;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
                             state.request_redraw();
                         }
+                        return;
                     }
 
                     let mut changed = false;
-                    // Context menu row hover.
-                    if state.context_menu.is_some() {
-                        let style = ContextMenuStyle::from_theme(&state.theme);
-                        let hover = state.context_menu.as_ref().and_then(|(menu, _)| {
-                            menu.hover_at(state.cursor.0, state.cursor.1, style)
-                        });
-                        if let Some((menu, _)) = state.context_menu.as_mut() {
-                            if menu.hover != hover {
-                                menu.hover = hover;
-                                changed = true;
-                            }
-                        }
-                    }
                     // Toolbar button hover.
                     let toolbar_hover = if state.cursor.1 < state.toolbar_height() {
                         state.toolbar_layout().hit(state.cursor.0, state.cursor.1)
@@ -5339,6 +5671,9 @@ mod tests {
         assert!(args_want_console(&args(&["--help"])));
         assert!(args_want_console(&args(&["-h"])));
         assert!(args_want_console(&args(&["--version"])));
+        // Unknown options must attach the console so the error is visible.
+        assert!(args_want_console(&args(&["--unknown"])));
+        assert!(args_want_console(&args(&["a.md", "-x"])));
         assert!(!args_want_console(&args(&[])));
         assert!(!args_want_console(&args(&["a.md"])));
         assert!(!args_want_console(&args(&["."])));
@@ -5629,22 +5964,323 @@ mod tests {
     #[test]
     fn autoscroll_velocity_has_a_dead_zone_and_clamps() {
         // Inside ±8 px nothing moves, including the exact edges.
-        assert_eq!(autoscroll_velocity(0.0), 0.0);
-        assert_eq!(autoscroll_velocity(8.0), 0.0);
-        assert_eq!(autoscroll_velocity(-8.0), 0.0);
-        assert_eq!(autoscroll_velocity(4.0), 0.0);
+        assert_eq!(autoscroll_velocity(0.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(8.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(-8.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(4.0, 1.0), 0.0);
         // Outside the dead zone the speed is proportional (6 px/s per px).
-        assert!((autoscroll_velocity(20.0) - 120.0).abs() < 1e-4);
-        assert!((autoscroll_velocity(-20.0) + 120.0).abs() < 1e-4);
-        assert!(autoscroll_velocity(80.0) > autoscroll_velocity(20.0));
+        assert!((autoscroll_velocity(20.0, 1.0) - 120.0).abs() < 1e-4);
+        assert!((autoscroll_velocity(-20.0, 1.0) + 120.0).abs() < 1e-4);
+        assert!(autoscroll_velocity(80.0, 1.0) > autoscroll_velocity(20.0, 1.0));
         // The magnitude is capped at 1500 px/s in both directions.
-        assert_eq!(autoscroll_velocity(300.0), AUTOSCROLL_MAX_SPEED);
-        assert_eq!(autoscroll_velocity(-300.0), -AUTOSCROLL_MAX_SPEED);
-        assert_eq!(autoscroll_velocity(1.0e9), AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(300.0, 1.0), AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(-300.0, 1.0), -AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(1.0e9, 1.0), AUTOSCROLL_MAX_SPEED);
         // Non-finite offsets are treated as no motion.
-        assert_eq!(autoscroll_velocity(f32::NAN), 0.0);
-        assert_eq!(autoscroll_velocity(f32::INFINITY), 0.0);
-        assert_eq!(autoscroll_velocity(f32::NEG_INFINITY), 0.0);
+        assert_eq!(autoscroll_velocity(f32::NAN, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(f32::INFINITY, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(f32::NEG_INFINITY, 1.0), 0.0);
+    }
+
+    #[test]
+    fn autoscroll_metrics_follow_the_dpi_scale() {
+        // The dead zone and the speed cap are physical pixels: at 2× they both
+        // double while the gain stays in physical px/s per px.
+        assert_eq!(autoscroll_velocity(8.0, 2.0), 0.0);
+        assert_eq!(autoscroll_velocity(16.0, 2.0), 0.0);
+        assert!(autoscroll_velocity(17.0, 2.0) > 0.0);
+        assert_eq!(autoscroll_velocity(1000.0, 2.0), AUTOSCROLL_MAX_SPEED * 2.0);
+        assert_eq!(autoscroll_velocity(1.0e9, 2.0), AUTOSCROLL_MAX_SPEED * 2.0);
+        // Invalid scales fall back to 1×; zero is treated as the 0.1 floor.
+        assert_eq!(autoscroll_velocity(300.0, f32::NAN), AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(300.0, 0.0), AUTOSCROLL_MAX_SPEED * 0.1);
+    }
+
+    #[test]
+    fn autoscroll_step_reports_movement_only_inside_the_document() {
+        // Normal movement: the offset changes and a redraw is warranted.
+        let (next, moved) = autoscroll_step(100.0, 500.0, 600.0, 0.016);
+        assert!(moved);
+        assert!((next - 109.6).abs() < 0.01);
+
+        // Pinned to the bottom: non-zero velocity, no movement, no redraw.
+        let (next, moved) = autoscroll_step(500.0, 500.0, 600.0, 0.016);
+        assert_eq!(next, 500.0);
+        assert!(!moved);
+
+        // Pinned to the top while scrolling up.
+        let (next, moved) = autoscroll_step(0.0, 500.0, -600.0, 0.016);
+        assert_eq!(next, 0.0);
+        assert!(!moved);
+
+        // A tiny sub-pixel movement is treated as no movement.
+        let (_, moved) = autoscroll_step(100.0, 500.0, 0.001, 0.001);
+        assert!(!moved);
+
+        // Degenerate input never moves.
+        assert!(!autoscroll_step(f32::NAN, 500.0, 600.0, 0.016).1);
+        assert!(!autoscroll_step(100.0, f32::NAN, 600.0, 0.016).1);
+        assert!(!autoscroll_step(100.0, 500.0, f32::NAN, 0.016).1);
+    }
+
+    #[test]
+    fn ctrl_digits_select_tabs_but_shifted_digits_do_not() {
+        let ctrl = ModifiersState::CONTROL;
+        for (code, index) in [
+            (KeyCode::Digit1, 0),
+            (KeyCode::Digit5, 4),
+            (KeyCode::Digit9, 8),
+        ] {
+            assert_eq!(tab_select_index(PhysicalKey::Code(code), ctrl), Some(index));
+        }
+        // Cmd (Super) is the macOS command modifier.
+        assert_eq!(
+            tab_select_index(PhysicalKey::Code(KeyCode::Digit2), ModifiersState::SUPER),
+            Some(1)
+        );
+        // Plain digits, Shift+digit (e.g. `!`), and Alt+digit never select.
+        assert_eq!(
+            tab_select_index(PhysicalKey::Code(KeyCode::Digit1), ModifiersState::empty()),
+            None
+        );
+        assert_eq!(
+            tab_select_index(
+                PhysicalKey::Code(KeyCode::Digit1),
+                ModifiersState::CONTROL | ModifiersState::SHIFT
+            ),
+            None
+        );
+        assert_eq!(
+            tab_select_index(
+                PhysicalKey::Code(KeyCode::Digit1),
+                ModifiersState::CONTROL | ModifiersState::ALT
+            ),
+            None
+        );
+        // Non-digit keys are not tab selections.
+        assert_eq!(
+            tab_select_index(PhysicalKey::Code(KeyCode::KeyA), ctrl),
+            None
+        );
+    }
+
+    #[test]
+    fn search_bar_keeps_digits_and_symbols_as_text() {
+        // `1`..`9` are plain text in the search bar: never a tab switch.
+        for code in [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ] {
+            assert_eq!(
+                search_key_action(Some(code), false, false, false, true),
+                SearchKeyAction::InsertText
+            );
+        }
+        // Shifted symbols (`!@#$%^&*(`) are text too.
+        for code in [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ] {
+            assert_eq!(
+                search_key_action(Some(code), true, false, false, true),
+                SearchKeyAction::InsertText
+            );
+        }
+
+        // Editing/navigation keys stay dedicated.
+        assert_eq!(
+            search_key_action(Some(KeyCode::Escape), false, false, false, false),
+            SearchKeyAction::Close
+        );
+        assert_eq!(
+            search_key_action(Some(KeyCode::Enter), false, false, false, false),
+            SearchKeyAction::Step { forward: true }
+        );
+        assert_eq!(
+            search_key_action(Some(KeyCode::Enter), true, false, false, false),
+            SearchKeyAction::Step { forward: false }
+        );
+        assert_eq!(
+            search_key_action(Some(KeyCode::Backspace), false, false, false, false),
+            SearchKeyAction::Backspace
+        );
+
+        // Command shortcuts (Ctrl+F, Ctrl+C, ...) pass through to the table.
+        assert_eq!(
+            search_key_action(Some(KeyCode::KeyF), false, true, false, true),
+            SearchKeyAction::Pass
+        );
+        // While composing, keys belong to the IME: no text, no shortcut.
+        assert_eq!(
+            search_key_action(Some(KeyCode::Digit1), false, false, true, true),
+            SearchKeyAction::Pass
+        );
+        // Backspace does not delete query text mid-composition.
+        assert_eq!(
+            search_key_action(Some(KeyCode::Backspace), false, false, true, false),
+            SearchKeyAction::Pass
+        );
+        // Keys without text are not inserted.
+        assert_eq!(
+            search_key_action(Some(KeyCode::ArrowDown), false, false, false, false),
+            SearchKeyAction::Pass
+        );
+
+        // End to end: the routed characters really land in the query while the
+        // digit keys stay unusable as tab selection.
+        use qmdv_core::doc::Document;
+        let doc = Document::parse("plain\n");
+        let mut ui = search_ui_with(&doc, "");
+        for ch in "123456789!@#$%^&*(".chars() {
+            ui.push(ch);
+        }
+        assert_eq!(ui.query(), "123456789!@#$%^&*(");
+        assert_eq!(
+            tab_select_index(PhysicalKey::Code(KeyCode::Digit1), ModifiersState::empty()),
+            None
+        );
+    }
+
+    #[test]
+    fn plain_shortcuts_are_suspended_while_typing_or_composing() {
+        // Ctrl/Cmd shortcuts always work.
+        assert!(shortcut_allowed(false, true, false, false));
+        assert!(shortcut_allowed(false, true, true, false));
+        // Plain single keys only fire outside the search bar.
+        assert!(shortcut_allowed(false, false, false, false));
+        assert!(!shortcut_allowed(false, false, true, false));
+        // IME composition blocks everything, including Ctrl shortcuts.
+        assert!(!shortcut_allowed(false, false, false, true));
+        assert!(!shortcut_allowed(false, true, false, true));
+        // Auto-repeat never fires a command, even with Ctrl.
+        assert!(!shortcut_allowed(true, true, false, false));
+        assert!(!shortcut_allowed(true, false, false, false));
+    }
+
+    #[test]
+    fn shifted_symbols_normalize_to_their_physical_key() {
+        assert_eq!(unshift_symbol('<'), Some(","));
+        assert_eq!(unshift_symbol('>'), Some("."));
+        assert_eq!(unshift_symbol('!'), Some("1"));
+        assert_eq!(unshift_symbol(')'), Some("0"));
+        assert_eq!(unshift_symbol('?'), Some("/"));
+        assert_eq!(unshift_symbol(':'), Some(";"));
+        assert_eq!(unshift_symbol('"'), Some("'"));
+        // `+` / `_` stay literal: their Shift is implied by the symbol itself.
+        assert_eq!(unshift_symbol('+'), None);
+        assert_eq!(unshift_symbol('_'), None);
+        assert_eq!(unshift_symbol('a'), None);
+
+        // A `Ctrl+Shift+,` binding matches the normalized event key.
+        let spec = KeySpec::parse("Ctrl+Shift+,").expect("spec");
+        assert!(spec.matches(
+            ",",
+            qmdv_core::settings::KeyModifiers::new(true, true, false, false)
+        ));
+    }
+
+    #[test]
+    fn numpad_keys_fall_back_to_their_symbols() {
+        assert_eq!(
+            physical_key_name(PhysicalKey::Code(KeyCode::NumpadAdd)),
+            Some("+".to_owned())
+        );
+        assert_eq!(
+            physical_key_name(PhysicalKey::Code(KeyCode::NumpadSubtract)),
+            Some("-".to_owned())
+        );
+        assert_eq!(
+            physical_key_name(PhysicalKey::Code(KeyCode::Numpad0)),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            physical_key_name(PhysicalKey::Code(KeyCode::Numpad9)),
+            Some("9".to_owned())
+        );
+        // The zoom-in default matches the keypad `+`.
+        let zoom_in = KeySpec::parse("Ctrl++").expect("zoom");
+        let key = physical_key_name(PhysicalKey::Code(KeyCode::NumpadAdd)).expect("numpad");
+        assert!(zoom_in.matches(
+            &key,
+            qmdv_core::settings::KeyModifiers::new(true, true, false, false)
+        ));
+    }
+
+    #[test]
+    fn cmd_and_ctrl_shortcuts_share_the_defaults() {
+        let index = build_shortcut_index(&Settings::default());
+        // A macOS Cmd+O event (Super) finds the Ctrl+O default.
+        let cmd_o = KeySpec::parse("Super+O").expect("cmd");
+        let candidates = shortcut_canonical_candidates(&cmd_o);
+        assert!(candidates.contains(&"super+o".to_owned()));
+        assert!(candidates.contains(&"ctrl+o".to_owned()));
+        let command = candidates.iter().find_map(|key| index.get(key)).cloned();
+        assert_eq!(command.as_deref(), Some("open_file"));
+
+        // The reverse direction works for a Super binding.
+        let ctrl_o = KeySpec::parse("Ctrl+O").expect("ctrl");
+        assert!(shortcut_canonical_candidates(&ctrl_o).contains(&"super+o".to_owned()));
+
+        // Without Ctrl/Super there is nothing to alias.
+        let plain = KeySpec::parse("F3").expect("f3");
+        assert_eq!(shortcut_canonical_candidates(&plain), vec!["f3"]);
+    }
+
+    #[test]
+    fn dpi_change_rescales_every_tab_scroll() {
+        let mut tabs = TabSet::new();
+        let first = tabs.open_text(None, "first\n");
+        let second = tabs.open_text(None, "second\n");
+        tabs.tab_mut(first).unwrap().scroll_y = 100.0;
+        tabs.tab_mut(second).unwrap().scroll_y = 250.0;
+
+        rescale_tab_scrolls(&mut tabs, 2.0);
+        assert_eq!(tabs.tab(first).unwrap().scroll_y, 200.0);
+        assert_eq!(tabs.tab(second).unwrap().scroll_y, 500.0);
+
+        // Invalid ratios are ignored (no NaNs, no zeroing).
+        rescale_tab_scrolls(&mut tabs, f32::NAN);
+        rescale_tab_scrolls(&mut tabs, 0.0);
+        assert_eq!(tabs.tab(first).unwrap().scroll_y, 200.0);
+        assert_eq!(tabs.tab(second).unwrap().scroll_y, 500.0);
+    }
+
+    #[test]
+    fn narrow_windows_keep_the_sidebar_inside_the_window() {
+        // 200px window: the drawer leaves room for the body and never exceeds
+        // the window width, so `content_rect` cannot get a negative width.
+        let (min, max) = sidebar_limits_for(200.0, 1.0);
+        assert!(min <= max);
+        assert!(max <= 200.0 - BODY_MIN_WIDTH + 0.01);
+        assert!(200.0_f32.clamp(min, max) <= 200.0);
+        assert!(200.0 - 200.0_f32.clamp(min, max) - SPLITTER_WIDTH >= 0.0);
+
+        // A 0px / non-finite window collapses to zero instead of going negative.
+        assert_eq!(sidebar_limits_for(0.0, 1.0), (0.0, 0.0));
+        assert_eq!(sidebar_limits_for(f32::NAN, 1.0), (0.0, 0.0));
+
+        // Normal windows keep the 60% cap and the 150px minimum.
+        let (min, max) = sidebar_limits_for(1000.0, 1.0);
+        assert!((min - SIDEBAR_MIN_WIDTH).abs() < 0.01);
+        assert!((max - 600.0).abs() < 0.01);
+
+        // On 2× DPI the body minimum scales too.
+        let (_, max) = sidebar_limits_for(800.0, 2.0);
+        assert!(max <= 800.0 - BODY_MIN_WIDTH * 2.0 + 0.01);
     }
 
     #[test]
