@@ -425,13 +425,16 @@ impl Theme {
     }
 
     /// Horizontal padding inside a table cell.
+    ///
+    /// `base_font_size` is in physical pixels, so the upper bound must allow a
+    /// 4× DPI window (the old 16 px cap made tables cramped on high DPI).
     pub fn table_pad_x(&self) -> f32 {
-        (self.base_font_size * 0.5).clamp(4.0, 16.0)
+        (self.base_font_size * 0.5).clamp(4.0, 64.0)
     }
 
     /// Vertical padding inside a table cell.
     pub fn table_pad_y(&self) -> f32 {
-        (self.base_font_size * 0.22).clamp(2.0, 8.0)
+        (self.base_font_size * 0.22).clamp(2.0, 32.0)
     }
 }
 

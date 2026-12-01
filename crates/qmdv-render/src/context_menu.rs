@@ -64,8 +64,10 @@ impl Default for ContextMenuStyle {
 }
 
 impl ContextMenuStyle {
+    /// The upper bound covers a 4× DPI window; the theme font size is in
+    /// physical pixels, so the menu keeps its logical size on high DPI.
     pub fn from_theme(theme: &Theme) -> Self {
-        let scale = (theme.base_font_size / 16.0).clamp(0.75, 1.6);
+        let scale = (theme.base_font_size / 16.0).clamp(0.5, 4.0);
         let base = Self::default();
         Self {
             item_height: base.item_height * scale,

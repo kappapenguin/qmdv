@@ -118,9 +118,12 @@ impl Default for ToolbarStyle {
 }
 
 impl ToolbarStyle {
-    /// Scale the fixed metrics with the theme's base font size (zoom).
+    /// Scale the fixed metrics with the theme's base font size (zoom × DPI).
+    ///
+    /// The upper bound covers a 4× DPI window so the toolbar never shrinks
+    /// relative to the (physical) body text on high-DPI displays.
     pub fn from_theme(theme: &Theme) -> Self {
-        let scale = (theme.base_font_size / 16.0).clamp(0.75, 1.6);
+        let scale = (theme.base_font_size / 16.0).clamp(0.5, 4.0);
         let base = Self::default();
         Self {
             height: base.height * scale,
@@ -384,6 +387,15 @@ mod tests {
         let zoomed = ToolbarStyle::from_theme(&theme);
         assert!(zoomed.height > normal.height);
         assert!(zoomed.button_size > normal.button_size);
+    }
+
+    #[test]
+    fn toolbar_metrics_keep_scaling_up_to_4x_dpi() {
+        let mut theme = Theme::light();
+        theme.base_font_size = 64.0;
+        let style = ToolbarStyle::from_theme(&theme);
+        assert!((style.height - ToolbarStyle::default().height * 4.0).abs() < 0.01);
+        assert!((style.button_size - ToolbarStyle::default().button_size * 4.0).abs() < 0.01);
     }
 
     #[test]

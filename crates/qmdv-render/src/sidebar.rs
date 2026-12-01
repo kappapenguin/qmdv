@@ -40,9 +40,12 @@ impl Default for SidebarStyle {
 }
 
 impl SidebarStyle {
-    /// Scale the fixed metrics with the theme's base font size (zoom).
+    /// Scale the fixed metrics with the theme's base font size (zoom × DPI).
+    ///
+    /// The upper bound covers a 4× DPI window so the drawer never shrinks
+    /// relative to the (physical) body text on high-DPI displays.
     pub fn from_theme(theme: &Theme) -> Self {
-        let scale = (theme.base_font_size / 16.0).clamp(0.75, 1.6);
+        let scale = (theme.base_font_size / 16.0).clamp(0.5, 4.0);
         let base = Self::default();
         Self {
             row_height: base.row_height * scale,

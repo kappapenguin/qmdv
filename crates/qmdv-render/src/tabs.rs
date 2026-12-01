@@ -59,9 +59,12 @@ impl Default for TabBarStyle {
 }
 
 impl TabBarStyle {
-    /// Metrics scaled by the theme's body font size (zoom level).
+    /// Metrics scaled by the theme's body font size (zoom × window DPI).
+    ///
+    /// The upper bound covers a 4× DPI window so the chrome never shrinks
+    /// relative to the (physical) body text on high-DPI displays.
     pub fn from_theme(theme: &Theme) -> Self {
-        let scale = (theme.base_font_size / 16.0).clamp(0.75, 1.6);
+        let scale = (theme.base_font_size / 16.0).clamp(0.5, 4.0);
         let base = Self::default();
         Self {
             height: base.height * scale,
@@ -333,6 +336,21 @@ mod tests {
             (zoomed.close_size / zoomed.font_size - normal.close_size / normal.font_size).abs()
                 < 0.001
         );
+    }
+
+    #[test]
+    fn tab_metrics_keep_scaling_up_to_4x_dpi() {
+        // The theme font size is physical, so a 200% / 400% window must scale
+        // the tab bar instead of hitting the old 1.6 cap.
+        let mut theme = Theme::light();
+        theme.base_font_size = 32.0;
+        let at_2x = TabBarStyle::from_theme(&theme);
+        assert!((at_2x.height - TabBarStyle::default().height * 2.0).abs() < 0.01);
+        assert!((at_2x.close_size - TabBarStyle::default().close_size * 2.0).abs() < 0.01);
+
+        theme.base_font_size = 64.0;
+        let at_4x = TabBarStyle::from_theme(&theme);
+        assert!((at_4x.height - TabBarStyle::default().height * 4.0).abs() < 0.01);
     }
 
     #[test]

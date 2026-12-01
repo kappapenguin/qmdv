@@ -41,6 +41,21 @@ impl ScrollbarGeometry {
     /// Compute the scrollbar for `rect` (the body pane) or `None` when the
     /// content fits in the viewport / the geometry is degenerate.
     pub fn compute(content_h: f32, viewport_h: f32, scroll_y: f32, rect: Rect) -> Option<Self> {
+        Self::compute_with_width(content_h, viewport_h, scroll_y, rect, SCROLLBAR_WIDTH)
+    }
+
+    /// Like [`Self::compute`], but with a device-scaled bar width.
+    ///
+    /// The viewer works in physical pixels, so the app passes
+    /// `SCROLLBAR_WIDTH * window_scale`. The minimum thumb height keeps its
+    /// logical size by following the same ratio.
+    pub fn compute_with_width(
+        content_h: f32,
+        viewport_h: f32,
+        scroll_y: f32,
+        rect: Rect,
+        width: f32,
+    ) -> Option<Self> {
         if !content_h.is_finite()
             || !viewport_h.is_finite()
             || !scroll_y.is_finite()
@@ -51,22 +66,22 @@ impl ScrollbarGeometry {
         {
             return None;
         }
-        if rect.width < SCROLLBAR_WIDTH || rect.height <= 1.0 || viewport_h <= 0.0 {
+        let width = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            SCROLLBAR_WIDTH
+        };
+        if rect.width < width || rect.height <= 1.0 || viewport_h <= 0.0 {
             return None;
         }
         if content_h <= viewport_h {
             return None;
         }
         let max_scroll = content_h - viewport_h;
-        let track = Rect::new(
-            rect.x + rect.width - SCROLLBAR_WIDTH,
-            rect.y,
-            SCROLLBAR_WIDTH,
-            rect.height,
-        );
+        let track = Rect::new(rect.x + rect.width - width, rect.y, width, rect.height);
         let ratio = (viewport_h / content_h).clamp(0.0, 1.0);
-        let thumb_height =
-            (track.height * ratio).clamp(SCROLLBAR_MIN_THUMB.min(track.height), track.height);
+        let min_thumb = SCROLLBAR_MIN_THUMB * (width / SCROLLBAR_WIDTH).max(0.1);
+        let thumb_height = (track.height * ratio).clamp(min_thumb.min(track.height), track.height);
         let travel = (track.height - thumb_height).max(0.0);
         let clamped = scroll_y.clamp(0.0, max_scroll);
         let thumb_y = if travel > 0.0 && max_scroll > 0.0 {
@@ -74,7 +89,7 @@ impl ScrollbarGeometry {
         } else {
             track.y
         };
-        let thumb = Rect::new(track.x, thumb_y, SCROLLBAR_WIDTH, thumb_height);
+        let thumb = Rect::new(track.x, thumb_y, width, thumb_height);
         Some(Self {
             track,
             thumb,
@@ -128,7 +143,17 @@ impl ScrollbarGeometry {
 
 /// Whether `x` is inside the hover band at the right edge of `rect`.
 pub fn in_hover_zone(x: f32, rect: Rect) -> bool {
-    x.is_finite() && x >= rect.x + rect.width - SCROLLBAR_HOVER_MARGIN && x <= rect.x + rect.width
+    in_hover_zone_with_margin(x, rect, SCROLLBAR_HOVER_MARGIN)
+}
+
+/// Like [`in_hover_zone`], with a device-scaled hover margin (physical px).
+pub fn in_hover_zone_with_margin(x: f32, rect: Rect, margin: f32) -> bool {
+    let margin = if margin.is_finite() && margin > 0.0 {
+        margin
+    } else {
+        SCROLLBAR_HOVER_MARGIN
+    };
+    x.is_finite() && x >= rect.x + rect.width - margin && x <= rect.x + rect.width
 }
 
 /// Draw the scrollbar. The track is only drawn while hovered/dragged.
@@ -281,6 +306,38 @@ mod tests {
             rect
         ));
         assert!(!in_hover_zone(f32::NAN, rect));
+    }
+
+    #[test]
+    fn scaled_bar_width_and_hover_margin_follow_the_dpi() {
+        let geometry =
+            ScrollbarGeometry::compute_with_width(900.0, 300.0, 0.0, body(), SCROLLBAR_WIDTH * 2.0)
+                .unwrap();
+        assert_eq!(geometry.track.width, SCROLLBAR_WIDTH * 2.0);
+        assert_eq!(geometry.track.x, 500.0 - SCROLLBAR_WIDTH * 2.0);
+        assert_eq!(geometry.thumb.width, SCROLLBAR_WIDTH * 2.0);
+        // The minimum thumb keeps its logical size at 2× DPI.
+        let short = ScrollbarGeometry::compute_with_width(
+            30_000.0,
+            300.0,
+            0.0,
+            body(),
+            SCROLLBAR_WIDTH * 2.0,
+        )
+        .unwrap();
+        assert!(short.thumb.height >= SCROLLBAR_MIN_THUMB * 2.0 - 0.01);
+
+        let rect = body();
+        assert!(in_hover_zone_with_margin(
+            rect.x + rect.width - 1.0,
+            rect,
+            SCROLLBAR_HOVER_MARGIN * 2.0
+        ));
+        assert!(!in_hover_zone_with_margin(
+            rect.x + rect.width - SCROLLBAR_HOVER_MARGIN * 2.0 - 1.0,
+            rect,
+            SCROLLBAR_HOVER_MARGIN * 2.0
+        ));
     }
 
     #[test]

@@ -28,7 +28,10 @@ use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_F
 use qmdv_render::context_menu::{
     draw_context_menu, ContextMenu, ContextMenuStyle, MenuAction, MenuItem,
 };
-use qmdv_render::scrollbar::{draw_scrollbar, in_hover_zone, ScrollbarGeometry, ScrollbarHit};
+use qmdv_render::scrollbar::{
+    draw_scrollbar, in_hover_zone_with_margin, ScrollbarGeometry, ScrollbarHit,
+    SCROLLBAR_HOVER_MARGIN, SCROLLBAR_WIDTH,
+};
 use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
 use qmdv_render::settings_panel::{draw_settings_panel, SettingsAction, SettingsPanel};
 use qmdv_render::sidebar::{
@@ -46,7 +49,7 @@ use qmdv_render::{
 };
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -82,10 +85,17 @@ qmdv は Markdown とコードの**閲覧に特化した**軽量ビューアで�
 "#;
 const INITIAL_WIDTH: f64 = 1000.0;
 const INITIAL_HEIGHT: f64 = 800.0;
+/// Drawer metrics in logical pixels. The window itself works in physical
+/// pixels, so these are multiplied by the window scale before use.
 const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
 const SIDEBAR_MIN_WIDTH: f32 = 150.0;
 const SIDEBAR_MAX_RATIO: f32 = 0.6;
 const SPLITTER_WIDTH: f32 = 4.0;
+/// Logical size of the document body margin / block gap before DPI scaling.
+const BODY_MARGIN: f32 = 24.0;
+const BODY_BLOCK_GAP: f32 = 8.0;
+/// Small offset used when scrolling to a heading / search match (logical px).
+const SCROLL_MARGIN: f32 = 8.0;
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.1;
@@ -458,16 +468,107 @@ fn resolve_theme_dark(
     }
 }
 
-/// Build the render theme for the current settings + zoom.
-fn build_theme(settings: &Settings, os_dark: bool, zoom: f32) -> Theme {
+/// Build the render theme for the current settings, zoom and window scale.
+///
+/// Everything the renderer draws is in physical pixels, so the body font size
+/// is `font_size × zoom × window_scale`.
+fn build_theme(settings: &Settings, os_dark: bool, zoom: f32, scale: f32) -> Theme {
     let dark = resolve_theme_dark(settings.theme, &settings.custom_theme, os_dark);
     let mut theme = Theme::for_dark(dark);
     if settings.theme == ThemeMode::Custom {
         apply_custom_colors(&mut theme, &settings.custom_theme);
     }
-    theme.font_weight = settings.font_weight;
-    theme.base_font_size = settings.font_size * zoom;
+    apply_physical_metrics(
+        &mut theme,
+        settings.font_size,
+        settings.font_weight,
+        zoom,
+        scale,
+    );
     theme
+}
+
+/// Translate the logical typography metrics into the physical pixel space.
+///
+/// The body font size follows both the zoom and the window DPI. The page
+/// margins only follow the DPI: zooming a page should not change its margins.
+fn apply_physical_metrics(
+    theme: &mut Theme,
+    font_size: f32,
+    font_weight: u16,
+    zoom: f32,
+    scale: f32,
+) {
+    let scale = if scale.is_finite() {
+        scale.max(0.1)
+    } else {
+        1.0
+    };
+    theme.font_weight = font_weight;
+    theme.base_font_size = font_size * zoom * scale;
+    theme.margin = BODY_MARGIN * scale;
+    theme.block_gap = BODY_BLOCK_GAP * scale;
+}
+
+/// Resolve the window scale with an optional `QMDV_FORCE_SCALE` debug override.
+///
+/// `QMDV_FORCE_SCALE` (1.0..=4.0) lets the app lay out and shape text for a
+/// simulated DPI without changing the real window DPI, which is how high-DPI
+/// sharpness is verified on a 100% display. Invalid values keep the real scale.
+fn scale_with_override(window_scale: f32, forced: Option<f32>) -> f32 {
+    let real = if window_scale.is_finite() {
+        window_scale.max(0.1)
+    } else {
+        1.0
+    };
+    forced
+        .filter(|scale| scale.is_finite() && (1.0..=4.0).contains(scale))
+        .unwrap_or(real)
+}
+
+fn effective_scale(window_scale: f32) -> f32 {
+    let forced = std::env::var("QMDV_FORCE_SCALE")
+        .ok()
+        .and_then(|value| value.trim().parse::<f32>().ok());
+    scale_with_override(window_scale, forced)
+}
+
+/// Ratio applied to physical scroll offsets / drawer width on a DPI change.
+fn dpi_ratio(new_scale: f32, old_scale: f32) -> f32 {
+    if new_scale.is_finite() && old_scale.is_finite() && old_scale > 0.0 {
+        new_scale / old_scale
+    } else {
+        1.0
+    }
+}
+
+/// Window size in device (physical) pixels. The viewer lays out, draws and hit
+/// tests in this single coordinate space.
+fn ui_size(physical_w: u32, physical_h: u32) -> (f32, f32) {
+    (physical_w as f32, physical_h as f32)
+}
+
+/// Physical drawer width limits for a physical window width and scale.
+fn sidebar_limits_for(width: f32, scale: f32) -> (f32, f32) {
+    let scale = if scale.is_finite() {
+        scale.max(0.1)
+    } else {
+        1.0
+    };
+    let min = SIDEBAR_MIN_WIDTH * scale;
+    let max = (width * SIDEBAR_MAX_RATIO).max(min);
+    (min, max)
+}
+
+/// Convert a wheel event into a document scroll delta in physical pixels.
+///
+/// `LineDelta` is in notches, so it is multiplied by the current physical line
+/// height. `PixelDelta` is already in physical pixels on every platform.
+fn wheel_scroll_delta(delta: MouseScrollDelta, line_height: f32, scroll_lines: f32) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => -y * line_height * scroll_lines,
+        MouseScrollDelta::PixelDelta(pos) => -pos.y as f32,
+    }
 }
 
 /// Overlay the custom-theme color map onto a base palette. Unknown keys and
@@ -915,6 +1016,8 @@ struct WindowState {
     sidebar_style: SidebarStyle,
     search_style: SearchBarStyle,
     scale: f32,
+    /// Scale used by the last frame (DPI-change detection).
+    last_scale: f32,
     physical_w: u32,
     physical_h: u32,
     pixmap: Option<Pixmap>,
@@ -976,14 +1079,14 @@ impl WindowState {
             .map_err(|e| format!("failed to create softbuffer context: {e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone())
             .map_err(|e| format!("failed to create softbuffer surface: {e}"))?;
-        let scale = window.scale_factor() as f32;
+        let scale = effective_scale(window.scale_factor() as f32);
         let size = window.inner_size();
         let mut renderers = HashMap::new();
         for tab in tabs.tabs() {
             renderers.insert(tab.id, Renderer::new());
         }
 
-        let theme = build_theme(settings, dark, 1.0);
+        let theme = build_theme(settings, dark, 1.0, scale);
         // An explicit launch root (directory argument / current dir) wins,
         // then the active file's parent, then the process working directory.
         let root = tree_root
@@ -1024,6 +1127,7 @@ impl WindowState {
             sidebar_style: SidebarStyle::from_theme(&theme),
             search_style: SearchBarStyle::from_theme(&theme),
             scale,
+            last_scale: scale,
             physical_w: size.width.max(1),
             physical_h: size.height.max(1),
             pixmap: None,
@@ -1034,7 +1138,7 @@ impl WindowState {
             sidebar,
             sidebar_mode: SidebarMode::Tree,
             sidebar_open: true,
-            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH * scale,
             tree_scroll: 0.0,
             splitter_drag: false,
             pointer_cursor: false,
@@ -1054,30 +1158,50 @@ impl WindowState {
         })
     }
 
-    fn logical_size(&self) -> (f32, f32) {
-        let scale = self.scale.max(0.1);
-        (
-            self.physical_w as f32 / scale,
-            self.physical_h as f32 / scale,
-        )
+    /// Window width in device (physical) pixels.
+    fn ui_width(&self) -> f32 {
+        ui_size(self.physical_w, self.physical_h).0
+    }
+
+    /// Window height in device (physical) pixels.
+    fn ui_height(&self) -> f32 {
+        ui_size(self.physical_w, self.physical_h).1
+    }
+
+    /// Physical drawer width limits (minimum 150 logical px, at most 60%).
+    fn sidebar_limits(&self) -> (f32, f32) {
+        sidebar_limits_for(self.ui_width(), self.scale)
     }
 
     fn clamped_sidebar_width(&self) -> f32 {
-        let (width, _) = self.logical_size();
-        let max = (width * SIDEBAR_MAX_RATIO).max(SIDEBAR_MIN_WIDTH);
-        self.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, max)
+        let (min, max) = self.sidebar_limits();
+        self.sidebar_width.clamp(min, max)
     }
 
     fn set_sidebar_width(&mut self, width: f32) {
         if !width.is_finite() {
             return;
         }
-        let (window_width, _) = self.logical_size();
-        let max = (window_width * SIDEBAR_MAX_RATIO).max(SIDEBAR_MIN_WIDTH);
-        self.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, max);
+        let (min, max) = self.sidebar_limits();
+        self.sidebar_width = width.clamp(min, max);
         // Body width changed: selection offsets and scroll extent are stale.
         self.clear_selection();
         self.clamp_scroll();
+    }
+
+    /// Splitter width in physical pixels.
+    fn splitter_width(&self) -> f32 {
+        SPLITTER_WIDTH * self.scale
+    }
+
+    /// Overlay scrollbar width in physical pixels.
+    fn scrollbar_width(&self) -> f32 {
+        SCROLLBAR_WIDTH * self.scale
+    }
+
+    /// Hover band width that reveals the overlay scrollbar (physical px).
+    fn scrollbar_hover_margin(&self) -> f32 {
+        SCROLLBAR_HOVER_MARGIN * self.scale
     }
 
     fn toolbar_height(&self) -> f32 {
@@ -1094,8 +1218,7 @@ impl WindowState {
     }
 
     fn toolbar_layout(&self) -> ToolbarLayout {
-        let (width, _) = self.logical_size();
-        ToolbarLayout::compute(width, self.toolbar_style)
+        ToolbarLayout::compute(self.ui_width(), self.toolbar_style)
     }
 
     fn toolbar_state(&self) -> ToolbarState {
@@ -1137,10 +1260,10 @@ impl WindowState {
     }
 
     fn content_rect(&self) -> Rect {
-        let (width, height) = self.logical_size();
+        let (width, height) = (self.ui_width(), self.ui_height());
         let sidebar = self.sidebar_visible_width();
         let splitter = if self.sidebar_open {
-            SPLITTER_WIDTH
+            self.splitter_width()
         } else {
             0.0
         };
@@ -1151,7 +1274,7 @@ impl WindowState {
     }
 
     fn sidebar_rect(&self) -> Rect {
-        let (_, height) = self.logical_size();
+        let height = self.ui_height();
         let y = self.body_top();
         let width = self.sidebar_visible_width();
         Rect::new(0.0, y, width, (height - y).max(0.0))
@@ -1163,11 +1286,11 @@ impl WindowState {
     }
 
     fn splitter_rect(&self) -> Rect {
-        let (_, height) = self.logical_size();
+        let height = self.ui_height();
         let y = self.body_top();
         let x = self.sidebar_visible_width();
         let width = if self.sidebar_open {
-            SPLITTER_WIDTH
+            self.splitter_width()
         } else {
             0.0
         };
@@ -1175,7 +1298,7 @@ impl WindowState {
     }
 
     fn search_rect(&self) -> Rect {
-        let (width, height) = self.logical_size();
+        let (width, height) = (self.ui_width(), self.ui_height());
         let h = self.search_bar_height();
         let x = self.content_rect().x;
         Rect::new(x, height - h, (width - x).max(1.0), h)
@@ -1276,7 +1399,13 @@ impl WindowState {
         let rect = self.content_rect();
         let total = self.total_height_current();
         let scroll_y = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
-        ScrollbarGeometry::compute(total, rect.height, scroll_y, rect)
+        ScrollbarGeometry::compute_with_width(
+            total,
+            rect.height,
+            scroll_y,
+            rect,
+            self.scrollbar_width(),
+        )
     }
 
     fn scrollbar_visible(&self) -> bool {
@@ -1379,7 +1508,7 @@ impl WindowState {
         if let Some(top) = top {
             self.clear_selection();
             if let Some(tab) = self.tabs.active_mut() {
-                tab.scroll_y = (top - 8.0).max(0.0);
+                tab.scroll_y = (top - SCROLL_MARGIN * self.scale).max(0.0);
             }
             self.clamp_scroll();
         }
@@ -1551,8 +1680,14 @@ impl WindowState {
         if self.theme_mode == ThemeMode::Custom {
             apply_custom_colors(&mut theme, &self.custom_theme);
         }
-        theme.font_weight = self.font_weight;
-        theme.base_font_size = self.font_size * self.zoom;
+        // The theme metrics are physical pixels: body font follows zoom × DPI.
+        apply_physical_metrics(
+            &mut theme,
+            self.font_size,
+            self.font_weight,
+            self.zoom,
+            self.scale,
+        );
         let dark_changed = self.theme.dark != theme.dark;
         self.theme = theme;
         self.toolbar_style = ToolbarStyle::from_theme(&theme);
@@ -1571,6 +1706,47 @@ impl WindowState {
         self.clear_selection();
         self.clamp_scroll();
         self.clamp_tree_scroll();
+    }
+
+    /// Re-read the window scale (real DPI or the `QMDV_FORCE_SCALE` debug
+    /// override). Returns `true` when the scale changed, so the caller can drop
+    /// glyph rasters shaped for the old physical size.
+    fn refresh_scale(&mut self) -> bool {
+        let scale = effective_scale(self.window.scale_factor() as f32);
+        // Compare against the scale the last frame was laid out for: this also
+        // catches changes that arrive between two `ScaleFactorChanged` events.
+        let changed = (scale - self.last_scale).abs() > 0.0005;
+        if changed {
+            self.set_scale(scale);
+        } else {
+            self.scale = scale;
+        }
+        self.last_scale = scale;
+        changed
+    }
+
+    /// Move the physical coordinate space to `new_scale`, keeping the visible
+    /// document position and the drawer width identical on screen.
+    fn set_scale(&mut self, new_scale: f32) {
+        if !new_scale.is_finite() || new_scale <= 0.0 {
+            return;
+        }
+        let ratio = dpi_ratio(new_scale, self.scale);
+        self.scale = new_scale;
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.scroll_y *= ratio;
+        }
+        self.tree_scroll *= ratio;
+        let width = self.sidebar_width * ratio;
+        let (min, max) = self.sidebar_limits();
+        self.sidebar_width = width.clamp(min, max);
+        self.clear_selection();
+        self.splitter_drag = false;
+        self.scrollbar_drag = None;
+        // Rebuild the theme / UI styles for the new physical metrics and drop
+        // every height cache (fonts, margins and scroll sizes all changed).
+        self.apply_theme();
+        self.last_scale = new_scale;
     }
 
     /// Adopt new settings values (the app owns the canonical copy).
@@ -1614,7 +1790,7 @@ impl WindowState {
     }
 
     fn settings_panel(&self, settings: &Settings) -> SettingsPanel {
-        let (width, height) = self.logical_size();
+        let (width, height) = (self.ui_width(), self.ui_height());
         SettingsPanel::compute(width, height, &self.theme, settings, self.settings_scroll)
     }
 
@@ -1757,9 +1933,11 @@ impl WindowState {
             + self.search_style.padding
             + label_chars as f32 * self.search_style.font_size * 0.75;
         let y = rect.y + rect.height * 0.5;
+        // The layout is in physical pixels; tell winit the same space so no
+        // DPI round-trip is needed.
         self.window.set_ime_cursor_area(
-            LogicalPosition::new(x as f64, y as f64),
-            LogicalSize::new(2.0, self.search_style.font_size as f64),
+            PhysicalPosition::new(x.round() as i32, y.round() as i32),
+            PhysicalSize::new(2, self.search_style.font_size.max(1.0).round() as u32),
         );
     }
 
@@ -1808,7 +1986,7 @@ impl WindowState {
         };
         if let Some(top) = top {
             if let Some(tab) = self.tabs.active_mut() {
-                tab.scroll_y = (top - 8.0).max(0.0);
+                tab.scroll_y = (top - SCROLL_MARGIN * self.scale).max(0.0);
             }
             self.clear_selection();
             self.clamp_scroll();
@@ -1980,15 +2158,10 @@ impl WindowState {
         settings: &Settings,
         status: Option<&str>,
     ) {
-        let scale = self.window.scale_factor() as f32;
         let size = self.window.inner_size();
-        self.scale = scale;
         self.physical_w = size.width.max(1);
         self.physical_h = size.height.max(1);
-
-        let (lw, lh) = self.logical_size();
-        let logical_w = lw.ceil().max(1.0) as u32;
-        let logical_h = lh.ceil().max(1.0) as u32;
+        self.last_scale = self.scale;
 
         // Re-clamp after resize / scale changes or new measurements.
         self.clamp_scroll();
@@ -2003,7 +2176,13 @@ impl WindowState {
             let rect = self.content_rect();
             let total = self.total_height_current();
             let current = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
-            ScrollbarGeometry::compute(total, rect.height, current, rect)
+            ScrollbarGeometry::compute_with_width(
+                total,
+                rect.height,
+                current,
+                rect,
+                self.scrollbar_width(),
+            )
         };
         let active = self.tabs.active_id();
         let scroll_y = active
@@ -2011,7 +2190,7 @@ impl WindowState {
             .map(|tab| tab.scroll_y)
             .unwrap_or(0.0);
         let items = self.tab_items();
-        let layout = TabBarLayout::compute(&items, lw, self.tab_style);
+        let layout = TabBarLayout::compute(&items, self.ui_width(), self.tab_style);
         let selection = self.selection;
         // Borrow the already folded query from the search state; no per-frame
         // query lowering or whole-document search.
@@ -2052,10 +2231,10 @@ impl WindowState {
         let needs_pixmap = self
             .pixmap
             .as_ref()
-            .map(|p| (p.width(), p.height()) != (logical_w, logical_h))
+            .map(|p| (p.width(), p.height()) != (self.physical_w, self.physical_h))
             .unwrap_or(true);
         if needs_pixmap {
-            self.pixmap = Pixmap::new(logical_w, logical_h);
+            self.pixmap = Pixmap::new(self.physical_w, self.physical_h);
         }
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
@@ -2238,28 +2417,12 @@ impl WindowState {
             return;
         };
 
-        // Nearest-neighbour upscale of the logical pixmap to physical pixels.
+        // The pixmap already lives in physical pixels: copy it 1:1 in row-major
+        // order. No logical→physical upscale (that was the source of the
+        // blurry text on 125% / 150% Windows displays).
         let data = pixmap.data();
-        let lw = logical_w as usize;
-        let lh = logical_h as usize;
-        if scale == 1.0 && self.physical_w as usize == lw && self.physical_h as usize == lh {
-            for (i, pixel) in buffer.iter_mut().enumerate() {
-                let idx = i * 4;
-                *pixel = (u32::from(data[idx]) << 16)
-                    | (u32::from(data[idx + 1]) << 8)
-                    | u32::from(data[idx + 2]);
-            }
-        } else {
-            for (i, pixel) in buffer.iter_mut().enumerate() {
-                let px = i % self.physical_w as usize;
-                let py = i / self.physical_w as usize;
-                let lx = (((px as f32) / scale) as usize).min(lw - 1);
-                let ly = (((py as f32) / scale) as usize).min(lh - 1);
-                let idx = (ly * lw + lx) * 4;
-                *pixel = (u32::from(data[idx]) << 16)
-                    | (u32::from(data[idx + 1]) << 8)
-                    | u32::from(data[idx + 2]);
-            }
+        for (pixel, rgba) in buffer.iter_mut().zip(data.chunks_exact(4)) {
+            *pixel = (u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]);
         }
         buffer.present().ok();
 
@@ -3145,6 +3308,17 @@ impl App {
 
     fn redraw_window(&mut self, id: WindowId) {
         self.maybe_schedule_active_highlight(id);
+        // A frame may be requested between two DPI events (or after the
+        // `QMDV_FORCE_SCALE` override was resolved): resync the physical scale
+        // before laying anything out.
+        let scale_changed = self
+            .windows
+            .get_mut(&id)
+            .map(WindowState::refresh_scale)
+            .unwrap_or(false);
+        if scale_changed {
+            self.fonts.clear_glyph_cache();
+        }
         let fonts_loaded = self.fonts_loaded;
         if fonts_loaded {
             // Bound the glyph raster cache (see Fonts::tick_frame).
@@ -3505,7 +3679,7 @@ impl App {
                 return;
             }
             if y < state.body_top() {
-                let (width, _) = state.logical_size();
+                let width = state.ui_width();
                 let items = state.tab_items();
                 let layout = TabBarLayout::compute(&items, width, state.tab_style);
                 match layout.hit_test(x, y - state.toolbar_height()) {
@@ -3554,7 +3728,7 @@ impl App {
             ),
         ];
         let style = ContextMenuStyle::from_theme(&state.theme);
-        let (width, height) = state.logical_size();
+        let (width, height) = (state.ui_width(), state.ui_height());
         state.context_menu =
             ContextMenu::compute(items, x, y, width, height, style).map(|menu| (menu, target));
         state.request_redraw();
@@ -3785,7 +3959,7 @@ impl App {
                 return;
             };
             let rect = state.content_rect();
-            let on_edge = x >= rect.x + rect.width - qmdv_render::scrollbar::SCROLLBAR_WIDTH
+            let on_edge = x >= rect.x + rect.width - state.scrollbar_width()
                 && x <= rect.x + rect.width
                 && y >= rect.y
                 && y <= rect.y + rect.height;
@@ -3824,7 +3998,7 @@ impl App {
             let Some(state) = self.windows.get(&window_id) else {
                 return;
             };
-            let (width, _) = state.logical_size();
+            let width = state.ui_width();
             let items = state.tab_items();
             let layout = TabBarLayout::compute(&items, width, state.tab_style);
             let hit = if y >= tab_bar_top && y < state.body_top() {
@@ -3860,7 +4034,7 @@ impl App {
             };
             let sidebar_width = state.sidebar_visible_width();
             let splitter_width = if state.sidebar_open {
-                SPLITTER_WIDTH
+                state.splitter_width()
             } else {
                 0.0
             };
@@ -3879,7 +4053,7 @@ impl App {
                 }
             } else if state.sidebar_open && x < sidebar_width + splitter_width {
                 state.splitter_drag = true;
-            } else if state.search.open && y >= state.logical_size().1 - state.search_bar_height() {
+            } else if state.search.open && y >= state.ui_height() - state.search_bar_height() {
                 // The search bar consumes clicks inside its strip.
             } else if let Some(block_id) = state.details_at(x, y) {
                 if state.toggle_details(block_id) {
@@ -4469,8 +4643,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                let mut scale_changed = false;
                 if let Some(state) = self.windows.get_mut(&id) {
-                    state.scale = state.window.scale_factor() as f32;
+                    // Physical layout: scroll offsets and the drawer width are
+                    // rescaled so the visible position stays put.
+                    scale_changed = state.refresh_scale();
                     state.clear_selection();
                     state.scrollbar_drag = None;
                     state.context_menu = None;
@@ -4478,6 +4655,9 @@ impl ApplicationHandler<UserEvent> for App {
                     state.clamp_scroll();
                     state.clamp_tree_scroll();
                     state.request_redraw();
+                }
+                if scale_changed {
+                    self.fonts.clear_glyph_cache();
                 }
             }
             WindowEvent::Focused(false) => {
@@ -4510,23 +4690,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(state) = self.windows.get_mut(&id) {
+                    // winit reports the pointer in physical pixels, which is the
+                    // same space used for layout and hit testing.
                     state.cursor = (position.x as f32, position.y as f32);
-                    let scale = state.scale.max(0.1);
-                    let logical = (state.cursor.0 / scale, state.cursor.1 / scale);
                     if state.splitter_drag {
-                        state.set_sidebar_width(logical.0);
+                        state.set_sidebar_width(state.cursor.0);
                         state.request_redraw();
                         return;
                     }
                     if state.selecting {
-                        state.update_selection(logical.0, logical.1);
+                        state.update_selection(state.cursor.0, state.cursor.1);
                         state.request_redraw();
                         return;
                     }
                     // Scrollbar drag keeps the grabbed point under the pointer.
                     if let Some(drag) = state.scrollbar_drag {
                         if let Some(geometry) = state.scrollbar_geometry() {
-                            let scroll = geometry.scroll_for_grab(drag.grab_offset, logical.1);
+                            let scroll = geometry.scroll_for_grab(drag.grab_offset, state.cursor.1);
                             state.set_body_scroll(scroll);
                             state.request_redraw();
                         }
@@ -4536,10 +4716,9 @@ impl ApplicationHandler<UserEvent> for App {
                     // Context menu row hover.
                     if state.context_menu.is_some() {
                         let style = ContextMenuStyle::from_theme(&state.theme);
-                        let hover = state
-                            .context_menu
-                            .as_ref()
-                            .and_then(|(menu, _)| menu.hover_at(logical.0, logical.1, style));
+                        let hover = state.context_menu.as_ref().and_then(|(menu, _)| {
+                            menu.hover_at(state.cursor.0, state.cursor.1, style)
+                        });
                         if let Some((menu, _)) = state.context_menu.as_mut() {
                             if menu.hover != hover {
                                 menu.hover = hover;
@@ -4548,8 +4727,8 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     // Toolbar button hover.
-                    let toolbar_hover = if logical.1 < state.toolbar_height() {
-                        state.toolbar_layout().hit(logical.0, logical.1)
+                    let toolbar_hover = if state.cursor.1 < state.toolbar_height() {
+                        state.toolbar_layout().hit(state.cursor.0, state.cursor.1)
                     } else {
                         None
                     };
@@ -4560,11 +4739,17 @@ impl ApplicationHandler<UserEvent> for App {
                     // Overlay scrollbar hover (right edge of the body pane).
                     let over_scrollbar = {
                         let rect = state.content_rect();
-                        let inside = logical.0 >= rect.x
-                            && logical.0 <= rect.x + rect.width
-                            && logical.1 >= rect.y
-                            && logical.1 <= rect.y + rect.height;
-                        if inside && in_hover_zone(logical.0, rect) {
+                        let inside = state.cursor.0 >= rect.x
+                            && state.cursor.0 <= rect.x + rect.width
+                            && state.cursor.1 >= rect.y
+                            && state.cursor.1 <= rect.y + rect.height;
+                        if inside
+                            && in_hover_zone_with_margin(
+                                state.cursor.0,
+                                rect,
+                                state.scrollbar_hover_margin(),
+                            )
+                        {
                             state.scrollbar_geometry().is_some()
                         } else {
                             false
@@ -4578,16 +4763,16 @@ impl ApplicationHandler<UserEvent> for App {
                     let over_menu = state
                         .context_menu
                         .as_ref()
-                        .is_some_and(|(menu, _)| menu.contains(logical.0, logical.1));
+                        .is_some_and(|(menu, _)| menu.contains(state.cursor.0, state.cursor.1));
                     let over_link = {
                         let rect = state.content_rect();
-                        let inside = logical.0 >= rect.x
-                            && logical.0 <= rect.x + rect.width
-                            && logical.1 >= rect.y
-                            && logical.1 <= rect.y + rect.height;
+                        let inside = state.cursor.0 >= rect.x
+                            && state.cursor.0 <= rect.x + rect.width
+                            && state.cursor.1 >= rect.y
+                            && state.cursor.1 <= rect.y + rect.height;
                         inside
-                            && (state.link_at(logical.0, logical.1).is_some()
-                                || state.details_at(logical.0, logical.1).is_some())
+                            && (state.link_at(state.cursor.0, state.cursor.1).is_some()
+                                || state.details_at(state.cursor.0, state.cursor.1).is_some())
                     };
                     let pointer = state.toolbar_hover.is_some()
                         || over_menu
@@ -4611,11 +4796,8 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => {
-                let logical = self.windows.get(&id).map(|state| {
-                    let scale = state.scale.max(0.1);
-                    (state.cursor.0 / scale, state.cursor.1 / scale)
-                });
-                if let Some((x, y)) = logical {
+                let cursor = self.windows.get(&id).map(|state| state.cursor);
+                if let Some((x, y)) = cursor {
                     self.handle_click(event_loop, id, x, y);
                 }
             }
@@ -4624,11 +4806,8 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Right,
                 ..
             } => {
-                let logical = self.windows.get(&id).map(|state| {
-                    let scale = state.scale.max(0.1);
-                    (state.cursor.0 / scale, state.cursor.1 / scale)
-                });
-                if let Some((x, y)) = logical {
+                let cursor = self.windows.get(&id).map(|state| state.cursor);
+                if let Some((x, y)) = cursor {
                     self.open_context_menu(id, x, y);
                 }
             }
@@ -4683,12 +4862,7 @@ impl ApplicationHandler<UserEvent> for App {
                         None
                     } else {
                         let line = state.theme.line_height_for(state.theme.base_font_size);
-                        let dy = match delta {
-                            MouseScrollDelta::LineDelta(_, y) => -y * line,
-                            MouseScrollDelta::PixelDelta(pos) => {
-                                -pos.y as f32 / state.scale.max(0.1)
-                            }
-                        };
+                        let dy = wheel_scroll_delta(delta, line, 1.0);
                         Some(state.settings_panel(&self.settings).scrolled_by(dy))
                     }
                 };
@@ -4702,17 +4876,15 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(state) = self.windows.get_mut(&id) {
                     // A wheel scroll dismisses the context menu.
                     state.context_menu = None;
-                    let scale = state.scale.max(0.1);
-                    let logical_x = state.cursor.0 / scale;
-                    let logical_y = state.cursor.1 / scale;
+                    let cursor_x = state.cursor.0;
                     let tree = state.sidebar_open
-                        && logical_x < state.sidebar_visible_width()
-                        && logical_y >= state.body_top();
+                        && cursor_x < state.sidebar_visible_width()
+                        && state.cursor.1 >= state.body_top();
                     let line = state.theme.line_height_for(state.theme.base_font_size);
-                    let dy = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => -y * line * state.scroll_lines,
-                        MouseScrollDelta::PixelDelta(pos) => -pos.y as f32 / scale,
-                    };
+                    // Both wheel variants are converted to physical pixels:
+                    // line deltas use the physical line height, pixel deltas are
+                    // already physical and must not be divided by the scale.
+                    let dy = wheel_scroll_delta(delta, line, state.scroll_lines);
                     let code_horizontal = state.modifiers.shift_key()
                         && state
                             .tabs
@@ -5113,23 +5285,88 @@ mod tests {
     }
 
     #[test]
-    fn build_theme_applies_font_size_weight_and_zoom() {
+    fn build_theme_applies_font_size_weight_zoom_and_dpi() {
         let settings = Settings {
             theme: ThemeMode::Light,
             font_size: 20.0,
             font_weight: 600,
             ..Settings::default()
         };
-        let theme = build_theme(&settings, true, 1.5);
+        // Physical font size = font_size × zoom × window scale.
+        let theme = build_theme(&settings, true, 1.5, 2.0);
         assert!(!theme.dark);
         assert_eq!(theme.font_weight, 600);
-        assert!((theme.base_font_size - 30.0).abs() < 0.01);
+        assert!((theme.base_font_size - 60.0).abs() < 0.01);
+        // Margins only follow the DPI; zoom must not move them.
+        assert!((theme.margin - BODY_MARGIN * 2.0).abs() < 0.01);
+        assert!((theme.block_gap - BODY_BLOCK_GAP * 2.0).abs() < 0.01);
+        let zoomed = build_theme(&settings, true, 3.0, 2.0);
+        assert!((zoomed.margin - theme.margin).abs() < 0.01);
 
         let custom = Settings {
             theme: ThemeMode::Custom,
             ..Settings::default()
         };
-        assert!(build_theme(&custom, false, 1.0).dark, "custom base is dark");
+        assert!(
+            build_theme(&custom, false, 1.0, 1.0).dark,
+            "custom base is dark"
+        );
+    }
+
+    #[test]
+    fn scale_override_accepts_only_supported_values() {
+        assert_eq!(scale_with_override(1.25, None), 1.25);
+        assert_eq!(scale_with_override(1.25, Some(2.0)), 2.0);
+        // Out-of-range / invalid overrides fall back to the real DPI.
+        assert_eq!(scale_with_override(1.25, Some(0.5)), 1.25);
+        assert_eq!(scale_with_override(1.25, Some(8.0)), 1.25);
+        assert_eq!(scale_with_override(1.25, Some(f32::NAN)), 1.25);
+        assert_eq!(scale_with_override(f32::NAN, None), 1.0);
+    }
+
+    #[test]
+    fn ui_size_is_physical_pixels() {
+        assert_eq!(ui_size(1500, 900), (1500.0, 900.0));
+        assert_eq!(ui_size(1, 1), (1.0, 1.0));
+    }
+
+    #[test]
+    fn wheel_deltas_are_converted_to_physical_pixels() {
+        // A wheel notch is `scroll_lines` physical lines.
+        let line = 24.0;
+        let notch = wheel_scroll_delta(MouseScrollDelta::LineDelta(0.0, 1.0), line, 3.0);
+        assert_eq!(notch, -72.0);
+        // Pixel deltas are already physical: no scale division.
+        let pixels = wheel_scroll_delta(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 120.0)),
+            line,
+            3.0,
+        );
+        assert_eq!(pixels, -120.0);
+        // The settings panel uses the same helper with one line per notch.
+        let panel = wheel_scroll_delta(MouseScrollDelta::LineDelta(0.0, 1.0), line, 1.0);
+        assert_eq!(panel, -24.0);
+    }
+
+    #[test]
+    fn dpi_change_preserves_physical_scroll_and_drawer_size() {
+        assert!((dpi_ratio(2.0, 1.0) - 2.0).abs() < 1e-6);
+        assert!((dpi_ratio(1.5, 1.25) - 1.2).abs() < 1e-6);
+        assert_eq!(dpi_ratio(2.0, 0.0), 1.0);
+        assert_eq!(dpi_ratio(f32::NAN, 1.0), 1.0);
+        // A scroll position measured in physical pixels follows the ratio.
+        let scroll = 400.0;
+        let rescaled = scroll * dpi_ratio(1.5, 1.0);
+        assert!((rescaled - 600.0).abs() < 0.01);
+        // Drawer limits are physical and clamp the rescaled width.
+        let (min, max) = sidebar_limits_for(1200.0, 1.5);
+        assert!((min - SIDEBAR_MIN_WIDTH * 1.5).abs() < 0.01);
+        assert!((max - 720.0).abs() < 0.01);
+        assert_eq!(220.0_f32.clamp(min, max), min);
+        assert_eq!(
+            (SIDEBAR_DEFAULT_WIDTH * 1.5).clamp(min, max),
+            SIDEBAR_DEFAULT_WIDTH * 1.5
+        );
     }
 
     #[test]

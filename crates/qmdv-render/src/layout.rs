@@ -2558,7 +2558,9 @@ fn inline_code_decorations(
         }
         let height = (font_size * 1.35).min(line_height).max(1.0);
         let y = (line_height - height) * 0.5;
-        let radius = (font_size * 0.18).clamp(2.0, 5.0);
+        // Font sizes are physical pixels: allow the radius to grow on high DPI
+        // instead of capping it at the 1× value.
+        let radius = (font_size * 0.18).clamp(2.0, 24.0);
         if fragment.style.kbd {
             // Keycap: a 1px border ring behind a slightly lighter fill.
             decorations.push(Decoration::rounded(
