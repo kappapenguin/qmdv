@@ -6,11 +6,11 @@
 ## 現在の状態
 
 - 全体計画: 確定（Phase 0〜5）。詳細は本セッションの会話ログと `AGENTS.md` を参照。
-- 現在フェーズ: **Phase 0（基盤セットアップ）着手済み**
+- 現在フェーズ: **Phase 0 完了 → Phase 1（MVP ビューア）着手**
 
 ## 全体進捗チェックリスト
 
-- [ ] Phase 0: 基盤セットアップ（AGENTS.md / TEMP.md / git init / Cargo Workspace 6クレート / ビルドテストパイプライン）
+- [x] Phase 0: 基盤セットアップ（AGENTS.md / TEMP.md / git init / Cargo Workspace 6クレート / ビルドテストパイプライン）
 - [ ] Phase 1: MVP ビューア（単一ウィンドウ、GFM 基本描画、仮想スクロール、--bench-startup 計測）
 - [ ] Phase 2: マルチウィンドウ・タブ・ディレクトリツリー・検索・自動リロード・テーマ・ズーム
 - [ ] Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応
@@ -19,13 +19,19 @@
 
 ## 直近の完了内容
 
-- 2026-12-01: Phase 0 開始。`AGENTS.md` / `TEMP.md` を作成。
+- 2026-12-01: **Phase 0 完了**。`AGENTS.md` / `TEMP.md` / `.gitignore` 作成、`git init`、Cargo Workspace（6クレート）構築。`cargo build / test / clippy -D warnings / fmt --check` すべてクリーン（テスト 5 件パス）。コミット `3c37e04`, `54edc26`。
 
 ## 次に着手すべきタスク（優先順）
 
-1. `.gitignore` 作成、`git init`、初期コミット
-2. Cargo Workspace（`qmdv-core` / `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` / `qmdv-render` / `qmdv-app`）のスケルトン作成と `cargo build --workspace` 確認
-3. Phase 1 に着手（担当: `general` + `opencode-go/deepseek-v4-pro`）
+1. **Phase 1: MVP ビューア**（担当: `general` + `opencode-go/deepseek-v4-pro`）
+   - `qmdv-core`: `pulldown-cmark` による GFM 基本ブロック/インラインモデル
+   - `qmdv-render`: 仮想スクロール対応レイアウト + `tiny-skia` + `cosmic-text` 描画
+   - `qmdv-app`: 単一ウィンドウ（`winit` + `softbuffer`）、スクロール、DPI、`--bench-startup`
+   - マイルストーン: 起動 < 0.1s・RAM < 30MB 実測 → `google/gemini-4-neon` レビュー
+2. Phase 2: マルチウィンドウ・タブ・ディレクトリツリー・検索・自動リロード・テーマ・ズーム
+3. Phase 3: コード閲覧 + GFM/HTML/画像の GitHub 互換フル対応
+4. Phase 4: LaTeX 数式 + Mermaid 図（Pure Rust）
+5. Phase 5: 性能最適化 + マルチプラットフォーム仕上げ + 最終レビュー
 
 ## 性能計測ログ
 

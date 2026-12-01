@@ -65,6 +65,7 @@ qmdv/
 - 依存方向: `qmdv-app` → (`qmdv-render` → `qmdv-core`) の順。上位から下位への逆依存は禁止。
 - `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` は `qmdv-core` を参照してよいが、`qmdv-render` / `qmdv-app` は参照しない。
 - **OS 固有 API の直接呼び出し禁止**。プラットフォーム差分は `winit` 等の標準クレート層に閉じ込める。
+  - **例外**: 性能計測用のプロセス RAM 取得（`qmdv-app/src/bench.rs`、`cfg(windows)` / `cfg(target_os = "linux")` でゲート）のみ直接 OS API を許可する。他のクレート（core/render/math/mermaid/highlight）では引き続き禁止。
 - `qmdv-core` / `qmdv-highlight` / `qmdv-math` / `qmdv-mermaid` / `qmdv-render` は**ウィンドウなしでテスト実行可能**にすること（レイアウト・パース・描画ロジックの回帰テストを自動化するため）。
 
 ### 性能・メモリ規約
