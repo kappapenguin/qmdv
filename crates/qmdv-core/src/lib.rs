@@ -1,0 +1,11 @@
+//! qmdv-core: OS-independent document model for the qmdv viewer.
+//!
+//! This crate must remain window-free and testable without a display.
+//! It will host the Markdown (GFM) document model, code-file line model,
+//! directory tree, file watching abstraction, search and tab/window state.
+
+pub mod doc;
+pub mod version;
+
+/// Re-exported crate version string (from Cargo.toml).
+pub use version::VERSION;

@@ -1,0 +1,9 @@
+[package]
+name = "qmdv-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "qmdv core: OS-independent document model, GFM parsing, directory tree, search, tab/window state"
+
+[dependencies]

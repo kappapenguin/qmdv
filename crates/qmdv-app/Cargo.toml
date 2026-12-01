@@ -1,0 +1,15 @@
+[package]
+name = "qmdv-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "qmdv application binary (winit + softbuffer)"
+
+[[bin]]
+name = "qmdv"
+path = "src/main.rs"
+
+[dependencies]
+qmdv-core.workspace = true
+qmdv-render.workspace = true

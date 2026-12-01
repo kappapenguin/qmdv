@@ -1,0 +1,10 @@
+[package]
+name = "qmdv-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "qmdv headless-testable layout & drawing engine (tiny-skia + cosmic-text)"
+
+[dependencies]
+qmdv-core.workspace = true

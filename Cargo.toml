@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qmdv-core",
+    "crates/qmdv-highlight",
+    "crates/qmdv-math",
+    "crates/qmdv-mermaid",
+    "crates/qmdv-render",
+    "crates/qmdv-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+qmdv-core = { path = "crates/qmdv-core" }
+qmdv-highlight = { path = "crates/qmdv-highlight" }
+qmdv-math = { path = "crates/qmdv-math" }
+qmdv-mermaid = { path = "crates/qmdv-mermaid" }
+qmdv-render = { path = "crates/qmdv-render" }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+opt-level = 3

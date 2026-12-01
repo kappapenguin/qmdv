@@ -1,0 +1,9 @@
+[package]
+name = "qmdv-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "qmdv pure-Rust LaTeX math parser and layout engine"
+
+[dependencies]
