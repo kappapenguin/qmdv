@@ -3,67 +3,81 @@
 //! Turns a parsed [`Document`] into styled visual lines and rasterizes them
 //! into offscreen [`tiny_skia::Pixmap`] pixels. This crate is window-free so
 //! layout and drawing logic can be regression-tested without a display.
+//!
+//! [`Fonts`] is intentionally *not* owned by [`Renderer`]: a single font
+//! system (and its rasterization cache) is shared by every window/tab, so
+//! multi-window support in Phase 2 does not multiply memory usage.
 
 mod draw;
 mod fonts;
 mod layout;
 mod theme;
 
-pub use crate::draw::draw;
+pub use crate::draw::{draw, Rect, Viewport};
 pub use crate::fonts::Fonts;
 pub use crate::layout::{
-    content_height, layout_lines, Fragment, Glyph, LeftBar, Line, Marker, TextStyle,
+    content_height, layout_lines, Fragment, Glyph, HeightCache, LayoutKey, LeftBar, Line, Marker,
+    TextStyle,
 };
 pub use crate::theme::{Color, Theme};
 
 use qmdv_core::doc::Document;
 use tiny_skia::Pixmap;
 
-/// A stateful renderer that caches measured block heights across frames so
-/// cumulative scroll offsets stay exact.
-#[derive(Debug)]
-pub struct Renderer {
-    fonts: Fonts,
-    heights: Vec<f32>,
+/// One frame's input: the document slice, viewport metrics and target pixmap.
+pub struct Frame<'a> {
+    pub doc: &'a Document,
+    pub scroll_y: f32,
+    /// Viewport width in logical pixels.
+    pub width: f32,
+    /// Viewport height in logical pixels.
+    pub height: f32,
+    pub pixmap: &'a mut Pixmap,
+    pub theme: &'a Theme,
 }
 
-impl Default for Renderer {
-    fn default() -> Self {
-        Self::new()
-    }
+/// A stateful renderer that caches measured block heights across frames so
+/// cumulative scroll offsets stay exact.
+///
+/// Call [`Renderer::reset`] when the document is replaced (new file / tab):
+/// measurements are keyed by [`qmdv_core::doc::Block::id`], which is only
+/// meaningful within one parsed document.
+#[derive(Debug, Default)]
+pub struct Renderer {
+    heights: HeightCache,
 }
 
 impl Renderer {
     pub fn new() -> Self {
         Self {
-            fonts: Fonts::new(),
-            heights: Vec::new(),
+            heights: HeightCache::new(),
         }
     }
 
-    /// Access the font system (e.g. to trigger a lazy system-font scan).
-    pub fn fonts_mut(&mut self) -> &mut Fonts {
-        &mut self.fonts
-    }
-
-    /// Drop cached layout so a newly-loaded document starts fresh.
+    /// Drop cached layout so a newly-loaded document (or a new font database)
+    /// starts fresh.
     pub fn reset(&mut self) {
         self.heights.clear();
     }
 
-    /// Lay out and draw the visible slice of `doc` into `pixmap`.
+    /// Best-known document height (measured blocks where available, estimates
+    /// otherwise) for the given viewport width.
+    pub fn total_height(&mut self, doc: &Document, width: f32, theme: &Theme) -> f32 {
+        self.heights.total_height(doc, width, theme)
+    }
+
+    /// Lay out and draw the visible slice of `frame.doc` into `frame.pixmap`.
     ///
-    /// `scroll_y` and `height` are in logical pixels; `width` is the viewport
-    /// width in logical pixels.
-    pub fn render(
-        &mut self,
-        doc: &Document,
-        scroll_y: f32,
-        width: f32,
-        height: f32,
-        pixmap: &mut Pixmap,
-        theme: &Theme,
-    ) {
+    /// Returns the best-known total document height.
+    pub fn render(&mut self, fonts: &mut Fonts, frame: Frame<'_>) -> f32 {
+        let Frame {
+            doc,
+            scroll_y,
+            width,
+            height,
+            pixmap,
+            theme,
+        } = frame;
         pixmap.fill(tiny_skia::Color::from_rgba8(
             theme.background.r,
             theme.background.g,
@@ -71,15 +85,13 @@ impl Renderer {
             theme.background.a,
         ));
         let y_range = scroll_y..(scroll_y + height);
-        let lines = layout::layout_with_heights(
-            &mut self.fonts,
-            doc,
-            &mut self.heights,
-            y_range,
-            width,
-            theme,
-        );
-        draw(&mut self.fonts, &lines, pixmap, theme);
+        let output =
+            layout::layout_with_heights(fonts, doc, &mut self.heights, y_range, width, theme);
+        let view = Viewport::new(width, height, scroll_y);
+        draw(fonts, &output.lines, pixmap, theme, &view);
+        self.heights
+            .total_height(doc, width, theme)
+            .max(output.total)
     }
 }
 
@@ -87,41 +99,216 @@ impl Renderer {
 mod tests {
     use super::*;
 
-    fn skip_if_no_fonts(renderer: &mut Renderer) -> bool {
-        renderer.fonts_mut().load_system_fonts();
-        renderer.fonts_mut().db().is_empty()
+    fn fonts() -> Option<Fonts> {
+        let mut fonts = Fonts::new();
+        fonts.load_system_fonts();
+        (!fonts.db().is_empty()).then_some(fonts)
+    }
+
+    fn non_background_pixels(pixmap: &Pixmap, theme: &Theme) -> usize {
+        let bg = theme.background.premultiplied();
+        pixmap
+            .data()
+            .chunks_exact(4)
+            .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2] || px[3] != bg[3])
+            .count()
+    }
+
+    fn row(pixmap: &Pixmap, y: u32) -> Vec<u8> {
+        let stride = pixmap.width() as usize * 4;
+        let start = y as usize * stride;
+        pixmap.data()[start..start + stride].to_vec()
     }
 
     #[test]
     fn renders_something_offscreen() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
         let doc = Document::parse("```\ncode line\n```\n\n---\n\n# Heading\n");
         let theme = Theme::light();
         let mut renderer = Renderer::new();
-        if skip_if_no_fonts(&mut renderer) {
-            return; // Minimal environment without any fonts.
-        }
         let mut pixmap = Pixmap::new(200, 200).expect("pixmap");
-        renderer.render(&doc, 0.0, 200.0, 200.0, &mut pixmap, &theme);
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 200.0,
+                height: 200.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        assert!(
+            non_background_pixels(&pixmap, &theme) > 0,
+            "expected non-background pixels to be drawn"
+        );
+    }
 
-        let bg = theme.background.premultiplied();
-        let non_bg = pixmap
-            .data()
-            .chunks_exact(4)
-            .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2] || px[3] != bg[3])
-            .count();
-        assert!(non_bg > 0, "expected non-background pixels to be drawn");
+    #[test]
+    fn scroll_y_shifts_content_up() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse(
+            "# Title\n\nfirst\n\nsecond\n\nthird\n\nfourth\n\nfifth\n\nsixth\n\nseventh\n\n\
+             eighth\n\nninth\n\ntenth\n",
+        );
+        let size = 240u32;
+        let line_height = theme.line_height_for(theme.base_font_size);
+        let shift = (line_height * 2.0).round() as u32;
+        assert!(shift > 0 && shift < size);
+
+        let mut renderer = Renderer::new();
+        let mut top = Pixmap::new(size, size).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: size as f32,
+                height: size as f32,
+                pixmap: &mut top,
+                theme: &theme,
+            },
+        );
+
+        let mut scrolled = Pixmap::new(size, size).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: shift as f32,
+                width: size as f32,
+                height: size as f32,
+                pixmap: &mut scrolled,
+                theme: &theme,
+            },
+        );
+
+        // Content must still be visible after scrolling.
+        assert!(
+            non_background_pixels(&scrolled, &theme) > 0,
+            "scrolled frame was blank"
+        );
+
+        // Rows must have moved up by exactly `shift` pixels.
+        let mut equal = 0;
+        let mut compared = 0;
+        for y in 0..(size - shift) {
+            compared += 1;
+            if row(&scrolled, y) == row(&top, y + shift) {
+                equal += 1;
+            }
+        }
+        assert!(
+            equal + 2 >= compared,
+            "scroll offset not applied to drawing ({equal}/{compared} rows matched)"
+        );
+        assert_ne!(top.data(), scrolled.data(), "scrolled frame is identical");
+    }
+
+    #[test]
+    fn renders_rich_block_mix() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse(
+            "- **bold**\n- [link](https://example.com)\n\n1. *em*\n\n\
+             > [!WARNING]\n> careful\n\n| a | b |\n| - | - |\n| 1 | 2 |\n",
+        );
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(320, 320).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 320.0,
+                height: 320.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        assert!(non_background_pixels(&pixmap, &theme) > 0);
     }
 
     #[test]
     fn layout_produces_lines_for_visible_range() {
-        let doc = Document::parse("# A\n\nparagraph text\n\n## B\n\nmore\n");
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
         let theme = Theme::light();
-        let mut fonts = Fonts::new();
-        fonts.load_system_fonts();
-        if fonts.db().is_empty() {
-            return; // Minimal environment without any fonts.
-        }
+        let doc = Document::parse("# A\n\nparagraph text\n\n## B\n\nmore\n");
         let lines = layout_lines(&mut fonts, &doc, 0.0..40.0, 300.0, &theme);
         assert!(!lines.is_empty());
+    }
+
+    #[test]
+    fn width_change_rebuilds_cache_and_redraws() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse(&"word ".repeat(400));
+        let mut renderer = Renderer::new();
+
+        let mut narrow = Pixmap::new(200, 200).expect("pixmap");
+        let narrow_total = renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 200.0,
+                height: 200.0,
+                pixmap: &mut narrow,
+                theme: &theme,
+            },
+        );
+        let mut wide = Pixmap::new(600, 200).expect("pixmap");
+        let wide_total = renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 600.0,
+                height: 200.0,
+                pixmap: &mut wide,
+                theme: &theme,
+            },
+        );
+        assert!(
+            wide_total < narrow_total,
+            "expected fewer lines at a wider viewport: {wide_total} vs {narrow_total}"
+        );
+        assert!(non_background_pixels(&wide, &theme) > 0);
+    }
+
+    #[test]
+    fn total_height_matches_scroll_extent() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("# A\n\nparagraph\n\n- a\n- b\n\n> quote\n");
+        let mut renderer = Renderer::new();
+        let height = renderer.total_height(&doc, 300.0, &theme);
+        assert!(height > 0.0);
+        let mut pixmap = Pixmap::new(300, 100).expect("pixmap");
+        let rendered = renderer.render(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 300.0,
+                height: 100.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        assert!((height - rendered).abs() < 0.01);
     }
 }

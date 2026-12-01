@@ -19,6 +19,7 @@ impl Color {
     }
 
     /// Premultiplied RGBA bytes, matching tiny-skia's pixel format.
+    #[cfg(test)]
     pub(crate) fn premultiplied(self) -> [u8; 4] {
         let a = self.a as u32;
         [

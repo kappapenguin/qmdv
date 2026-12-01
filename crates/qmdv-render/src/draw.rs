@@ -1,77 +1,164 @@
 //! Offscreen drawing into a `tiny_skia::Pixmap`.
+//!
+//! Drawing works in device (logical pixel) space: document coordinates are
+//! translated by the viewport origin and the vertical scroll offset, then
+//! clipped to the pixmap or an explicit clip rectangle.
 
 use tiny_skia::Pixmap;
 
 use crate::fonts::Fonts;
-use crate::layout::Line;
+use crate::layout::{Glyph, Line};
 use crate::theme::{Color, Theme};
 
-/// Draw the given visual lines into `pixmap`, which is assumed to already be
-/// cleared to `theme.background`.
-pub fn draw(fonts: &mut Fonts, lines: &[Line], pixmap: &mut Pixmap, theme: &Theme) {
-    let width = pixmap.width();
-    for line in lines {
-        draw_line(fonts, pixmap, line, theme, width);
+/// A rectangle in device logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 }
 
-fn draw_line(fonts: &mut Fonts, pixmap: &mut Pixmap, line: &Line, theme: &Theme, width: u32) {
-    let y0 = line.y.floor() as i32;
-    let y1 = (line.y + line.height).ceil() as i32;
+/// Where and how to draw a document slice.
+#[derive(Debug, Clone, Copy)]
+pub struct Viewport {
+    /// Device X origin of the content (e.g. a tab's left edge).
+    pub origin_x: f32,
+    /// Device Y origin of the content (e.g. a tab's top edge).
+    pub origin_y: f32,
+    /// Document Y coordinate shown at `origin_y`.
+    pub scroll_y: f32,
+    /// Content width in logical pixels.
+    pub width: f32,
+    /// Content height in logical pixels.
+    pub height: f32,
+    /// Optional clip rectangle in device logical pixels.
+    pub clip: Option<Rect>,
+}
 
-    // Code-block background band.
+impl Viewport {
+    /// A full-pixmap viewport showing document row `scroll_y` at the top.
+    pub fn new(width: f32, height: f32, scroll_y: f32) -> Self {
+        Self {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            scroll_y,
+            width,
+            height,
+            clip: None,
+        }
+    }
+
+    pub fn with_origin(mut self, origin_x: f32, origin_y: f32) -> Self {
+        self.origin_x = origin_x;
+        self.origin_y = origin_y;
+        self
+    }
+
+    pub fn with_clip(mut self, clip: Rect) -> Self {
+        self.clip = Some(clip);
+        self
+    }
+}
+
+/// Draw the given visual lines into `pixmap`, which is assumed to already be
+/// cleared to the background color.
+pub fn draw(
+    fonts: &mut Fonts,
+    lines: &[Line],
+    pixmap: &mut Pixmap,
+    theme: &Theme,
+    view: &Viewport,
+) {
+    let clip = clip_for(view, pixmap);
+    for line in lines {
+        draw_line(fonts, pixmap, line, theme, view, &clip);
+    }
+}
+
+fn draw_line(
+    fonts: &mut Fonts,
+    pixmap: &mut Pixmap,
+    line: &Line,
+    theme: &Theme,
+    view: &Viewport,
+    clip: &Clip,
+) {
+    let top = (line.y + view.origin_y - view.scroll_y).floor();
+    let y0 = top as i32;
+    let y1 = (top + line.height).ceil() as i32;
+    let height = (y1 - y0).max(0) as u32;
+
+    let origin_x = view.origin_x;
+
+    // Code-block background band (spans the full content width).
     if let Some(bg) = line.background {
-        fill_rect(pixmap, 0, y0, width, (y1 - y0).max(0) as u32, bg);
+        fill_rect(pixmap, origin_x, top, view.width, height as f32, bg, clip);
     }
 
-    // Quote bar.
-    if let Some(bar) = line.left_bar {
-        let bx = bar.x.floor() as i32;
+    // Quote bars (outermost first; nested quotes add more).
+    for bar in &line.left_bars {
         fill_rect(
             pixmap,
-            bx,
-            y0,
-            bar.thickness.ceil() as u32,
-            (y1 - y0).max(0) as u32,
+            origin_x + bar.x,
+            top,
+            bar.thickness,
+            height as f32,
             bar.color,
+            clip,
         );
     }
 
-    // Horizontal rule through the middle of the line.
+    // Horizontal rule through the middle of the line, inset by the margins.
     if line.rule {
-        let mid = (line.y + line.height / 2.0).floor() as i32;
-        fill_rect(
-            pixmap,
-            line.x.floor() as i32,
-            mid,
-            (width as f32 - line.x) as u32,
-            1,
-            theme.rule,
-        );
+        let mid = (top + line.height / 2.0).floor();
+        let rule_x = origin_x + line.x;
+        let rule_w = (origin_x + view.width - theme.margin - rule_x).max(0.0);
+        fill_rect(pixmap, rule_x, mid, rule_w, 1.0, theme.rule, clip);
     }
 
     // List marker.
     if let Some(marker) = &line.marker {
         for glyph in &marker.glyphs {
-            draw_glyph(fonts, pixmap, glyph, width);
+            draw_glyph(fonts, pixmap, glyph, view, clip);
         }
     }
 
     // Text fragments.
     for fragment in &line.fragments {
         for glyph in &fragment.glyphs {
-            draw_glyph(fonts, pixmap, glyph, width);
+            draw_glyph(fonts, pixmap, glyph, view, clip);
             if glyph.strike {
-                let gy = (glyph.y as f32 - glyph.font_size * 0.25).round() as i32;
-                let gw = glyph.w.ceil() as u32;
-                fill_rect(pixmap, glyph.x, gy, gw.max(1), 1, glyph.color);
+                let gy = (glyph.y as f32 + view.origin_y - view.scroll_y - glyph.font_size * 0.25)
+                    .round();
+                let gx = glyph.x as f32 + origin_x;
+                fill_rect(
+                    pixmap,
+                    gx,
+                    gy,
+                    glyph.w.ceil().max(1.0),
+                    1.0,
+                    glyph.color,
+                    clip,
+                );
             }
         }
     }
 }
 
 /// Rasterize a single glyph from the swash cache and blend it into the pixmap.
-fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &crate::layout::Glyph, width: u32) {
+fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &Glyph, view: &Viewport, clip: &Clip) {
     let Fonts {
         font_system,
         swash_cache,
@@ -81,8 +168,10 @@ fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &crate::layout::Gly
         return;
     };
 
-    let x0 = glyph.x + image.placement.left;
-    let y0 = glyph.y - image.placement.top;
+    let x0 = glyph.x + view.origin_x.floor() as i32;
+    let y0 = (glyph.y as f32 + view.origin_y - view.scroll_y).floor() as i32;
+    let x0 = x0 + image.placement.left;
+    let y0 = y0 - image.placement.top;
 
     match image.content {
         cosmic_text::SwashContent::Mask => {
@@ -94,7 +183,7 @@ fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &crate::layout::Gly
                     if alpha == 0 {
                         continue;
                     }
-                    blend_pixel(pixmap, x0 + ox, y0 + oy, width, glyph.color, alpha);
+                    blend_pixel(pixmap, x0 + ox, y0 + oy, clip, glyph.color, alpha);
                 }
             }
         }
@@ -110,7 +199,7 @@ fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &crate::layout::Gly
                     if a == 0 {
                         continue;
                     }
-                    blend_pixel(pixmap, x0 + ox, y0 + oy, width, Color::rgba(r, g, b, a), a);
+                    blend_pixel(pixmap, x0 + ox, y0 + oy, clip, Color::rgba(r, g, b, a), 255);
                 }
             }
         }
@@ -118,49 +207,128 @@ fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &crate::layout::Gly
     }
 }
 
+/// Integer, half-open clip rectangle (already clamped to the pixmap).
+#[derive(Debug, Clone, Copy)]
+struct Clip {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+fn clip_for(view: &Viewport, pixmap: &Pixmap) -> Clip {
+    let pw = pixmap.width() as f32;
+    let ph = pixmap.height() as f32;
+    let rect = view.clip.unwrap_or(Rect::new(0.0, 0.0, pw, ph));
+    let x0 = rect.x.floor().max(0.0) as i32;
+    let y0 = rect.y.floor().max(0.0) as i32;
+    let x1 = (rect.x + rect.width).ceil().min(pw) as i32;
+    let y1 = (rect.y + rect.height).ceil().min(ph) as i32;
+    Clip {
+        x0,
+        y0,
+        x1: x1.max(x0),
+        y1: y1.max(y0),
+    }
+}
+
 /// Blend a straight-alpha source color into the (premultiplied) pixmap.
-fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, width: u32, color: Color, alpha: u8) {
-    if x < 0 || y < 0 || x >= width as i32 || y >= pixmap.height() as i32 {
+fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, clip: &Clip, color: Color, coverage: u8) {
+    if coverage == 0 || color.a == 0 {
         return;
     }
-    let idx = (y as u32 * width + x as u32) as usize * 4;
-    let dst = &mut pixmap.data_mut()[idx..idx + 4];
-    let sa = alpha as u32;
+    if x < clip.x0 || y < clip.y0 || x >= clip.x1 || y >= clip.y1 {
+        return;
+    }
+    // Effective coverage of a premultiplied source: color alpha * glyph mask.
+    let sa = (color.a as u32 * coverage as u32 + 127) / 255;
     if sa == 0 {
         return;
     }
     let inv = 255 - sa;
-    let dst_a = dst[3] as u32;
-    let out_a = sa + dst_a * inv / 255;
-    let out_r = (color.r as u32 * sa + dst[0] as u32 * inv) / 255;
-    let out_g = (color.g as u32 * sa + dst[1] as u32 * inv) / 255;
-    let out_b = (color.b as u32 * sa + dst[2] as u32 * inv) / 255;
-    dst[0] = out_r as u8;
-    dst[1] = out_g as u8;
-    dst[2] = out_b as u8;
-    dst[3] = out_a as u8;
+    let idx = (y as u32 * pixmap.width() + x as u32) as usize * 4;
+    let dst = &mut pixmap.data_mut()[idx..idx + 4];
+    let sr = color.r as u32 * sa / 255;
+    let sg = color.g as u32 * sa / 255;
+    let sb = color.b as u32 * sa / 255;
+    dst[0] = (sr + dst[0] as u32 * inv / 255) as u8;
+    dst[1] = (sg + dst[1] as u32 * inv / 255) as u8;
+    dst[2] = (sb + dst[2] as u32 * inv / 255) as u8;
+    dst[3] = (sa + dst[3] as u32 * inv / 255) as u8;
 }
 
-/// Fill a rectangle with a solid (straight-alpha) color.
-fn fill_rect(pixmap: &mut Pixmap, x: i32, y: i32, w: u32, h: u32, color: Color) {
-    if w == 0 || h == 0 {
+/// Fill a rectangle with a straight-alpha color, alpha-blending it over the
+/// existing (premultiplied) pixmap content.
+fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color, clip: &Clip) {
+    if w <= 0.0 || h <= 0.0 {
         return;
     }
-    let pw = pixmap.width() as i32;
-    let ph = pixmap.height() as i32;
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w as i32).min(pw);
-    let y1 = (y + h as i32).min(ph);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let premul = color.premultiplied();
+    let x0 = (x.floor() as i32).max(clip.x0);
+    let y0 = (y.floor() as i32).max(clip.y0);
+    let x1 = ((x + w).ceil() as i32).min(clip.x1);
+    let y1 = ((y + h).ceil() as i32).min(clip.y1);
     for yy in y0..y1 {
-        let row = (yy * pw) as usize * 4;
         for xx in x0..x1 {
-            let idx = row + xx as usize * 4;
-            pixmap.data_mut()[idx..idx + 4].copy_from_slice(&premul);
+            blend_pixel(pixmap, xx, yy, clip, color, 255);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_alpha_fill_blends_over_background() {
+        let mut pixmap = Pixmap::new(4, 4).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        let clip = Clip {
+            x0: 0,
+            y0: 0,
+            x1: 4,
+            y1: 4,
+        };
+        fill_rect(
+            &mut pixmap,
+            0.0,
+            0.0,
+            4.0,
+            4.0,
+            Color::rgba(255, 255, 255, 128),
+            &clip,
+        );
+        let px = &pixmap.data()[..4];
+        // ~50% white over black (premultiplied output).
+        assert!(px[0] > 120 && px[0] < 136, "unexpected blend {px:?}");
+        assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn clip_rect_limits_fill() {
+        let mut pixmap = Pixmap::new(4, 4).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        let clip = Clip {
+            x0: 1,
+            y0: 1,
+            x1: 3,
+            y1: 3,
+        };
+        fill_rect(
+            &mut pixmap,
+            0.0,
+            0.0,
+            4.0,
+            4.0,
+            Color::rgb(255, 0, 0),
+            &clip,
+        );
+        let px = |x: usize, y: usize| {
+            let i = (y * 4 + x) * 4;
+            let d = pixmap.data();
+            (d[i], d[i + 1], d[i + 2])
+        };
+        assert_eq!(px(0, 0), (0, 0, 0));
+        assert_eq!(px(1, 1), (255, 0, 0));
+        assert_eq!(px(3, 3), (0, 0, 0));
     }
 }

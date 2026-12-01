@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use qmdv_core::doc::Document;
-use qmdv_render::{content_height, Renderer, Theme};
+use qmdv_render::{Fonts, Renderer, Theme};
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -22,21 +22,35 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut bench = false;
-    let mut path: Option<String> = None;
+    let mut positional: Option<String> = None;
+    let mut bench_path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        match arg {
             "--bench-startup" => {
                 bench = true;
-                path = args.get(i + 1).cloned();
-                i += 2;
+                // The file may follow the flag (`--bench-startup a.md`) or be
+                // given positionally (`a.md --bench-startup`).
+                if let Some(next) = args.get(i + 1).filter(|p| !p.starts_with("--")) {
+                    bench_path = Some(next.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            other if other.starts_with("--") => {
+                eprintln!("qmdv: unknown option {other}");
+                eprintln!("{USAGE}");
+                std::process::exit(2);
             }
             other => {
-                path = Some(other.to_owned());
+                positional = Some(other.to_owned());
                 i += 1;
             }
         }
     }
+    let path = bench_path.or(positional);
 
     let Some(path) = path else {
         eprintln!("{USAGE}");
@@ -70,15 +84,16 @@ fn main() {
 
 fn load_file(path: &str) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
-    Ok(qmdv_core::lines::LineSource::from_bytes(&bytes)
-        .text()
-        .to_owned())
+    // `from_bytes_owned` + `into_text` avoids the extra full-text copy that a
+    // `text().to_owned()` round-trip would introduce.
+    Ok(qmdv_core::lines::LineSource::from_bytes_owned(bytes).into_text())
 }
 
 struct App {
     window: Option<Arc<Window>>,
     context: Option<softbuffer::Context<Arc<Window>>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    fonts: Fonts,
     renderer: Renderer,
     theme: Theme,
     doc: Document,
@@ -86,7 +101,10 @@ struct App {
     scale: f32,
     physical_w: u32,
     physical_h: u32,
+    pixmap: Option<Pixmap>,
+    surface_size: (u32, u32),
     bench: bool,
+    bench_startup_ms: Option<f64>,
     bench_finished: bool,
     started: Instant,
     fonts_loaded: bool,
@@ -98,6 +116,7 @@ impl App {
             window: None,
             context: None,
             surface: None,
+            fonts: Fonts::new(),
             renderer: Renderer::new(),
             theme: Theme::light(),
             doc,
@@ -105,7 +124,10 @@ impl App {
             scale: 1.0,
             physical_w: 1,
             physical_h: 1,
+            pixmap: None,
+            surface_size: (0, 0),
             bench,
+            bench_startup_ms: None,
             bench_finished: false,
             started,
             fonts_loaded: false,
@@ -120,17 +142,29 @@ impl App {
         )
     }
 
-    fn max_scroll(&self) -> f32 {
+    fn max_scroll(&mut self) -> f32 {
         let (lw, lh) = self.logical_size();
-        (content_height(&self.doc, lw, &self.theme) - lh).max(0.0)
+        (self.renderer.total_height(&self.doc, lw, &self.theme) - lh).max(0.0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max = self.max_scroll();
+        self.scroll_y = self.scroll_y.clamp(0.0, max);
     }
 
     fn set_scroll(&mut self, y: f32) {
-        self.scroll_y = y.clamp(0.0, self.max_scroll());
+        let max = self.max_scroll();
+        self.scroll_y = y.clamp(0.0, max);
     }
 
     fn scroll_by(&mut self, dy: f32) {
         self.set_scroll(self.scroll_y + dy);
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
     }
 
     fn redraw(&mut self) {
@@ -147,12 +181,33 @@ impl App {
         let logical_w = lw.ceil().max(1.0) as u32;
         let logical_h = lh.ceil().max(1.0) as u32;
 
-        let Some(mut pixmap) = Pixmap::new(logical_w, logical_h) else {
+        // Re-clamp after resize / scale changes or new measurements.
+        self.clamp_scroll();
+
+        let needs_pixmap = self
+            .pixmap
+            .as_ref()
+            .map(|p| (p.width(), p.height()) != (logical_w, logical_h))
+            .unwrap_or(true);
+        if needs_pixmap {
+            self.pixmap = Pixmap::new(logical_w, logical_h);
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
+
         if self.fonts_loaded {
-            self.renderer
-                .render(&self.doc, self.scroll_y, lw, lh, &mut pixmap, &self.theme);
+            self.renderer.render(
+                &mut self.fonts,
+                qmdv_render::Frame {
+                    doc: &self.doc,
+                    scroll_y: self.scroll_y,
+                    width: lw,
+                    height: lh,
+                    pixmap,
+                    theme: &self.theme,
+                },
+            );
         } else {
             pixmap.fill(tiny_skia::Color::from_rgba8(
                 self.theme.background.r,
@@ -171,50 +226,83 @@ impl App {
         let Some(h) = NonZeroU32::new(self.physical_h) else {
             return;
         };
-        if let Err(e) = surface.resize(w, h) {
-            eprintln!("qmdv: surface resize failed: {e}");
-            return;
+        if self.surface_size != (self.physical_w, self.physical_h) {
+            if let Err(e) = surface.resize(w, h) {
+                eprintln!("qmdv: surface resize failed: {e}");
+                return;
+            }
+            self.surface_size = (self.physical_w, self.physical_h);
         }
         let Ok(mut buffer) = surface.buffer_mut() else {
+            eprintln!("qmdv: failed to acquire the window buffer");
             return;
         };
 
+        // Nearest-neighbour upscale of the logical pixmap to physical pixels.
         let data = pixmap.data();
-        for (i, pixel) in buffer.iter_mut().enumerate() {
-            let px = i % self.physical_w as usize;
-            let py = i / self.physical_w as usize;
-            let lx = ((px as f32) / scale) as usize % logical_w as usize;
-            let ly = ((py as f32) / scale) as usize % logical_h as usize;
-            let idx = (ly * logical_w as usize + lx) * 4;
-            let r = data[idx];
-            let g = data[idx + 1];
-            let b = data[idx + 2];
-            *pixel = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+        let lw = logical_w as usize;
+        let lh = logical_h as usize;
+        if scale == 1.0 && self.physical_w as usize == lw && self.physical_h as usize == lh {
+            for (i, pixel) in buffer.iter_mut().enumerate() {
+                let idx = i * 4;
+                *pixel = (u32::from(data[idx]) << 16)
+                    | (u32::from(data[idx + 1]) << 8)
+                    | u32::from(data[idx + 2]);
+            }
+        } else {
+            for (i, pixel) in buffer.iter_mut().enumerate() {
+                let px = i % self.physical_w as usize;
+                let py = i / self.physical_w as usize;
+                let lx = (((px as f32) / scale) as usize).min(lw - 1);
+                let ly = (((py as f32) / scale) as usize).min(lh - 1);
+                let idx = (ly * lw + lx) * 4;
+                *pixel = (u32::from(data[idx]) << 16)
+                    | (u32::from(data[idx + 1]) << 8)
+                    | u32::from(data[idx + 2]);
+            }
         }
         buffer.present().ok();
 
-        if self.bench && !self.bench_finished {
-            self.bench_finished = true;
-            let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
-            let rss = bench::process_rss_bytes();
-            if rss == 0 {
-                println!("startup: {elapsed_ms:.2} ms | RAM: N/A");
-            } else {
-                println!(
-                    "startup: {elapsed_ms:.2} ms | RAM: {:.2} MB",
-                    rss as f64 / 1_048_576.0
-                );
-            }
+        // Measurements may have changed the document height; re-clamp and
+        // schedule one more frame if the scroll position moved.
+        let before = self.scroll_y;
+        self.clamp_scroll();
+        if (before - self.scroll_y).abs() > 0.01 {
+            self.request_redraw();
         }
 
-        // Defer the (relatively expensive) system-font scan until after the
-        // first frame, then redraw with text.
-        if !self.fonts_loaded && !self.bench {
-            self.renderer.fonts_mut().load_system_fonts();
-            self.fonts_loaded = true;
-            if let Some(window) = &self.window {
-                window.request_redraw();
+        if self.bench {
+            let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+            if !self.fonts_loaded {
+                // First frame: background only. Record it, load fonts, then
+                // draw text on the next frame.
+                self.bench_startup_ms = Some(elapsed_ms);
+                self.fonts.load_system_fonts();
+                self.fonts_loaded = true;
+                self.renderer.reset();
+                self.request_redraw();
+            } else if !self.bench_finished {
+                self.bench_finished = true;
+                let startup = self.bench_startup_ms.unwrap_or(elapsed_ms);
+                let rss = bench::process_rss_bytes();
+                if rss == 0 {
+                    println!(
+                        "startup_frame: {startup:.2} ms | text_frame: {elapsed_ms:.2} ms | RAM: N/A"
+                    );
+                } else {
+                    println!(
+                        "startup_frame: {startup:.2} ms | text_frame: {elapsed_ms:.2} ms | RAM: {:.2} MB",
+                        rss as f64 / 1_048_576.0
+                    );
+                }
             }
+        } else if !self.fonts_loaded {
+            // Defer the (relatively expensive) system-font scan until after
+            // the first frame, then redraw with text.
+            self.fonts.load_system_fonts();
+            self.fonts_loaded = true;
+            self.renderer.reset();
+            self.request_redraw();
         }
     }
 }
@@ -224,6 +312,9 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+        // The benchmark window must be mapped: hidden windows do not receive
+        // `RedrawRequested` on all platforms (Windows in particular), which
+        // would stall the measurement.
         let attrs = Window::default_attributes().with_title("qmdv");
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -238,9 +329,22 @@ impl ApplicationHandler for App {
         self.physical_w = size.width.max(1);
         self.physical_h = size.height.max(1);
 
-        let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
-        let surface =
-            softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
+        let context = match softbuffer::Context::new(window.clone()) {
+            Ok(context) => context,
+            Err(e) => {
+                eprintln!("qmdv: failed to create softbuffer context: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface = match softbuffer::Surface::new(&context, window.clone()) {
+            Ok(surface) => surface,
+            Err(e) => {
+                eprintln!("qmdv: failed to create softbuffer surface: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
 
         self.context = Some(context);
         self.surface = Some(surface);
@@ -263,26 +367,25 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 self.physical_w = size.width.max(1);
                 self.physical_h = size.height.max(1);
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.clamp_scroll();
+                self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(window) = &self.window {
-                    window.request_redraw();
+                    self.scale = window.scale_factor() as f32;
                 }
+                self.clamp_scroll();
+                self.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let line = self.theme.line_height_for(self.theme.base_font_size);
+                // winit reports +Y for scrolling up; content must move down.
                 let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => {
-                        y * self.theme.line_height_for(self.theme.base_font_size)
-                    }
-                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                    MouseScrollDelta::LineDelta(_, y) => -y * line,
+                    MouseScrollDelta::PixelDelta(pos) => -pos.y as f32 / self.scale.max(0.1),
                 };
                 self.scroll_by(dy);
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
@@ -299,9 +402,7 @@ impl ApplicationHandler for App {
                     PhysicalKey::Code(KeyCode::End) => self.set_scroll(f32::MAX),
                     _ => return,
                 }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.request_redraw();
             }
             _ => {}
         }

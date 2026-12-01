@@ -8,35 +8,61 @@ use std::ops::Range;
 
 /// UTF-8 BOM (byte order mark) that may prefix a file.
 const BOM: &str = "\u{feff}";
+/// The same BOM as raw bytes (cheaper to strip before decoding).
+const BOM_BYTES: &[u8] = b"\xEF\xBB\xBF";
 
 /// A UTF-8 text blob with a precomputed line index.
 ///
 /// Lines are split on `\n`. A trailing `\r` (from `\r\n` line endings) is
 /// stripped when a line is returned. The empty trailing line after a final
 /// newline is *not* represented as an extra line.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LineSource {
     text: String,
     /// Byte offset of the start of every line (0-based, 0..len).
     line_starts: Vec<usize>,
 }
 
+impl Default for LineSource {
+    fn default() -> Self {
+        Self::from_string(String::new())
+    }
+}
+
 impl LineSource {
     /// Build a [`LineSource`] from raw bytes, decoding as UTF-8 and stripping
     /// a leading BOM. Invalid UTF-8 sequences are replaced lossily.
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        let mut text = String::from_utf8_lossy(bytes).into_owned();
-        if text.starts_with(BOM) {
-            text.drain(..BOM.len());
+        // Strip the BOM *before* decoding so no extra copy / `drain` is needed.
+        let bytes = bytes.strip_prefix(BOM_BYTES).unwrap_or(bytes);
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Self::from_string(text.to_owned()),
+            Err(_) => Self::from_string(String::from_utf8_lossy(bytes).into_owned()),
         }
-        Self::from_string(text)
+    }
+
+    /// Build a [`LineSource`] from an owned byte vector without re-allocating
+    /// valid UTF-8 input (the common `fs::read` → parse path).
+    pub fn from_bytes_owned(mut bytes: Vec<u8>) -> Self {
+        if bytes.starts_with(BOM_BYTES) {
+            // `drain` on the leading 3 bytes is a memmove of the remainder; it
+            // avoids a second full buffer allocation.
+            bytes.drain(..BOM_BYTES.len());
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::from_string(text),
+            Err(err) => {
+                let bytes = err.into_bytes();
+                Self::from_string(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
     }
 
     /// Build a [`LineSource`] from an already-decoded string, stripping a
     /// leading BOM if present.
     pub fn from_text(text: &str) -> Self {
-        let text = text.strip_prefix(BOM).unwrap_or(text).to_owned();
-        Self::from_string(text)
+        let text = text.strip_prefix(BOM).unwrap_or(text);
+        Self::from_string(text.to_owned())
     }
 
     fn from_string(text: String) -> Self {
@@ -59,6 +85,11 @@ impl LineSource {
         &self.text
     }
 
+    /// Consume the source and return the owned text (no copy).
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
     /// Number of lines. A trailing newline does not create an extra line.
     pub fn line_count(&self) -> usize {
         self.line_starts.len()
@@ -67,8 +98,9 @@ impl LineSource {
     /// Return the 0-based line at `index` (without its line terminator), or
     /// `None` if out of range.
     pub fn line(&self, index: usize) -> Option<&str> {
-        self.line_byte_range(index)
-            .map(|range| strip_cr(&self.text[range]))
+        // `line_byte_range` already excludes the line terminator (and the
+        // `\r` of a CRLF pair).
+        self.line_byte_range(index).map(|range| &self.text[range])
     }
 
     /// Byte range (start, end) of the content of the 0-based line `index`,
@@ -80,7 +112,9 @@ impl LineSource {
         } else {
             self.text.len() - usize::from(self.text.ends_with('\n'))
         };
-        let end = if self.text.as_bytes().get(end.wrapping_sub(1)) == Some(&b'\r') {
+        // Explicit bounds check (instead of `wrapping_sub`) so an empty line at
+        // offset 0 cannot underflow.
+        let end = if end > start && self.text.as_bytes().get(end - 1) == Some(&b'\r') {
             end - 1
         } else {
             end
@@ -107,10 +141,6 @@ impl LineSource {
         let offset = offset.min(self.text.len());
         self.line_starts.partition_point(|&s| s <= offset)
     }
-}
-
-fn strip_cr(s: &str) -> &str {
-    s.strip_suffix('\r').unwrap_or(s)
 }
 
 #[cfg(test)]
@@ -146,10 +176,58 @@ mod tests {
     }
 
     #[test]
+    fn default_matches_empty_string() {
+        let empty = LineSource::default();
+        assert_eq!(empty.line_count(), 1);
+        assert_eq!(empty.text(), "");
+        assert_eq!(empty.line(0), Some(""));
+        assert_eq!(empty.line(1), None);
+        assert_eq!(empty.lines(0, 1), Some(""));
+    }
+
+    #[test]
     fn strips_bom() {
         let ls = LineSource::from_bytes("\u{feff}# title\nbody".as_bytes());
         assert_eq!(ls.line(0), Some("# title"));
         assert!(!ls.text().starts_with('\u{feff}'));
+    }
+
+    #[test]
+    fn strips_bom_from_owned_bytes() {
+        let ls = LineSource::from_bytes_owned("\u{feff}a\nb".as_bytes().to_vec());
+        assert_eq!(ls.line_count(), 2);
+        assert_eq!(ls.line(0), Some("a"));
+        assert_eq!(ls.into_text(), "a\nb");
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced() {
+        let ls = LineSource::from_bytes(b"ok\n\xff\xfe\nend");
+        assert_eq!(ls.line_count(), 3);
+        assert_eq!(ls.line(0), Some("ok"));
+        assert_eq!(ls.line(1), Some("\u{fffd}\u{fffd}"));
+        assert_eq!(ls.line(2), Some("end"));
+        assert!(std::str::from_utf8(ls.text().as_bytes()).is_ok());
+
+        let ls = LineSource::from_bytes_owned(b"bad \xff".to_vec());
+        assert!(ls.line(0).unwrap().starts_with("bad "));
+    }
+
+    #[test]
+    fn empty_crlf_lines() {
+        let ls = LineSource::from_text("\r\n\r\nx\r\n");
+        assert_eq!(ls.line_count(), 3);
+        assert_eq!(ls.line(0), Some(""));
+        assert_eq!(ls.line(1), Some(""));
+        assert_eq!(ls.line(2), Some("x"));
+    }
+
+    #[test]
+    fn double_cr_before_lf_strips_one() {
+        // `\r\r\n` normalizes to one trailing `\r` of content (documented).
+        let ls = LineSource::from_text("a\r\r\nb");
+        assert_eq!(ls.line(0), Some("a\r"));
+        assert_eq!(ls.line(1), Some("b"));
     }
 
     #[test]
@@ -158,6 +236,8 @@ mod tests {
         assert_eq!(ls.lines(0, 2), Some("aa\nbb"));
         assert_eq!(ls.lines(1, 3), Some("bb\ncc"));
         assert_eq!(ls.lines(0, 3), Some("aa\nbb\ncc"));
+        assert_eq!(ls.lines(0, 0), None);
+        assert_eq!(ls.lines(2, 4), None);
     }
 
     #[test]
