@@ -145,8 +145,12 @@ const AUTOSCROLL_GAIN: f32 = 6.0;
 const AUTOSCROLL_MAX_SPEED: f32 = 1500.0;
 /// Autoscroll timer period (~60 fps, browser style).
 const AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
-/// Length of the eased wheel / keyboard scroll motion.
-const SCROLL_MOTION_DURATION: Duration = Duration::from_millis(165);
+/// Shortest / longest eased scroll motion. Small wheel notches stay snappy;
+/// long jumps stretch out so the text does not blur.
+const SCROLL_MOTION_MIN_DURATION: Duration = Duration::from_millis(90);
+const SCROLL_MOTION_MAX_DURATION: Duration = Duration::from_millis(280);
+/// Apparent scroll speed cap (px per ms) used to size the motion duration.
+const SCROLL_MOTION_PX_PER_MS: f32 = 7.0;
 /// Redraw cadence while a scroll motion is running (~60 fps).
 const SCROLL_MOTION_TICK: Duration = Duration::from_millis(16);
 /// Coalesce rapid settings edits (font/weight/scroll buttons, typing) into one
@@ -192,6 +196,8 @@ struct ScrollMotion {
     to: f32,
     /// Time the motion started.
     started: Instant,
+    /// How long this motion should take (distance dependent).
+    duration: Duration,
     /// Last time the position was advanced (16ms frame throttle).
     last_tick: Instant,
 }
@@ -259,6 +265,20 @@ fn sanitized_scale(scale: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Scroll motion duration for a given travel distance.
+///
+/// A single wheel notch finishes in the minimum 90ms; a long jump is capped at
+/// 280ms so it cannot look like a blur but still feels immediate.
+fn scroll_motion_duration(distance: f32) -> Duration {
+    let min = SCROLL_MOTION_MIN_DURATION.as_millis() as f32;
+    let max = SCROLL_MOTION_MAX_DURATION.as_millis() as f32;
+    if !distance.is_finite() {
+        return SCROLL_MOTION_MIN_DURATION;
+    }
+    let ms = (distance.abs() / SCROLL_MOTION_PX_PER_MS).clamp(min, max);
+    Duration::from_millis(ms.round() as u64)
 }
 
 /// Scroll offset `elapsed` into an ease-out cubic motion from `from` to `to`.
@@ -2708,11 +2728,17 @@ impl WindowState {
                 return;
             }
             let now = Instant::now();
+            let last_tick = self
+                .scroll_motion
+                .as_ref()
+                .map(|motion| motion.last_tick)
+                .unwrap_or(now);
             self.scroll_motion = Some(ScrollMotion {
                 from: current,
                 to,
                 started: now,
-                last_tick: now,
+                duration: scroll_motion_duration(to - current),
+                last_tick,
             });
             self.mark_scrolled();
             self.request_redraw();
@@ -2739,6 +2765,13 @@ impl WindowState {
     /// High-resolution trackpad deltas already carry OS inertia; animating
     /// them again feels laggy, so apply them immediately.
     fn scroll_by_trackpad(&mut self, dy: f32) {
+        self.scroll_motion = None;
+        self.scroll_by_instant(dy);
+    }
+
+    /// PageUp / PageDown are discrete jumps. Easing a whole page feels
+    /// disorienting, so they stay instant (Arrow keys keep the easing).
+    fn scroll_page(&mut self, dy: f32) {
         self.scroll_motion = None;
         self.scroll_by_instant(dy);
     }
@@ -2773,15 +2806,16 @@ impl WindowState {
         let max = self.max_scroll();
         let to = motion.to.clamp(0.0, max);
         let elapsed = now.saturating_duration_since(motion.started);
-        let finished = elapsed >= SCROLL_MOTION_DURATION;
+        let finished = elapsed >= motion.duration;
         // `about_to_wait` runs after every event (including redraws); without
-        // this gate the 165ms motion would redraw in a tight loop instead of
+        // this gate the motion would redraw in a tight loop instead of once
+        // per 16ms frame.
         // once per 16ms frame.
         if !finished && now < motion.last_tick + SCROLL_MOTION_TICK {
             return Some(motion.last_tick + SCROLL_MOTION_TICK);
         }
         motion.last_tick = now;
-        let value = eased_scroll(motion.from, to, elapsed, SCROLL_MOTION_DURATION);
+        let value = eased_scroll(motion.from, to, elapsed, motion.duration);
         let target = if finished { to } else { value.clamp(0.0, max) };
         let current = self.active_scroll_y();
         if (target - current).abs() > 0.0001 {
@@ -7312,8 +7346,8 @@ impl App {
             }
             PhysicalKey::Code(KeyCode::ArrowUp) => state.scroll_by(-line),
             PhysicalKey::Code(KeyCode::ArrowDown) => state.scroll_by(line),
-            PhysicalKey::Code(KeyCode::PageUp) => state.scroll_by(-content_h),
-            PhysicalKey::Code(KeyCode::PageDown) => state.scroll_by(content_h),
+            PhysicalKey::Code(KeyCode::PageUp) => state.scroll_page(-content_h),
+            PhysicalKey::Code(KeyCode::PageDown) => state.scroll_page(content_h),
             PhysicalKey::Code(KeyCode::Home) => state.set_body_scroll(0.0),
             PhysicalKey::Code(KeyCode::End) => {
                 let max = state.max_scroll();
@@ -9002,7 +9036,7 @@ mod tests {
 
     #[test]
     fn eased_scroll_hits_endpoints_and_is_monotonic() {
-        let duration = SCROLL_MOTION_DURATION;
+        let duration = scroll_motion_duration(100.0);
         assert!((eased_scroll(10.0, 30.0, Duration::ZERO, duration) - 10.0).abs() < 1e-4);
         assert!((eased_scroll(10.0, 30.0, duration, duration) - 30.0).abs() < 1e-4);
         // Elapsed time past the duration stays clipped to the target.
@@ -9028,6 +9062,19 @@ mod tests {
         );
         assert_eq!(eased_scroll(f32::NAN, 5.0, Duration::ZERO, duration), 5.0);
         assert!(eased_scroll(5.0, f32::NAN, Duration::ZERO, duration).is_nan());
+    }
+
+    #[test]
+    fn scroll_motion_duration_scales_with_distance_and_clamps() {
+        assert_eq!(scroll_motion_duration(0.0), SCROLL_MOTION_MIN_DURATION);
+        assert_eq!(scroll_motion_duration(50.0), SCROLL_MOTION_MIN_DURATION);
+        let mid = scroll_motion_duration(1000.0);
+        assert!(mid > SCROLL_MOTION_MIN_DURATION && mid < SCROLL_MOTION_MAX_DURATION);
+        assert_eq!(
+            scroll_motion_duration(100_000.0),
+            SCROLL_MOTION_MAX_DURATION
+        );
+        assert_eq!(scroll_motion_duration(f32::NAN), SCROLL_MOTION_MIN_DURATION);
     }
 
     #[test]
