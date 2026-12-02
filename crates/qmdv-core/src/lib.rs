@@ -8,6 +8,7 @@ pub mod doc;
 pub mod html;
 pub mod lines;
 pub mod links;
+pub mod recent;
 pub mod search;
 pub mod settings;
 pub mod tabs;

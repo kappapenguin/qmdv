@@ -6,7 +6,7 @@
 //! labels with the shared glyph cache. Values and shortcut labels are read from
 //! [`qmdv_core::settings::Settings`]; the app applies the actions.
 
-use qmdv_core::settings::{Settings, ThemeMode};
+use qmdv_core::settings::{Settings, StartupMode, ThemeMode};
 use tiny_skia::Pixmap;
 
 use crate::draw::{fill_rect, Clip};
@@ -24,10 +24,13 @@ pub enum SettingsAction {
     /// No item under the point.
     None,
     SetTheme(ThemeMode),
+    SetStartupMode(StartupMode),
     /// Wheel scroll amount (negative = fewer lines).
     ScrollDelta(f32),
     FontSizeDelta(f32),
     WeightDelta(i32),
+    /// Middle-click autoscroll speed multiplier.
+    AutoscrollDelta(f32),
     /// Start capturing the next key press for this command id.
     BeginCapture(String),
     /// Open `settings.json` with the OS handler.
@@ -223,6 +226,33 @@ impl SettingsPanel {
         }
         cursor += style.button_height + style.section_gap;
 
+        // --- Startup mode -------------------------------------------------
+        texts.push(PanelText {
+            rect: Rect::new(inner_x, cursor, inner_w, style.row_height * 0.72),
+            text: "起動時（引数なし）".to_owned(),
+            role: TextRole::Primary,
+            align: TextAlign::Left,
+            command: None,
+        });
+        cursor += style.row_height * 0.72;
+        let startup_gap = 6.0 * style.scale;
+        let startup_button_w = ((inner_w - startup_gap) / 2.0).max(1.0);
+        for (index, mode) in [StartupMode::Recent, StartupMode::Empty]
+            .into_iter()
+            .enumerate()
+        {
+            items.push(PanelItem {
+                rect: Rect::new(
+                    inner_x + index as f32 * (startup_button_w + startup_gap),
+                    cursor,
+                    startup_button_w,
+                    style.button_height,
+                ),
+                action: SettingsAction::SetStartupMode(mode),
+            });
+        }
+        cursor += style.button_height + style.section_gap;
+
         // --- Numeric rows ------------------------------------------------
         add_value_row(
             &mut items,
@@ -256,6 +286,17 @@ impl SettingsPanel {
             format!("{}", settings.font_weight),
             SettingsAction::WeightDelta(-100),
             SettingsAction::WeightDelta(100),
+        );
+        add_value_row(
+            &mut items,
+            &mut texts,
+            &mut cursor,
+            &style,
+            inner_x,
+            "中ボタン速度",
+            format!("{:.1}x", settings.autoscroll_speed),
+            SettingsAction::AutoscrollDelta(-0.5),
+            SettingsAction::AutoscrollDelta(0.5),
         );
         cursor += style.section_gap * 0.5;
 
@@ -579,9 +620,17 @@ pub fn draw_settings_panel(
                     Some(theme.toolbar_bg)
                 }
             }
+            SettingsAction::SetStartupMode(mode) => {
+                if *mode == settings.startup_mode {
+                    Some(theme.toolbar_active_bg)
+                } else {
+                    Some(theme.toolbar_bg)
+                }
+            }
             SettingsAction::ScrollDelta(_)
             | SettingsAction::FontSizeDelta(_)
             | SettingsAction::WeightDelta(_)
+            | SettingsAction::AutoscrollDelta(_)
             | SettingsAction::OpenConfig
             | SettingsAction::Close => Some(theme.toolbar_bg),
             SettingsAction::BeginCapture(id) if capture == Some(id.as_str()) => {
@@ -624,12 +673,24 @@ pub fn draw_settings_panel(
                     theme.menu_text
                 },
             ),
+            SettingsAction::SetStartupMode(mode) => (
+                startup_mode_label(*mode).to_owned(),
+                if *mode == settings.startup_mode {
+                    theme.toolbar_active_text
+                } else {
+                    theme.menu_text
+                },
+            ),
             SettingsAction::ScrollDelta(delta) | SettingsAction::FontSizeDelta(delta) => (
                 if *delta < 0.0 { "\u{2212}" } else { "\u{ff0b}" }.to_owned(),
                 theme.menu_text,
             ),
             SettingsAction::WeightDelta(delta) => (
                 if *delta < 0 { "\u{2212}" } else { "\u{ff0b}" }.to_owned(),
+                theme.menu_text,
+            ),
+            SettingsAction::AutoscrollDelta(delta) => (
+                if *delta < 0.0 { "\u{2212}" } else { "\u{ff0b}" }.to_owned(),
                 theme.menu_text,
             ),
             SettingsAction::OpenConfig => ("settings.json を開く".to_owned(), theme.menu_text),
@@ -726,6 +787,13 @@ fn theme_mode_label(mode: ThemeMode) -> &'static str {
         ThemeMode::Light => "Light",
         ThemeMode::Dark => "Dark",
         ThemeMode::Custom => "Custom",
+    }
+}
+
+fn startup_mode_label(mode: StartupMode) -> &'static str {
+    match mode {
+        StartupMode::Recent => "最近のアクセス",
+        StartupMode::Empty => "ディレクトリなし",
     }
 }
 
@@ -875,6 +943,21 @@ mod tests {
     }
 
     #[test]
+    fn startup_mode_buttons_report_their_mode() {
+        let panel = panel(0.0);
+        for mode in [StartupMode::Recent, StartupMode::Empty] {
+            let rect = item_action(&panel, &SettingsAction::SetStartupMode(mode));
+            let x = rect.x + rect.width * 0.5;
+            let y = rect.y + rect.height * 0.5 - panel.scroll;
+            assert_eq!(panel.hit_test(x, y), SettingsAction::SetStartupMode(mode));
+        }
+        // The two buttons sit side by side without overlapping.
+        let recent = item_action(&panel, &SettingsAction::SetStartupMode(StartupMode::Recent));
+        let empty = item_action(&panel, &SettingsAction::SetStartupMode(StartupMode::Empty));
+        assert!(empty.x >= recent.x + recent.width);
+    }
+
+    #[test]
     fn numeric_and_footer_buttons_are_hit_testable() {
         let panel = panel(0.0);
         for action in [
@@ -884,6 +967,8 @@ mod tests {
             SettingsAction::FontSizeDelta(1.0),
             SettingsAction::WeightDelta(-100),
             SettingsAction::WeightDelta(100),
+            SettingsAction::AutoscrollDelta(-0.5),
+            SettingsAction::AutoscrollDelta(0.5),
         ] {
             let rect = item_action(&panel, &action);
             let x = rect.x + rect.width * 0.5;

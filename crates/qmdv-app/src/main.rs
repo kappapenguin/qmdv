@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use qmdv_core::links::{classify_link, LinkTarget};
+use qmdv_core::recent::{RecentEntry, RecentHistory};
 use qmdv_core::search::{text_index, SearchState, TextIndex};
 use qmdv_core::settings::{
-    parse_hex_color, BaseTheme, KeySpec, Settings, ThemeMode, FONT_SIZE_MAX, FONT_SIZE_MIN,
-    FONT_WEIGHT_MAX, FONT_WEIGHT_MIN, SCROLL_LINES_MAX, SCROLL_LINES_MIN,
+    parse_hex_color, BaseTheme, KeySpec, Settings, StartupMode, ThemeMode, AUTOSCROLL_SPEED_MAX,
+    AUTOSCROLL_SPEED_MIN, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_WEIGHT_MAX, FONT_WEIGHT_MIN,
+    SCROLL_LINES_MAX, SCROLL_LINES_MIN,
 };
 use qmdv_core::tabs::{TabId, TabKind, TabSet};
 use qmdv_core::tree::{path_key as normalize_path_key, path_starts_with, TreeState};
@@ -28,21 +30,23 @@ use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_F
 use qmdv_render::context_menu::{
     draw_context_menu, ContextMenu, ContextMenuStyle, MenuAction, MenuItem,
 };
+use qmdv_render::icons::{draw_icon, Icon};
 use qmdv_render::overlay::{draw_autoscroll_indicator_in, AUTOSCROLL_INDICATOR_RADIUS};
+use qmdv_render::recent_view::{draw_recent_view, RecentView, RecentViewStyle};
 use qmdv_render::scrollbar::{
     draw_scrollbar, in_hover_zone_with_margin, ScrollbarGeometry, ScrollbarHit,
     SCROLLBAR_HOVER_MARGIN, SCROLLBAR_WIDTH,
 };
-use qmdv_render::searchbar::{draw_search_bar, SearchBarStyle};
+use qmdv_render::searchbar::{draw_search_bar, SearchBarAction, SearchBarLayout, SearchBarStyle};
 use qmdv_render::settings_panel::{draw_settings_panel, SettingsAction, SettingsPanel};
 use qmdv_render::sidebar::{
-    draw_outline, draw_sidebar, outline_row_at, sidebar_content_rect, sidebar_tab_hit, OutlineRow,
-    SidebarMode, SidebarStyle,
+    draw_outline, draw_sidebar, outline_row_at, sidebar_content_rect, sidebar_tab_hit,
+    sidebar_toggle_hit, sidebar_toggle_rect, OutlineRow, SidebarMode, SidebarStyle,
+    SIDEBAR_TOGGLE_WIDTH,
 };
 use qmdv_render::tabs::{draw_tab_bar_at, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
-use qmdv_render::toolbar::{
-    draw_toolbar, ToolbarAction, ToolbarLayout, ToolbarState, ToolbarStyle,
-};
+use qmdv_render::toolbar::{draw_toolbar, ToolbarAction, ToolbarLayout, ToolbarStyle};
+use qmdv_render::tooltip::{compute as compute_tooltip, draw_tooltip, TooltipStyle};
 use qmdv_render::{
     fill_area, CodeFrame, DecodeScheduler, DecodedImage, Fonts, Frame, Highlights, ImageKey,
     ImageRequest, MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection,
@@ -56,7 +60,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Theme as WindowTheme, Window, WindowId};
 
-const USAGE: &str = "usage: qmdv [<file>|<dir> ...] [--bench-startup <file>] [--help] [--version]";
+const USAGE: &str = "usage: qmdv [<file>|<dir> ...] [--bench-startup <file>] [--help] [--version]
+       qmdv (no arguments): starts with the settings startup mode (recent | empty)";
 /// Built-in Markdown shown when qmdv starts without a file.
 const WELCOME_MD: &str = r#"# qmdv へようこそ
 
@@ -66,21 +71,41 @@ qmdv は Markdown とコードの**閲覧に特化した**軽量ビューアで�
 
 - `qmdv <file>` — ファイルを開く
 - `qmdv <dir>` / `qmdv .` — フォルダをツリーに表示（`README.md` があれば開く）
-- `qmdv`（引数なし）— カレントディレクトリをツリーに表示
+- `qmdv`（引数なし）— 設定の**起動モード**に従います
+  - `recent`: 「最近のアクセス」から再開（既定）
+  - `empty`: カレントディレクトリのツリーなしで開始
+
+## ツールバー（4 ボタン）
+
+- ファイルを開く — `Ctrl+O`
+- フォルダを開く — `Ctrl+Shift+O`
+- ウィンドウ複製 — `Ctrl+N`（タブ・ツリーを丸ごと複製）
+- 設定 — `Ctrl+,`
+
+ツリーの右端のボタンでドロワーを閉じ、閉じたあとはタブバー左端の
+ボタンで開き直せます。ボタンにカーソルを合わせるとツールチップが出ます。
 
 ## 主な操作
 
 | 操作 | キー |
 | --- | --- |
-| ファイルを開く | `Ctrl+O` |
-| フォルダを開く | `Ctrl+Shift+K` |
-| タブ切替 | `Ctrl+Tab` |
-| 検索 | `Ctrl+F` |
-| ツリー / アウトライン切替 | `Ctrl+Shift+O` |
-| テーマ切替 | `Ctrl+Shift+P` |
+| タブ切替 | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
+| タブを閉じる | `Ctrl+W` / 中クリック |
+| 検索 | `Ctrl+F`（`F3` / `Shift+F3` で前後の一致） |
+| ツリー / アウトライン切替 | `Ctrl+Shift+B` |
+| ドロワー開閉 | `Ctrl+B` |
+| テーマ切替 | `Alt+T` |
 | ズーム | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
 | コードの折り返し | `Alt+Z` |
-| 設定パネル（テーマ / フォント / ショートカット） | `Ctrl+,` |
+| 設定パネル（テーマ / 起動モード / フォント / ショートカット） | `Ctrl+,` |
+
+検索バーには前へ / 次へ / 閉じるボタンがあります。Markdown のコードブロック
+右上のアイコンで中身をクリップボードへコピーできます。中ボタン長押しで
+自動スクロール、短い中クリックは従来どおりのトグルです。
+
+本文はドラッグで選択でき、`Shift+クリック`で拡張、ダブルクリックで単語、
+トリプルクリックで行を選択します。上下端までドラッグすると自動スクロールして
+選択を継続します。
 
 左のツリーからファイルを選ぶと、タブで開きます。
 "#;
@@ -123,6 +148,10 @@ const SETTINGS_SAVE_DEBOUNCE_MS: u64 = 200;
 const SETTINGS_RELOAD_DEBOUNCE_MS: u64 = 150;
 /// Ignore watcher echoes of our own save for this long.
 const SETTINGS_SAVE_ECHO_MS: u64 = 400;
+/// Hover time before a tooltip appears.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(350);
+/// How long the "copied" toast stays visible.
+const CODE_NOTICE_MS: u64 = 1500;
 
 /// An in-progress overlay-scrollbar drag.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,6 +167,32 @@ struct Autoscroll {
     anchor: (f32, f32),
     /// Time of the last scroll integration step.
     last_tick: Instant,
+    /// Time the middle button was pressed (long-press detection).
+    started_at: Instant,
+    /// The middle button that started this session is still held.
+    middle_held: bool,
+    /// The pointer moved outside the dead zone since the press.
+    moved: bool,
+}
+
+/// Whether releasing the middle button should end the autoscroll session.
+///
+/// A long press (or any press that moved the pointer) stops on release; a short
+/// click without movement keeps the session alive as a toggle.
+fn autoscroll_release_stops(held: Duration, moved: bool) -> bool {
+    held >= Duration::from_millis(250) || moved
+}
+
+/// Cursor icon for the document area: the resize handle wins over a clickable
+/// target, everything else follows the interactive hit.
+fn cursor_for_hover(over_splitter: bool, interactive: bool) -> CursorIcon {
+    if over_splitter {
+        CursorIcon::EwResize
+    } else if interactive {
+        CursorIcon::Pointer
+    } else {
+        CursorIcon::Default
+    }
 }
 
 /// Autoscroll speed for a vertical pointer offset from the anchor (px/s).
@@ -146,12 +201,19 @@ struct Autoscroll {
 /// dead zone stops the scroll, and non-finite input is treated as no motion.
 /// The dead zone and the speed cap are in physical pixels, so both follow the
 /// window DPI (a 200% window needs twice the pixel travel for the same feel).
-fn autoscroll_velocity(dy: f32, scale: f32) -> f32 {
+fn autoscroll_velocity(dy: f32, scale: f32, speed: f32) -> f32 {
     let scale = sanitized_scale(scale);
     if !dy.is_finite() || dy.abs() <= AUTOSCROLL_DEAD_ZONE * scale {
         return 0.0;
     }
-    (dy * AUTOSCROLL_GAIN).clamp(-AUTOSCROLL_MAX_SPEED * scale, AUTOSCROLL_MAX_SPEED * scale)
+    let speed = if speed.is_finite() {
+        speed.clamp(AUTOSCROLL_SPEED_MIN, AUTOSCROLL_SPEED_MAX)
+    } else {
+        1.0
+    };
+    let gain = AUTOSCROLL_GAIN * speed;
+    let max = AUTOSCROLL_MAX_SPEED * speed * scale;
+    (dy * gain).clamp(-max, max)
 }
 
 /// One integration step of an autoscroll session.
@@ -366,11 +428,13 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     Ok(cli)
 }
 
-/// What a normal launch opens: the initial tabs and the sidebar root.
+/// What a normal launch opens: the initial tabs, the sidebar root and the
+/// "最近のアクセス" view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Launch {
     files: Vec<PathBuf>,
-    root: PathBuf,
+    root: Option<PathBuf>,
+    show_recent: bool,
 }
 
 /// Resolve a possibly relative command-line path against `cwd`.
@@ -407,7 +471,9 @@ fn find_readme(dir: &Path) -> Option<PathBuf> {
 ///
 /// A directory argument becomes the tree root; when it is the only argument
 /// and contains a `README.md`, that file is opened instead of the welcome tab.
-fn plan_launch(cli: &Cli, cwd: &Path) -> Launch {
+/// With no arguments the settings startup mode decides between the recent
+/// history view and an empty window.
+fn plan_launch(cli: &Cli, cwd: &Path, startup_mode: StartupMode) -> Launch {
     if cli.bench {
         // The benchmark always measures one file (the flag argument wins).
         if let Some(raw) = cli
@@ -422,12 +488,22 @@ fn plan_launch(cli: &Cli, cwd: &Path) -> Launch {
                 .unwrap_or_else(|| cwd.to_path_buf());
             return Launch {
                 files: vec![path],
-                root,
+                root: Some(root),
+                show_recent: false,
             };
         }
         return Launch {
             files: Vec::new(),
-            root: cwd.to_path_buf(),
+            root: Some(cwd.to_path_buf()),
+            show_recent: false,
+        };
+    }
+
+    if cli.paths.is_empty() {
+        return Launch {
+            files: Vec::new(),
+            root: None,
+            show_recent: startup_mode == StartupMode::Recent,
         };
     }
 
@@ -456,7 +532,11 @@ fn plan_launch(cli: &Cli, cwd: &Path) -> Launch {
             files.push(readme);
         }
     }
-    Launch { files, root }
+    Launch {
+        files,
+        root: Some(root),
+        show_recent: false,
+    }
 }
 
 /// Whether the launch needs a console for CLI output.
@@ -498,7 +578,8 @@ fn print_help() {
     println!("  <file> ...          open files as tabs");
     println!("  <dir>, .            use a directory as the sidebar tree");
     println!("                      (opens its README.md when present)");
-    println!("  (no arguments)      use the current directory, show welcome");
+    println!("  (no arguments)      use the startup mode from settings:");
+    println!("                      recent (最近のアクセス) or empty (ツリーなし)");
     println!("  --bench-startup <f> measure startup for <f> and exit");
     println!("  --help              show this help and exit");
     println!("  --version           show the version and exit");
@@ -536,13 +617,21 @@ fn main() {
     }
 
     let cwd = std::env::current_dir().unwrap_or_default();
-    let launch = plan_launch(&cli, &cwd);
+    // Settings must be loaded before planning the launch: the no-argument
+    // startup mode (recent / empty) lives there.
+    let (settings, settings_warning) = qmdv_core::settings::load_default();
+    if let Some(warning) = &settings_warning {
+        eprintln!("qmdv: {warning}");
+    }
+    let settings_path = qmdv_core::settings::config_path();
+
+    let launch = plan_launch(&cli, &cwd, settings.startup_mode);
     if cli.bench && launch.files.is_empty() {
         eprintln!("qmdv: --bench-startup requires a file");
         eprintln!("{USAGE}");
         std::process::exit(2);
     }
-    let tree_root = canonical_path(&launch.root);
+    let tree_root = launch.root.as_deref().map(canonical_path);
 
     // Load every initial file into a tab. A read failure becomes an error tab
     // so the user still gets a window instead of a silent exit.
@@ -559,7 +648,8 @@ fn main() {
         }
     }
     if initial_tabs.is_empty() {
-        // No file: a path-less Markdown tab with built-in help content.
+        // No file: a path-less Markdown tab with built-in help content. The
+        // recent view (when enabled) is drawn over it.
         let id = initial_tabs.open_text(None, WELCOME_MD);
         initial_tabs.set_title(id, "Welcome");
     }
@@ -574,15 +664,10 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
 
-    let (settings, settings_warning) = qmdv_core::settings::load_default();
-    if let Some(warning) = &settings_warning {
-        eprintln!("qmdv: {warning}");
-    }
-    let settings_path = qmdv_core::settings::config_path();
-
     let mut app = App::new(
         initial_tabs,
-        Some(tree_root),
+        tree_root,
+        launch.show_recent,
         cli.bench,
         started,
         proxy,
@@ -622,6 +707,17 @@ fn same_path(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => normalize_path_key(&a) == normalize_path_key(&b),
         _ => false,
     }
+}
+
+/// Whether `(x, y)` lies inside `rect` (left/top inclusive, right/bottom
+/// exclusive). Non-finite values never hit.
+fn rect_contains(rect: Rect, x: f32, y: f32) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && x >= rect.x
+        && x < rect.x + rect.width
+        && y >= rect.y
+        && y < rect.y + rect.height
 }
 
 /// Convert a vertical wheel delta into a sidebar scroll amount.
@@ -1324,6 +1420,35 @@ impl SearchUi {
 }
 
 /// One open window: its platform surface and all per-window tab state.
+/// Identity of a hoverable UI target (used for tooltips / hover state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverKey {
+    Toolbar(ToolbarAction),
+    SidebarToggle,
+    SidebarTab(SidebarMode),
+    TabClose(usize),
+    Search(SearchBarAction),
+    CodeCopy,
+}
+
+/// A hover target and the anchor rectangle its tooltip points at.
+#[derive(Debug, Clone, Copy)]
+struct HoverTarget {
+    key: HoverKey,
+    rect: Rect,
+}
+
+/// A body action performed on a click *release* without a drag.
+///
+/// Deferring link navigation / `<details>` toggles / copy buttons until the
+/// release means a drag that starts on top of them can still select text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BodyAction {
+    Link(String),
+    Details(usize),
+    CodeCopy(usize),
+}
+
 struct WindowState {
     window: Arc<Window>,
     /// Kept alive for the lifetime of the surface.
@@ -1345,6 +1470,8 @@ struct WindowState {
     font_weight: u16,
     /// Wheel notches scroll this many text lines.
     scroll_lines: f32,
+    /// Middle-click autoscroll speed multiplier.
+    autoscroll_speed: f32,
     zoom: f32,
     toolbar_style: ToolbarStyle,
     tab_style: TabBarStyle,
@@ -1361,17 +1488,38 @@ struct WindowState {
     modifiers: ModifiersState,
     /// Toolbar button under the pointer (hover highlight).
     toolbar_hover: Option<ToolbarAction>,
+    /// Search-bar button under the pointer.
+    search_hover: Option<SearchBarAction>,
+    /// Hoverable target under the pointer (tooltip anchor).
+    hover: Option<HoverTarget>,
+    /// When the current hover target was entered.
+    hover_since: Instant,
+    /// The hover tooltip is currently painted (avoids redraw loops).
+    tooltip_visible: bool,
 
     // Directory sidebar.
     sidebar: TreeState,
+    /// Configured tree root; `None` means the sidebar is unavailable.
+    tree_root: Option<PathBuf>,
     sidebar_mode: SidebarMode,
     /// The drawer is shown. Ctrl+B / the toolbar button flips it.
     sidebar_open: bool,
     sidebar_width: f32,
     tree_scroll: f32,
     splitter_drag: bool,
-    /// The pointer is over a link / button / scrollbar (cursor icon state).
-    pointer_cursor: bool,
+    /// Cursor icon currently applied to the window.
+    cursor_icon: CursorIcon,
+
+    // Recent view.
+    /// Draw the "最近のアクセス" view over the document body.
+    show_recent: bool,
+    recent_scroll: f32,
+    recent_max_scroll: f32,
+    recent_row_rects: Vec<Rect>,
+    recent_hover: Option<usize>,
+
+    // Code-block copy feedback.
+    code_notice: Option<(String, Instant)>,
 
     // Overlay scrollbar.
     scrollbar_hover: bool,
@@ -1398,8 +1546,17 @@ struct WindowState {
 
     // Selection.
     selection: Option<Selection>,
+    /// Scroll-stable selection anchor/focus in document coordinates.
+    selection_anchor: Option<(f32, f32)>,
+    selection_focus: Option<(f32, f32)>,
+    last_click: Option<(Instant, f32, f32)>,
+    click_count: u32,
     whole_document_selected: bool,
     selecting: bool,
+    /// Action to run on release if the press did not turn into a drag.
+    pending_body_action: Option<BodyAction>,
+    /// Last edge auto-scroll tick for a drag selection (16 ms throttle).
+    selection_autoscroll_last: Option<Instant>,
 
     // IME state for the search bar.
     ime_enabled: bool,
@@ -1411,6 +1568,7 @@ impl WindowState {
         tabs: TabSet,
         dark: bool,
         tree_root: Option<PathBuf>,
+        show_recent: bool,
         settings: &Settings,
     ) -> Result<Self, String> {
         let context = softbuffer::Context::new(window.clone())
@@ -1427,7 +1585,9 @@ impl WindowState {
         let theme = build_theme(settings, dark, 1.0, scale);
         // An explicit launch root (directory argument / current dir) wins,
         // then the active file's parent, then the process working directory.
+        // `tree_root` is kept as the flag that enables the sidebar at all.
         let root = tree_root
+            .clone()
             .or_else(|| {
                 tabs.active()
                     .and_then(|tab| tab.path.as_deref())
@@ -1436,6 +1596,7 @@ impl WindowState {
             })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
+        let sidebar_open = tree_root.is_some();
         let mut sidebar = TreeState::new(root);
         if let Some(path) = tabs.active().and_then(|tab| tab.path.clone()) {
             sidebar.focus_path(&path);
@@ -1459,6 +1620,7 @@ impl WindowState {
             font_size: settings.font_size,
             font_weight: settings.font_weight,
             scroll_lines: settings.scroll_lines,
+            autoscroll_speed: settings.autoscroll_speed,
             zoom: 1.0,
             toolbar_style: ToolbarStyle::from_theme(&theme),
             tab_style: TabBarStyle::from_theme(&theme),
@@ -1473,13 +1635,24 @@ impl WindowState {
             cursor: (0.0, 0.0),
             modifiers: ModifiersState::default(),
             toolbar_hover: None,
+            search_hover: None,
+            hover: None,
+            hover_since: Instant::now(),
+            tooltip_visible: false,
             sidebar,
+            tree_root,
             sidebar_mode: SidebarMode::Tree,
-            sidebar_open: true,
+            sidebar_open,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH * scale,
             tree_scroll: 0.0,
             splitter_drag: false,
-            pointer_cursor: false,
+            cursor_icon: CursorIcon::Default,
+            show_recent,
+            recent_scroll: 0.0,
+            recent_max_scroll: 0.0,
+            recent_row_rects: Vec::new(),
+            recent_hover: None,
+            code_notice: None,
             scrollbar_hover: false,
             scrollbar_drag: None,
             scrollbar_visible_until: Instant::now(),
@@ -1491,8 +1664,14 @@ impl WindowState {
             settings_capture: None,
             search: SearchUi::default(),
             selection: None,
+            selection_anchor: None,
+            selection_focus: None,
+            last_click: None,
+            click_count: 0,
             whole_document_selected: false,
             selecting: false,
+            pending_body_action: None,
+            selection_autoscroll_last: None,
             ime_enabled: false,
         })
     }
@@ -1560,43 +1739,241 @@ impl WindowState {
         ToolbarLayout::compute(self.ui_width(), self.toolbar_style)
     }
 
-    /// Toolbar action under a point, ignoring buttons that are disabled for the
-    /// active tab.
-    ///
-    /// The wrap button is drawn disabled for Markdown tabs; hovering it must not
-    /// promise a click with a pointer cursor.
-    fn enabled_toolbar_hit(&self, x: f32, y: f32) -> Option<ToolbarAction> {
-        let action = self.toolbar_layout().hit(x, y)?;
-        if action == ToolbarAction::ToggleWrap && !self.toolbar_state().wrap_available {
+    /// Y of the top of the tab bar strip.
+    fn tab_bar_top(&self) -> f32 {
+        self.body_top() - self.tab_bar_height()
+    }
+
+    /// Width reserved at the left of the tab bar for the "open sidebar" button.
+    fn tab_bar_inset(&self) -> f32 {
+        if self.tree_root.is_some() && !self.sidebar_open {
+            SIDEBAR_TOGGLE_WIDTH * self.scale
+        } else {
+            0.0
+        }
+    }
+
+    /// The tab-bar "open sidebar" square while the sidebar is closed.
+    fn tab_toggle_rect(&self) -> Option<Rect> {
+        let inset = self.tab_bar_inset();
+        (inset > 0.0).then(|| Rect::new(0.0, self.tab_bar_top(), inset, self.tab_bar_height()))
+    }
+
+    /// Tab-bar layout including the sidebar-open inset.
+    fn tab_layout(&self) -> TabBarLayout {
+        let items = self.tab_items();
+        TabBarLayout::compute_with_inset(
+            &items,
+            self.ui_width(),
+            self.tab_style,
+            self.tab_bar_inset(),
+        )
+    }
+
+    /// Whether a modal overlay is open (tooltips and hover edits are disabled).
+    fn modal_open(&self) -> bool {
+        self.settings_open || self.context_menu.is_some()
+    }
+
+    /// Apply a cursor icon, touching the window only when it changes.
+    fn apply_cursor(&mut self, icon: CursorIcon) {
+        if self.cursor_icon != icon {
+            self.cursor_icon = icon;
+            self.window.set_cursor(icon);
+        }
+    }
+
+    /// Hoverable target under a window-space point.
+    fn hover_target_at(&self, x: f32, y: f32) -> Option<HoverTarget> {
+        if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        Some(action)
+        // Toolbar buttons.
+        if y >= 0.0 && y < self.toolbar_height() {
+            for item in self.toolbar_layout().items {
+                if rect_contains(item.rect, x, y) {
+                    return Some(HoverTarget {
+                        key: HoverKey::Toolbar(item.action),
+                        rect: item.rect,
+                    });
+                }
+            }
+        }
+        // Sidebar close toggle (only while the drawer is visible).
+        if self.tree_root.is_some() && self.sidebar_open {
+            let rect = self.sidebar_rect();
+            if sidebar_toggle_hit(x, y, rect, self.sidebar_style) {
+                return Some(HoverTarget {
+                    key: HoverKey::SidebarToggle,
+                    rect: sidebar_toggle_rect(rect, self.sidebar_style),
+                });
+            }
+        }
+        // Tab-bar open toggle (only while the drawer is hidden).
+        if let Some(rect) = self.tab_toggle_rect() {
+            if rect_contains(rect, x, y) {
+                return Some(HoverTarget {
+                    key: HoverKey::SidebarToggle,
+                    rect,
+                });
+            }
+        }
+        // Sidebar mode halves ("ファイル" / "目次").
+        if self.sidebar_visible_width() > 0.0 {
+            let rect = self.sidebar_rect();
+            if let Some(mode) = sidebar_tab_hit(x, y, rect, self.sidebar_style) {
+                let strip_height = self.sidebar_style.tab_height.min(rect.height);
+                let half = rect.width * 0.5;
+                let anchor = match mode {
+                    SidebarMode::Tree => Rect::new(rect.x, rect.y, half, strip_height),
+                    SidebarMode::Outline => Rect::new(rect.x + half, rect.y, half, strip_height),
+                };
+                return Some(HoverTarget {
+                    key: HoverKey::SidebarTab(mode),
+                    rect: anchor,
+                });
+            }
+        }
+        // Tab close buttons.
+        let tab_top = self.tab_bar_top();
+        if y >= tab_top && y < self.body_top() {
+            let layout = self.tab_layout();
+            if let TabHit::Close(index) = layout.hit_test(x, y - tab_top) {
+                if let Some(tab) = layout.tabs.get(index) {
+                    let mut close = tab.close;
+                    close.y += tab_top;
+                    return Some(HoverTarget {
+                        key: HoverKey::TabClose(index),
+                        rect: close,
+                    });
+                }
+            }
+        }
+        // Search-bar buttons.
+        if self.search.open {
+            let rect = self.search_rect();
+            if rect_contains(rect, x, y) {
+                let has_matches = !self.search.state.matches().is_empty();
+                let layout = SearchBarLayout::compute(
+                    rect,
+                    self.search_style,
+                    &self.search.status(),
+                    has_matches,
+                );
+                if let Some(action) = layout.hit(x, y, has_matches) {
+                    if let Some((_, button)) = layout.buttons.iter().find(|(a, _)| *a == action) {
+                        return Some(HoverTarget {
+                            key: HoverKey::Search(action),
+                            rect: *button,
+                        });
+                    }
+                }
+            }
+        }
+        // Markdown code-block copy button.
+        if !self.show_recent {
+            let rect = self.content_rect();
+            if rect_contains(rect, x, y) {
+                if let Some(id) = self.tabs.active_id() {
+                    if self
+                        .tabs
+                        .tab(id)
+                        .is_some_and(|tab| tab.kind == TabKind::Markdown)
+                    {
+                        if let Some(renderer) = self.renderers.get(&id) {
+                            if renderer.code_copy_at(x, y).is_some() {
+                                return Some(HoverTarget {
+                                    key: HoverKey::CodeCopy,
+                                    rect: Rect::new(x - 8.0, y - 8.0, 16.0, 16.0),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
-    fn toolbar_state(&self) -> ToolbarState {
-        let tab = self.tabs.active();
-        ToolbarState {
-            sidebar_open: self.sidebar_open,
-            dark: self.dark,
-            wrap_available: tab.is_some_and(|tab| tab.kind == TabKind::Code),
-            wrap_on: tab.is_some_and(|tab| tab.kind == TabKind::Code && tab.wrap),
-            zoom: self.zoom,
+    /// Active binding for a command id, or a fallback when unbound.
+    fn shortcut_text(&self, settings: &Settings, id: &str, fallback: &str) -> String {
+        settings
+            .shortcuts
+            .get(id)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    /// Tooltip / hint text for a hover key, using the user's active bindings.
+    fn hover_text(&self, key: HoverKey, settings: &Settings) -> String {
+        match key {
+            HoverKey::Toolbar(action) => {
+                let id = match action {
+                    ToolbarAction::OpenFile => "open_file",
+                    ToolbarAction::OpenFolder => "open_folder",
+                    ToolbarAction::DuplicateWindow => "new_window",
+                    ToolbarAction::Settings => "settings",
+                };
+                format!(
+                    "{} ({})",
+                    action.label(),
+                    self.shortcut_text(settings, id, action.shortcut())
+                )
+            }
+            HoverKey::SidebarToggle => {
+                let label = if self.sidebar_open {
+                    "サイドバーを閉じる"
+                } else {
+                    "サイドバーを開く"
+                };
+                format!(
+                    "{label} ({})",
+                    self.shortcut_text(settings, "toggle_sidebar", "Ctrl+B")
+                )
+            }
+            HoverKey::SidebarTab(mode) => match mode {
+                SidebarMode::Tree => "ファイル".to_owned(),
+                SidebarMode::Outline => "目次".to_owned(),
+            },
+            HoverKey::TabClose(_) => format!(
+                "タブを閉じる ({})",
+                self.shortcut_text(settings, "close_tab", "Ctrl+W")
+            ),
+            HoverKey::Search(action) => match action {
+                SearchBarAction::Prev => format!(
+                    "前の一致 ({})",
+                    self.shortcut_text(settings, "find_prev", "Shift+F3")
+                ),
+                SearchBarAction::Next => format!(
+                    "次の一致 ({})",
+                    self.shortcut_text(settings, "find_next", "F3")
+                ),
+                SearchBarAction::Close => "検索を閉じる".to_owned(),
+            },
+            HoverKey::CodeCopy => "コードをコピー".to_owned(),
         }
     }
 
-    /// Open/close the drawer. Closes the context menu and drops stale selection.
+    /// Open/close the drawer. Inert when no tree root is configured.
     fn toggle_sidebar(&mut self) {
+        if self.tree_root.is_none() {
+            return;
+        }
         self.sidebar_open = !self.sidebar_open;
         self.splitter_drag = false;
         self.context_menu = None;
+        self.hover = None;
+        self.tooltip_visible = false;
         self.clear_selection();
         self.clamp_scroll();
         self.clamp_tree_scroll();
     }
 
-    /// Width actually occupied by the drawer (0 while closed).
+    /// Width actually occupied by the drawer (0 while closed / without a tree).
     fn sidebar_visible_width(&self) -> f32 {
-        if self.sidebar_open {
+        if self.tree_root.is_some() && self.sidebar_open {
             self.clamped_sidebar_width()
         } else {
             0.0
@@ -1614,7 +1991,7 @@ impl WindowState {
     fn content_rect(&self) -> Rect {
         let (width, height) = (self.ui_width(), self.ui_height());
         let sidebar = self.sidebar_visible_width();
-        let splitter = if self.sidebar_open {
+        let splitter = if self.tree_root.is_some() && self.sidebar_open {
             self.splitter_width()
         } else {
             0.0
@@ -1641,7 +2018,7 @@ impl WindowState {
         let height = self.ui_height();
         let y = self.body_top();
         let x = self.sidebar_visible_width();
-        let width = if self.sidebar_open {
+        let width = if self.tree_root.is_some() && self.sidebar_open {
             self.splitter_width()
         } else {
             0.0
@@ -1721,10 +2098,16 @@ impl WindowState {
     }
 
     fn scroll_by(&mut self, dy: f32) {
-        self.clear_selection();
         let max = self.max_scroll();
+        let mut new_scroll = None;
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
+            new_scroll = Some(tab.scroll_y);
+        }
+        if let Some(scroll) = new_scroll {
+            // A drag selection must keep following the pointer while the
+            // document scrolls under it (wheel / keyboard / edge auto-scroll).
+            self.extend_focus_for_scroll(scroll);
         }
         self.mark_scrolled();
     }
@@ -1735,10 +2118,65 @@ impl WindowState {
             return;
         }
         let max = self.max_scroll();
+        let mut new_scroll = None;
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = scroll.clamp(0.0, max);
+            new_scroll = Some(tab.scroll_y);
+        }
+        if let Some(scroll) = new_scroll {
+            self.extend_focus_for_scroll(scroll);
         }
         self.mark_scrolled();
+    }
+
+    /// Keep an active drag selection anchored to the pointer after scrolling.
+    fn extend_focus_for_scroll(&mut self, scroll_y: f32) {
+        if !self.selecting {
+            return;
+        }
+        let Some(point) = self.active_renderer().and_then(|renderer| {
+            renderer.document_point_clamped_at_scroll(self.cursor.0, self.cursor.1, scroll_y)
+        }) else {
+            return;
+        };
+        self.selection_focus = Some(point);
+        self.refresh_selection_cache();
+    }
+
+    /// While a drag selection is held outside the body, scroll toward the
+    /// pointer. Returns the next timer deadline.
+    fn selection_autoscroll_tick(&mut self) -> Option<Instant> {
+        if !self.selecting {
+            self.selection_autoscroll_last = None;
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.selection_autoscroll_last {
+            let due = last + Duration::from_millis(16);
+            if now < due {
+                return Some(due);
+            }
+        }
+        let content = self.content_rect();
+        let step = self.theme.line_height_for(self.theme.base_font_size) * 0.6;
+        let dy = if self.cursor.1 < content.y {
+            -step
+        } else if self.cursor.1 > content.y + content.height {
+            step
+        } else {
+            self.selection_autoscroll_last = None;
+            return None;
+        };
+        let before = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
+        self.scroll_by(dy);
+        let after = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
+        if (after - before).abs() < 0.01 {
+            self.selection_autoscroll_last = None;
+            return None;
+        }
+        self.selection_autoscroll_last = Some(now);
+        self.request_redraw();
+        Some(now + Duration::from_millis(16))
     }
 
     /// Keep the overlay scrollbar visible for a short while after scrolling.
@@ -1758,14 +2196,19 @@ impl WindowState {
         }
         self.clear_selection();
         self.selecting = false;
+        let now = Instant::now();
         self.autoscroll = Some(Autoscroll {
             anchor: (x, y),
-            last_tick: Instant::now(),
+            last_tick: now,
+            started_at: now,
+            middle_held: true,
+            moved: false,
         });
-        if self.pointer_cursor {
-            self.pointer_cursor = false;
-            self.window.set_cursor(CursorIcon::Default);
-        }
+        self.hover = None;
+        self.tooltip_visible = false;
+        self.search_hover = None;
+        self.recent_hover = None;
+        self.apply_cursor(CursorIcon::Default);
     }
 
     /// Stop autoscrolling. Returns `true` when a session was active.
@@ -1792,7 +2235,11 @@ impl WindowState {
             .clamp(0.0, 0.05);
         session.last_tick = now;
         self.autoscroll = Some(session);
-        let velocity = autoscroll_velocity(self.cursor.1 - session.anchor.1, self.scale);
+        let velocity = autoscroll_velocity(
+            self.cursor.1 - session.anchor.1,
+            self.scale,
+            self.autoscroll_speed,
+        );
         if velocity != 0.0 {
             let max = self.max_scroll();
             let current = self.active_scroll_y();
@@ -1973,6 +2420,12 @@ impl WindowState {
         self.renderers.get(&id)?.details_at(x, y)
     }
 
+    /// Markdown code-block copy target under a window-space point (block id).
+    fn code_copy_at(&self, x: f32, y: f32) -> Option<usize> {
+        let id = self.tabs.active_id()?;
+        self.renderers.get(&id)?.code_copy_at(x, y)
+    }
+
     /// Toggle a disclosure block (per-tab state lives in the parsed document).
     fn toggle_details(&mut self, block_id: usize) -> bool {
         let Some(id) = self.tabs.active_id() else {
@@ -2026,8 +2479,11 @@ impl WindowState {
 
     fn clear_selection(&mut self) {
         self.selection = None;
+        self.selection_anchor = None;
+        self.selection_focus = None;
         self.whole_document_selected = false;
         self.selecting = false;
+        self.pending_body_action = None;
     }
 
     fn sync_tree_selection(&mut self) {
@@ -2042,7 +2498,10 @@ impl WindowState {
     /// lives inside the new tree (focusing an outside path would switch the
     /// root straight back).
     fn set_tree_root(&mut self, root: PathBuf) {
+        self.tree_root = Some(root.clone());
         self.sidebar.set_root(root);
+        self.sidebar_open = true;
+        self.show_recent = false;
         self.sidebar_mode = SidebarMode::Tree;
         self.tree_scroll = 0.0;
         if let Some(path) = self.tabs.active().and_then(|tab| tab.path.clone()) {
@@ -2055,8 +2514,10 @@ impl WindowState {
 
     /// Called after the active tab changes (activate/select/close/open).
     fn on_active_changed(&mut self) {
-        // Autoscroll belongs to the previous tab's content.
+        // Autoscroll belongs to the previous tab's content; activating any tab
+        // (including the Welcome tab) dismisses the recent-access overlay.
         self.autoscroll = None;
+        self.show_recent = false;
         self.clear_selection();
         self.sync_tree_selection();
         // The search index belongs to the previous document. Release it; an
@@ -2195,6 +2656,7 @@ impl WindowState {
     /// (e.g. the wheel scroll amount) so the expensive cache reset is skipped.
     fn set_settings(&mut self, settings: &Settings, appearance: bool) {
         self.scroll_lines = settings.scroll_lines;
+        self.autoscroll_speed = settings.autoscroll_speed;
         let dark = resolve_theme_dark(settings.theme, &settings.custom_theme, self.os_dark);
         let changed = appearance
             || self.theme_mode != settings.theme
@@ -2226,6 +2688,8 @@ impl WindowState {
         self.settings_open = !self.settings_open;
         self.settings_capture = None;
         self.context_menu = None;
+        self.hover = None;
+        self.tooltip_visible = false;
         if self.settings_open {
             self.settings_scroll = 0.0;
             self.clear_selection();
@@ -2511,32 +2975,138 @@ impl WindowState {
     // Selection / clipboard
     // ------------------------------------------------------------------
 
-    fn position_at(&self, x: f32, y: f32) -> Option<qmdv_render::TextPos> {
+    fn active_renderer(&self) -> Option<&Renderer> {
         let id = self.tabs.active_id()?;
-        self.renderers.get(&id)?.position_at(x, y)
+        self.renderers.get(&id)
+    }
+
+    /// Scroll-stable selection in document coordinates.
+    fn selection_doc(&self) -> Option<((f32, f32), (f32, f32))> {
+        Some((self.selection_anchor?, self.selection_focus?))
+    }
+
+    /// Resolve the document-space selection against the current layout.
+    fn refresh_selection_cache(&mut self) {
+        let Some((anchor, focus)) = self.selection_doc() else {
+            self.selection = None;
+            return;
+        };
+        self.selection = self
+            .active_renderer()
+            .and_then(|renderer| renderer.selection_at_document(anchor, focus));
+    }
+
+    /// 1-based click count (single / double / triple) for the body.
+    fn register_click(&mut self, x: f32, y: f32) -> u32 {
+        let now = Instant::now();
+        let scale = sanitized_scale(self.scale);
+        let repeat = self.last_click.is_some_and(|(at, px, py)| {
+            now.duration_since(at) <= Duration::from_millis(500)
+                && (x - px).abs() <= 6.0 * scale
+                && (y - py).abs() <= 6.0 * scale
+        });
+        // 1 -> 2 -> 3 -> 1: a fourth quick click starts a fresh drag.
+        self.click_count = if repeat { self.click_count % 3 + 1 } else { 1 };
+        self.last_click = Some((now, x, y));
+        self.click_count
     }
 
     fn begin_selection(&mut self, x: f32, y: f32) {
         self.whole_document_selected = false;
         self.selecting = false;
-        match self.position_at(x, y) {
-            Some(pos) => {
-                self.selection = Some(Selection::new(pos, pos));
-                self.selecting = true;
-            }
-            None => self.selection = None,
+        self.selection_anchor = None;
+        self.selection_focus = None;
+        let Some(point) = self.active_renderer().and_then(|r| r.document_point(x, y)) else {
+            self.selection = None;
+            return;
+        };
+        self.selection_anchor = Some(point);
+        self.selection_focus = Some(point);
+        self.selecting = true;
+        self.refresh_selection_cache();
+    }
+
+    /// Shift+click: extend from the existing anchor to the clicked point.
+    fn extend_selection_to(&mut self, x: f32, y: f32) {
+        let Some(point) = self
+            .active_renderer()
+            .and_then(|r| r.document_point_clamped(x, y))
+        else {
+            return;
+        };
+        self.whole_document_selected = false;
+        self.pending_body_action = None;
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(point);
         }
+        self.selection_focus = Some(point);
+        self.selecting = false;
+        self.refresh_selection_cache();
     }
 
     fn update_selection(&mut self, x: f32, y: f32) {
         if !self.selecting {
             return;
         }
-        let Some(pos) = self.position_at(x, y) else {
+        let Some(point) = self
+            .active_renderer()
+            .and_then(|r| r.document_point_clamped(x, y))
+        else {
             return;
         };
-        if let Some(selection) = self.selection.as_mut() {
-            selection.focus = pos;
+        // Any real pointer movement cancels a pending click action (link,
+        // <details>, copy button).
+        let threshold = 3.0 * sanitized_scale(self.scale);
+        if self.selection_anchor.is_some_and(|(ax, ay)| {
+            (point.0 - ax).abs() > threshold || (point.1 - ay).abs() > threshold
+        }) {
+            self.pending_body_action = None;
+        }
+        self.selection_focus = Some(point);
+        self.refresh_selection_cache();
+    }
+
+    /// Double-click: select the word (or whitespace / punctuation run).
+    fn select_word_at(&mut self, x: f32, y: f32) {
+        let result = self.active_renderer().and_then(|renderer| {
+            let point = renderer.document_point(x, y)?;
+            let (start, end) = renderer.word_at_document(point.0, point.1)?;
+            let anchor = renderer.caret_point_at(start)?;
+            let focus = renderer.caret_point_at(end)?;
+            Some((anchor, focus))
+        });
+        match result {
+            Some((anchor, focus)) => {
+                self.whole_document_selected = false;
+                self.selecting = false;
+                self.pending_body_action = None;
+                self.selection_anchor = Some(anchor);
+                self.selection_focus = Some(focus);
+                self.refresh_selection_cache();
+            }
+            None => self.begin_selection(x, y),
+        }
+    }
+
+    /// Triple-click: select the whole visual line.
+    fn select_line_at(&mut self, x: f32, y: f32) {
+        let result = self.active_renderer().and_then(|renderer| {
+            let point = renderer.document_point(x, y)?;
+            let (start, end) = renderer.line_range_at_document(point.0, point.1)?;
+            let anchor = renderer.caret_point_at(start)?;
+            let focus = renderer.caret_point_at(end)?;
+            Some((anchor, focus))
+        });
+        match result {
+            Some((anchor, focus)) => {
+                self.whole_document_selected = false;
+                self.selecting = false;
+                self.pending_body_action = None;
+                self.selection_anchor = Some(anchor);
+                self.selection_focus = Some(focus);
+                self.refresh_selection_cache();
+            }
+            None => self.begin_selection(x, y),
         }
     }
 
@@ -2545,12 +3115,11 @@ impl WindowState {
     }
 
     fn select_all_document(&mut self) {
-        self.selection = self
-            .tabs
-            .active_id()
-            .and_then(|id| self.renderers.get(&id))
-            .and_then(Renderer::select_all);
         self.whole_document_selected = true;
+        self.selecting = false;
+        self.selection_anchor = Some((0.0, 0.0));
+        self.selection_focus = Some((f32::MAX, f32::MAX));
+        self.selection = self.active_renderer().and_then(Renderer::select_all);
     }
 
     fn copy_selection(&self) -> Option<String> {
@@ -2565,9 +3134,44 @@ impl WindowState {
                 _ => text_index(&tab.document).text,
             }
         } else {
-            let selection = self.selection?;
+            let selection = self
+                .selection_doc()
+                .and_then(|(anchor, focus)| {
+                    self.active_renderer()?.selection_at_document(anchor, focus)
+                })
+                .or(self.selection)?;
             self.renderers.get(&tab.id)?.selection_text(&selection)
         };
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Copy the selected text, laying out the whole document when the
+    /// selection spans more than the virtualized viewport.
+    fn copy_selection_with_fonts(&mut self, fonts: &mut Fonts) -> Option<String> {
+        if self.whole_document_selected {
+            return self.copy_selection();
+        }
+        let (anchor, focus) = self.selection_doc()?;
+        let width = self.content_size().0;
+        let theme = self.theme;
+        let id = self.tabs.active_id()?;
+        let tab = self.tabs.tab(id)?;
+        let renderer = self.renderers.get_mut(&id)?;
+        let full = match tab.kind {
+            TabKind::Code => tab.code.as_ref().and_then(|source| {
+                renderer
+                    .selection_text_full_code(fonts, source, width, &theme, tab.wrap, anchor, focus)
+            }),
+            _ => renderer.selection_text_full(fonts, &tab.document, width, &theme, anchor, focus),
+        };
+        if let Some(text) = full {
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+        // Too large for a full layout, or no lines: use the visible snapshot.
+        let selection = renderer.selection_at_document(anchor, focus)?;
+        let text = renderer.selection_text(&selection);
         (!text.is_empty()).then_some(text)
     }
 
@@ -2620,6 +3224,7 @@ impl WindowState {
         fonts_loaded: bool,
         settings: &Settings,
         status: Option<&str>,
+        recent: &[RecentEntry],
     ) {
         let size = self.window.inner_size();
         self.physical_w = size.width.max(1);
@@ -2635,9 +3240,12 @@ impl WindowState {
         let content_rect = self.content_rect();
         let content_w = content_rect.width;
         let content_h = content_rect.height;
-        // Overlay scrollbar for the active tab (None when the content fits).
-        // Measured before any document borrow is taken.
-        let scrollbar_geometry = {
+        // Overlay scrollbar for the active tab (None when the content fits or
+        // the recent view covers the body). Measured before any document borrow
+        // is taken.
+        let scrollbar_geometry = if self.show_recent {
+            None
+        } else {
             let rect = self.content_rect();
             let total = self.total_height_current();
             let current = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
@@ -2655,8 +3263,13 @@ impl WindowState {
             .map(|tab| tab.scroll_y)
             .unwrap_or(0.0);
         let items = self.tab_items();
-        let layout = TabBarLayout::compute(&items, self.ui_width(), self.tab_style);
-        let selection = self.selection;
+        let layout = TabBarLayout::compute_with_inset(
+            &items,
+            self.ui_width(),
+            self.tab_style,
+            self.tab_bar_inset(),
+        );
+        let selection_doc = self.selection_doc();
         // Borrow the already folded query from the search state; no per-frame
         // query lowering or whole-document search.
         let query = self.search.open.then(|| self.search.state.query_ref());
@@ -2676,14 +3289,39 @@ impl WindowState {
         let search_status = self.search.status();
         let search_text = self.search.query();
         let preedit = self.search.preedit.as_str();
+        let has_search_matches = !self.search.state.matches().is_empty();
+        let search_layout = SearchBarLayout::compute(
+            search_rect,
+            self.search_style,
+            &search_status,
+            has_search_matches,
+        );
+
+        // Recent view: layout and cache the hit-test rectangles for the frame.
+        let recent_view = if self.show_recent {
+            let view = RecentView::compute(
+                content_rect,
+                recent,
+                self.recent_scroll,
+                RecentViewStyle::from_theme(&self.theme),
+            );
+            self.recent_scroll = view.scroll;
+            self.recent_max_scroll = view.max_scroll;
+            self.recent_row_rects = view.rows.iter().map(|row| row.rect).collect();
+            Some(view)
+        } else {
+            self.recent_row_rects.clear();
+            None
+        };
 
         // Overlay scrollbar visibility for this frame.
         let scrollbar_visible = self.scrollbar_visible();
         self.scrollbar_drawn = scrollbar_visible && scrollbar_geometry.is_some();
         let toolbar_layout = self.toolbar_layout();
-        let toolbar_state = self.toolbar_state();
         let tab_bar_top = self.body_top() - self.tab_bar_height();
+        let tab_toggle_rect = self.tab_toggle_rect();
         let toolbar_hover = self.toolbar_hover;
+        let search_hover = self.search_hover;
         let autoscroll_radius = self.autoscroll_indicator_radius();
         let menu_style = ContextMenuStyle::from_theme(&self.theme);
         let context_menu = self.context_menu.clone();
@@ -2693,6 +3331,37 @@ impl WindowState {
         } else {
             None
         };
+        let tooltip_style = TooltipStyle::from_theme(&self.theme);
+        let hover_tooltip =
+            if fonts_loaded && !self.modal_open() && self.hover_since.elapsed() >= TOOLTIP_DELAY {
+                self.hover.map(|target| {
+                    compute_tooltip(
+                        target.rect,
+                        &self.hover_text(target.key, settings),
+                        self.ui_width(),
+                        self.ui_height(),
+                        tooltip_style,
+                    )
+                })
+            } else {
+                None
+            };
+        let notice = self
+            .code_notice
+            .as_ref()
+            .filter(|(_, until)| Instant::now() < *until)
+            .map(|(text, _)| {
+                let width = self.ui_width();
+                let height = self.ui_height();
+                compute_tooltip(
+                    Rect::new(width * 0.5 - 1.0, (height - 80.0).max(0.0), 2.0, 2.0),
+                    text,
+                    width,
+                    height,
+                    tooltip_style,
+                )
+            });
+        self.tooltip_visible = hover_tooltip.is_some();
 
         let needs_pixmap = self
             .pixmap
@@ -2723,9 +3392,10 @@ impl WindowState {
                     (self.tabs.tab(id), self.renderers.get_mut(&id))
                 {
                     let highlights = Highlights {
-                        selection,
+                        selection: None,
                         query,
                         current: current_match,
+                        selection_doc,
                     };
                     if tab.kind == TabKind::Code {
                         if let Some(source) = tab.code.as_deref() {
@@ -2775,57 +3445,90 @@ impl WindowState {
             }
 
             draw_tab_bar_at(fonts, pixmap, &items, &layout, &self.theme, tab_bar_top);
-            draw_toolbar(
-                fonts,
-                pixmap,
-                &toolbar_layout,
-                &toolbar_state,
-                toolbar_hover,
-                &self.theme,
-            );
+            // Sidebar-open button at the left of the tab bar (drawer closed).
+            if let Some(rect) = tab_toggle_rect {
+                let hovered = self
+                    .hover
+                    .is_some_and(|target| target.key == HoverKey::SidebarToggle);
+                if hovered {
+                    fill_area(
+                        pixmap,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        self.theme.toolbar_hover_bg,
+                    );
+                }
+                let icon_size = (rect.width.min(rect.height) * 0.6).max(1.0);
+                draw_icon(
+                    pixmap,
+                    Icon::PanelLeftOpen,
+                    rect.x + (rect.width - icon_size) * 0.5,
+                    rect.y + (rect.height - icon_size) * 0.5,
+                    icon_size,
+                    if hovered {
+                        self.theme.toolbar_active_text
+                    } else {
+                        self.theme.toolbar_text
+                    },
+                );
+            }
+            draw_toolbar(pixmap, &toolbar_layout, toolbar_hover, &self.theme);
 
-            fill_area(
-                pixmap,
-                splitter_rect.x,
-                splitter_rect.y,
-                splitter_rect.width,
-                splitter_rect.height,
-                self.theme.splitter,
-            );
-            match sidebar_mode {
-                SidebarMode::Tree => draw_sidebar(
-                    fonts,
+            // The recent view is opaque and covers the document body; it is
+            // painted after the document and tab bar, before the search bar.
+            if let Some(view) = recent_view.as_ref() {
+                draw_recent_view(fonts, pixmap, view, &self.theme, self.recent_hover);
+            }
+
+            if self.tree_root.is_some() && self.sidebar_open {
+                fill_area(
                     pixmap,
-                    self.sidebar.rows(),
-                    sidebar_selected.as_deref(),
-                    tree_scroll,
-                    sidebar_rect,
-                    sidebar_mode,
-                    &self.theme,
-                    self.sidebar_style,
-                ),
-                SidebarMode::Outline => draw_outline(
-                    fonts,
-                    pixmap,
-                    &outline_rows,
-                    tree_scroll,
-                    sidebar_rect,
-                    sidebar_mode,
-                    &self.theme,
-                    self.sidebar_style,
-                    "アウトラインなし",
-                ),
+                    splitter_rect.x,
+                    splitter_rect.y,
+                    splitter_rect.width,
+                    splitter_rect.height,
+                    self.theme.splitter,
+                );
+                let show_toggle = self.tree_root.is_some();
+                match sidebar_mode {
+                    SidebarMode::Tree => draw_sidebar(
+                        fonts,
+                        pixmap,
+                        self.sidebar.rows(),
+                        sidebar_selected.as_deref(),
+                        tree_scroll,
+                        sidebar_rect,
+                        sidebar_mode,
+                        show_toggle,
+                        &self.theme,
+                        self.sidebar_style,
+                    ),
+                    SidebarMode::Outline => draw_outline(
+                        fonts,
+                        pixmap,
+                        &outline_rows,
+                        tree_scroll,
+                        sidebar_rect,
+                        sidebar_mode,
+                        show_toggle,
+                        &self.theme,
+                        self.sidebar_style,
+                        "アウトラインなし",
+                    ),
+                }
             }
             if self.search.open {
                 draw_search_bar(
                     fonts,
                     pixmap,
-                    search_rect,
+                    &search_layout,
                     &self.theme,
-                    self.search_style,
                     search_text,
                     preedit,
-                    &search_status,
+                    search_hover,
+                    has_search_matches,
                 );
             }
             if scrollbar_visible {
@@ -2879,6 +3582,32 @@ impl WindowState {
                 );
             }
         }
+
+        // Code-copy toast, then the hover tooltip on top of everything.
+        if fonts_loaded {
+            if let Some(notice) = notice.as_ref() {
+                draw_tooltip(fonts, pixmap, notice, &self.theme, tooltip_style);
+            }
+            if let Some(tooltip) = hover_tooltip.as_ref() {
+                draw_tooltip(fonts, pixmap, tooltip, &self.theme, tooltip_style);
+            }
+        }
+        // Cache the resolved selection for copy/context-menu availability. The
+        // document-space coordinates survive scrolling and are re-resolved
+        // against the snapshot laid out by this frame. Field access (instead of
+        // `&mut self`) keeps the pixmap borrow above intact.
+        self.selection = match (self.selection_anchor, self.selection_focus) {
+            (Some(anchor), Some(focus)) => self
+                .tabs
+                .active_id()
+                .and_then(|id| self.renderers.get(&id))
+                .and_then(|renderer| {
+                    let start = renderer.position_at_document(anchor.0, anchor.1)?;
+                    let end = renderer.position_at_document(focus.0, focus.1)?;
+                    Some(Selection::new(start, end))
+                }),
+            _ => None,
+        };
 
         let surface = &mut self.surface;
         let Some(w) = NonZeroU32::new(self.physical_w) else {
@@ -2939,6 +3668,12 @@ struct App {
     initial_tabs: Option<TabSet>,
     /// Sidebar root chosen from the command line for the first window.
     initial_root: Option<PathBuf>,
+    /// Whether the first window opens on the recent view.
+    initial_show_recent: bool,
+    /// Recently opened files and folders.
+    recent: RecentHistory,
+    /// Where [`RecentHistory`] is persisted (`recent.json`).
+    recent_path: Option<PathBuf>,
     bench: bool,
     bench_window: Option<WindowId>,
     bench_startup_ms: Option<f64>,
@@ -3002,6 +3737,7 @@ impl App {
     fn new(
         initial_tabs: TabSet,
         initial_root: Option<PathBuf>,
+        initial_show_recent: bool,
         bench: bool,
         started: Instant,
         proxy: EventLoopProxy<UserEvent>,
@@ -3016,12 +3752,44 @@ impl App {
             settings_load_warning.as_deref(),
             &settings.shortcut_conflicts(),
         );
+        // Seed the recent history with the launch targets before the first
+        // frame: reopening a file from the history should list it first. The
+        // benchmark must not touch user history (or pay its I/O cost).
+        let mut recent = if bench {
+            qmdv_core::recent::RecentHistory::default()
+        } else {
+            qmdv_core::recent::load_default()
+        };
+        let mut recent_changed = false;
+        if !bench {
+            if let Some(root) = initial_root.as_deref() {
+                recent_changed |= recent.record(root);
+            }
+            for tab in initial_tabs.tabs() {
+                if let Some(path) = tab.path.as_deref() {
+                    recent_changed |= recent.record(path);
+                }
+            }
+        }
+        let recent_path = if bench {
+            None
+        } else {
+            qmdv_core::recent::recent_path()
+        };
+        if recent_changed {
+            if let Some(path) = recent_path.as_deref() {
+                let _ = recent.save(path);
+            }
+        }
         let mut app = Self {
             windows: HashMap::new(),
             fonts: Fonts::new(),
             fonts_loaded: false,
             initial_tabs: Some(initial_tabs),
             initial_root,
+            initial_show_recent,
+            recent,
+            recent_path,
             bench,
             bench_window: None,
             bench_startup_ms: None,
@@ -3057,6 +3825,43 @@ impl App {
             app.start_settings_watcher();
         }
         app
+    }
+
+    /// Record an explicit open in the recent history and persist it.
+    fn record_recent(&mut self, path: &Path) {
+        if self.recent.record(path) {
+            if let Some(recent_path) = self.recent_path.as_deref() {
+                let _ = self.recent.save(recent_path);
+            }
+        }
+    }
+
+    /// Open a row from the "最近のアクセス" view.
+    fn open_recent_entry(&mut self, window_id: WindowId, entry: RecentEntry) {
+        self.record_recent(&entry.path);
+        if entry.is_dir {
+            let root = canonical_path(&entry.path);
+            let readme = find_readme(&root);
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                state.show_recent = false;
+                state.set_tree_root(root);
+                state.request_redraw();
+            }
+            // The folder itself is a recent entry too (and `open_path_in_window`
+            // records the README when it is opened).
+            self.record_recent(&entry.path);
+            if let Some(readme) = readme {
+                self.open_path_in_window(window_id, readme);
+            } else if let Some(state) = self.windows.get_mut(&window_id) {
+                state.request_redraw();
+            }
+        } else {
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                state.show_recent = false;
+                state.request_redraw();
+            }
+            self.open_path_in_window(window_id, entry.path);
+        }
     }
 
     /// Current startup/duplicate warnings for the settings panel footer.
@@ -3256,6 +4061,12 @@ impl App {
                     self.commit_settings(true);
                 }
             }
+            SettingsAction::SetStartupMode(mode) => {
+                if self.settings.startup_mode != mode {
+                    self.settings.startup_mode = mode;
+                    self.commit_settings(false);
+                }
+            }
             SettingsAction::ScrollDelta(delta) => {
                 let value =
                     (self.settings.scroll_lines + delta).clamp(SCROLL_LINES_MIN, SCROLL_LINES_MAX);
@@ -3280,6 +4091,14 @@ impl App {
                 if rounded != self.settings.font_weight {
                     self.settings.font_weight = rounded;
                     self.commit_settings(true);
+                }
+            }
+            SettingsAction::AutoscrollDelta(delta) => {
+                let value = (self.settings.autoscroll_speed + delta)
+                    .clamp(AUTOSCROLL_SPEED_MIN, AUTOSCROLL_SPEED_MAX);
+                if (value - self.settings.autoscroll_speed).abs() > f32::EPSILON {
+                    self.settings.autoscroll_speed = value;
+                    self.commit_settings(false);
                 }
             }
             SettingsAction::BeginCapture(command) => {
@@ -3758,6 +4577,7 @@ impl App {
         tabs: TabSet,
         bench_window: bool,
         tree_root: Option<PathBuf>,
+        show_recent: bool,
     ) -> Option<WindowId> {
         let title = tabs
             .active()
@@ -3775,13 +4595,14 @@ impl App {
             }
         };
         let dark = matches!(window.theme(), Some(WindowTheme::Dark));
-        let state = match WindowState::new(window, tabs, dark, tree_root, &self.settings) {
-            Ok(state) => state,
-            Err(e) => {
-                eprintln!("qmdv: {e}");
-                return None;
-            }
-        };
+        let state =
+            match WindowState::new(window, tabs, dark, tree_root, show_recent, &self.settings) {
+                Ok(state) => state,
+                Err(e) => {
+                    eprintln!("qmdv: {e}");
+                    return None;
+                }
+            };
         let id = state.window.id();
         state.update_title();
         if bench_window {
@@ -3844,10 +4665,17 @@ impl App {
                 fonts,
                 settings,
                 settings_status,
+                recent,
                 ..
             } = self;
             if let Some(state) = windows.get_mut(&id) {
-                state.redraw(fonts, fonts_loaded, settings, settings_status.as_deref());
+                state.redraw(
+                    fonts,
+                    fonts_loaded,
+                    settings,
+                    settings_status.as_deref(),
+                    recent.entries(),
+                );
             }
         }
         self.schedule_image_decodes(id);
@@ -3992,24 +4820,62 @@ impl App {
         }
     }
 
+    /// Duplicate a window: every tab, the active tab, the tree root, the
+    /// sidebar state and the recent view are carried over.
     fn new_window_for(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
-        // Phase 2a stand-in for dragging a tab out: reopen the active file in
-        // a fresh window. A true drag-out is tracked in TEMP.md for Phase 5.
-        let path = self
-            .windows
-            .get(&window_id)
-            .and_then(|state| state.tabs.active())
-            .and_then(|tab| tab.path.clone());
+        let Some(state) = self.windows.get(&window_id) else {
+            return;
+        };
+        let tab_specs: Vec<(Option<PathBuf>, bool)> = state
+            .tabs
+            .tabs()
+            .iter()
+            .map(|tab| (tab.path.clone(), tab.placeholder))
+            .collect();
+        let active_index = state
+            .tabs
+            .active_id()
+            .and_then(|id| state.tabs.position(id));
+        let tree_root = state.tree_root.clone();
+        let sidebar_open = state.sidebar_open;
+        let sidebar_mode = state.sidebar_mode;
+        let show_recent = state.show_recent;
+
         let mut tabs = TabSet::new();
-        match path {
-            Some(path) => {
-                tabs.open_path(&path);
-            }
-            None => {
-                tabs.open_placeholder();
+        for (path, placeholder) in &tab_specs {
+            match path {
+                Some(path) => {
+                    tabs.open_path(path);
+                }
+                None if *placeholder => {
+                    tabs.open_placeholder();
+                }
+                None => {
+                    // The built-in Welcome document is the only path-less,
+                    // non-placeholder tab; carry its content over too.
+                    let id = tabs.open_text(None, WELCOME_MD);
+                    tabs.set_title(id, "Welcome");
+                }
             }
         }
-        self.create_window(event_loop, tabs, false, None);
+        if tabs.is_empty() {
+            tabs.open_placeholder();
+        }
+        if let Some(index) = active_index {
+            tabs.select_index(index);
+        }
+        let Some(new_id) = self.create_window(event_loop, tabs, false, tree_root, show_recent)
+        else {
+            return;
+        };
+        if let Some(new_state) = self.windows.get_mut(&new_id) {
+            new_state.sidebar_mode = sidebar_mode;
+            new_state.sidebar_open = sidebar_open && new_state.tree_root.is_some();
+            new_state.show_recent = show_recent;
+            new_state.update_title();
+            new_state.request_redraw();
+        }
+        self.sync_watches();
     }
 
     fn open_dialog(&mut self, window_id: WindowId) {
@@ -4047,7 +4913,7 @@ impl App {
         }
     }
 
-    /// Pick a folder and use it as the sidebar root (Ctrl+Shift+K).
+    /// Pick a folder and use it as the sidebar root (Ctrl+Shift+O).
     ///
     /// Open tabs and their file watchers are kept; only the tree changes.
     fn open_folder_dialog(&mut self, window_id: WindowId) {
@@ -4070,13 +4936,17 @@ impl App {
         };
         let root = canonical_path(&folder);
         if let Some(state) = self.windows.get_mut(&window_id) {
-            state.set_tree_root(root);
+            state.set_tree_root(root.clone());
             state.request_redraw();
         }
+        self.record_recent(&root);
     }
 
     fn open_path_in_window(&mut self, window_id: WindowId, path: PathBuf) {
         let path = canonical_path(&path);
+        // Explicit opens are what the recent history remembers (missing paths
+        // are ignored by `RecentHistory::record`).
+        self.record_recent(&path);
         // Reuse an already-open tab for the same file instead of piling up
         // duplicates (sidebar clicks use this path too).
         if let Some(state) = self.windows.get_mut(&window_id) {
@@ -4106,8 +4976,11 @@ impl App {
                 if state.tabs.activate(id) {
                     state.on_active_changed();
                     state.update_title();
-                    state.request_redraw();
                 }
+                // An explicit open always dismisses the recent-access overlay,
+                // even when the tab was already active behind it.
+                state.show_recent = false;
+                state.request_redraw();
                 return;
             }
         }
@@ -4131,6 +5004,7 @@ impl App {
                 Err(message) => state.tabs.open_error(Some(path), message),
             };
             state.renderers.insert(tab_id, Renderer::new());
+            state.show_recent = false;
             if let Some(old) = placeholder {
                 state.tabs.close(old);
                 state.renderers.remove(&old);
@@ -4164,28 +5038,9 @@ impl App {
         action: ToolbarAction,
     ) {
         match action {
-            ToolbarAction::ToggleSidebar => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    state.toggle_sidebar();
-                    state.request_redraw();
-                }
-            }
             ToolbarAction::OpenFile => self.open_dialog(window_id),
             ToolbarAction::OpenFolder => self.open_folder_dialog(window_id),
-            ToolbarAction::NewTab => self.new_tab(window_id),
-            ToolbarAction::NewWindow => self.new_window_for(event_loop, window_id),
-            ToolbarAction::Search => self.open_search(window_id),
-            ToolbarAction::ToggleTheme => self.toggle_theme_mode(window_id),
-            ToolbarAction::ZoomOut => self.apply_zoom_command(window_id, -1),
-            ToolbarAction::ZoomReset => self.apply_zoom_command(window_id, 0),
-            ToolbarAction::ZoomIn => self.apply_zoom_command(window_id, 1),
-            ToolbarAction::ToggleWrap => {
-                if let Some(state) = self.windows.get_mut(&window_id) {
-                    if state.toggle_code_wrap() {
-                        state.request_redraw();
-                    }
-                }
-            }
+            ToolbarAction::DuplicateWindow => self.new_window_for(event_loop, window_id),
             ToolbarAction::Settings => self.toggle_settings_panel(window_id),
         }
     }
@@ -4211,7 +5066,12 @@ impl App {
             if y < state.body_top() {
                 let width = state.ui_width();
                 let items = state.tab_items();
-                let layout = TabBarLayout::compute(&items, width, state.tab_style);
+                let layout = TabBarLayout::compute_with_inset(
+                    &items,
+                    width,
+                    state.tab_style,
+                    state.tab_bar_inset(),
+                );
                 match layout.hit_test(x, y - state.toolbar_height()) {
                     TabHit::Tab(index) | TabHit::Close(index) => {
                         state.tabs.ids().get(index).copied()
@@ -4219,12 +5079,18 @@ impl App {
                     TabHit::Background => None,
                 }
             } else {
-                let rect = state.content_rect();
-                let inside = x >= rect.x
-                    && x <= rect.x + rect.width
-                    && y >= rect.y
-                    && y <= rect.y + rect.height;
-                inside.then(|| state.tabs.active_id()).flatten()
+                if state.show_recent {
+                    // The recent-access overlay is not the document: no body
+                    // context menu behind it.
+                    None
+                } else {
+                    let rect = state.content_rect();
+                    let inside = x >= rect.x
+                        && x <= rect.x + rect.width
+                        && y >= rect.y
+                        && y <= rect.y + rect.height;
+                    inside.then(|| state.tabs.active_id()).flatten()
+                }
             }
         };
         let Some(target) = target else {
@@ -4259,6 +5125,9 @@ impl App {
         ];
         let style = ContextMenuStyle::from_theme(&state.theme);
         let (width, height) = (state.ui_width(), state.ui_height());
+        state.hover = None;
+        state.tooltip_visible = false;
+        state.search_hover = None;
         state.context_menu =
             ContextMenu::compute(items, x, y, width, height, style).map(|menu| (menu, target));
         state.request_redraw();
@@ -4328,33 +5197,48 @@ impl App {
         self.sync_watches();
     }
 
-    fn copy_to_clipboard(&mut self, window_id: WindowId) {
-        let text = self
-            .windows
-            .get(&window_id)
-            .and_then(WindowState::copy_selection);
-        let Some(text) = text else {
-            return;
-        };
-        // Lazily create the clipboard once and keep it alive: dropping it right
-        // after `set_text` loses the selection on X11/Wayland.
+    /// Write `text` to the system clipboard. Returns whether it succeeded.
+    ///
+    /// The handle is created lazily and kept alive: dropping it right after
+    /// `set_text` loses the selection on X11/Wayland.
+    fn set_clipboard_text(&mut self, text: String) -> bool {
         if self.clipboard.is_none() {
             match arboard::Clipboard::new() {
                 Ok(clipboard) => self.clipboard = Some(clipboard),
                 Err(e) => {
                     eprintln!("qmdv: clipboard unavailable: {e}");
-                    return;
+                    return false;
                 }
             }
         }
-        if let Some(clipboard) = self.clipboard.as_mut() {
-            if let Err(e) = clipboard.set_text(text) {
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return false;
+        };
+        match clipboard.set_text(text) {
+            Ok(()) => true,
+            Err(e) => {
                 eprintln!("qmdv: clipboard write failed: {e}");
                 // The handle may have become invalid (e.g. the display went
                 // away); drop it so the next copy retries initialization.
                 self.clipboard = None;
+                false
             }
         }
+    }
+
+    fn copy_to_clipboard(&mut self, window_id: WindowId) {
+        // Full-document layout on copy needs the shared font system; split the
+        // borrows so the window state and fonts can be used together.
+        let text = {
+            let App { windows, fonts, .. } = self;
+            windows
+                .get_mut(&window_id)
+                .and_then(|state| state.copy_selection_with_fonts(fonts))
+        };
+        let Some(text) = text else {
+            return;
+        };
+        self.set_clipboard_text(text);
     }
 
     fn handle_ime(&mut self, window_id: WindowId, ime: Ime) {
@@ -4446,7 +5330,34 @@ impl App {
             return;
         }
 
-        // 2. Toolbar.
+        // 2. Search bar buttons (bottom strip; no overlap with the toolbar).
+        {
+            let Some(state) = self.windows.get_mut(&window_id) else {
+                return;
+            };
+            if state.search.open {
+                let rect = state.search_rect();
+                if rect_contains(rect, x, y) {
+                    let has_matches = !state.search.state.matches().is_empty();
+                    let layout = SearchBarLayout::compute(
+                        rect,
+                        state.search_style,
+                        &state.search.status(),
+                        has_matches,
+                    );
+                    match layout.hit(x, y, has_matches) {
+                        Some(SearchBarAction::Prev) => state.search_step(false),
+                        Some(SearchBarAction::Next) => state.search_step(true),
+                        Some(SearchBarAction::Close) => state.close_search(),
+                        None => {}
+                    }
+                    state.request_redraw();
+                    return;
+                }
+            }
+        }
+
+        // 3. Toolbar.
         let toolbar_hit = {
             let Some(state) = self.windows.get(&window_id) else {
                 return;
@@ -4464,13 +5375,18 @@ impl App {
             return;
         }
 
-        // 3. Drawer switcher ("ファイル / 目次").
+        // 4. Drawer switcher ("ファイル / 目次") and its close toggle.
         {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return;
             };
-            if state.sidebar_open {
+            if state.tree_root.is_some() && state.sidebar_open {
                 let rect = state.sidebar_rect();
+                if sidebar_toggle_hit(x, y, rect, state.sidebar_style) {
+                    state.toggle_sidebar();
+                    state.request_redraw();
+                    return;
+                }
                 if let Some(mode) = sidebar_tab_hit(x, y, rect, state.sidebar_style) {
                     if state.sidebar_mode != mode {
                         state.sidebar_mode = mode;
@@ -4483,7 +5399,45 @@ impl App {
             }
         }
 
-        // 4. Overlay scrollbar: thumb grab or track jump (then keep dragging).
+        // 4. Recent view: any click inside the body is consumed; a row opens.
+        // This runs before the scrollbar/tab/body handling so the covered
+        // document can never steal a recent-list click.
+        let recent_click = {
+            let App {
+                windows, recent, ..
+            } = self;
+            let Some(state) = windows.get_mut(&window_id) else {
+                return;
+            };
+            if state.show_recent {
+                let rect = state.content_rect();
+                if rect_contains(rect, x, y) {
+                    let view = RecentView::compute(
+                        rect,
+                        recent.entries(),
+                        state.recent_scroll,
+                        RecentViewStyle::from_theme(&state.theme),
+                    );
+                    let hit = view
+                        .hit(x, y)
+                        .and_then(|index| recent.entries().get(index).cloned());
+                    state.request_redraw();
+                    Some(hit)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(hit) = recent_click {
+            if let Some(entry) = hit {
+                self.open_recent_entry(window_id, entry);
+            }
+            return;
+        }
+
+        // 5. Overlay scrollbar: thumb grab or track jump (then keep dragging).
         {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return;
@@ -4518,21 +5472,27 @@ impl App {
             }
         }
 
-        // 5. Tab bar (below the toolbar).
-        let tab_bar_top = self
-            .windows
-            .get(&window_id)
-            .map(WindowState::toolbar_height)
-            .unwrap_or(0.0);
+        // 6. Tab bar (below the toolbar).
+        let toggle_clicked = self.windows.get(&window_id).is_some_and(|state| {
+            state
+                .tab_toggle_rect()
+                .is_some_and(|rect| rect_contains(rect, x, y))
+        });
+        if toggle_clicked {
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                state.toggle_sidebar();
+                state.request_redraw();
+            }
+            return;
+        }
         let (hit, tab_id, tab_bar_bottom) = {
             let Some(state) = self.windows.get(&window_id) else {
                 return;
             };
-            let width = state.ui_width();
-            let items = state.tab_items();
-            let layout = TabBarLayout::compute(&items, width, state.tab_style);
-            let hit = if y >= tab_bar_top && y < state.body_top() {
-                Some(layout.hit_test(x, y - tab_bar_top))
+            let top = state.tab_bar_top();
+            let layout = state.tab_layout();
+            let hit = if y >= top && y < state.body_top() {
+                Some(layout.hit_test(x, y - top))
             } else {
                 None
             };
@@ -4555,20 +5515,20 @@ impl App {
             return;
         }
 
-        // 6. Sidebar / splitter / body.
+        // 7. Sidebar / splitter / body.
         let mut open_path = None;
-        let mut follow_link = None;
         {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return;
             };
+            let has_tree = state.tree_root.is_some();
             let sidebar_width = state.sidebar_visible_width();
-            let splitter_width = if state.sidebar_open {
+            let splitter_width = if has_tree && state.sidebar_open {
                 state.splitter_width()
             } else {
                 0.0
             };
-            if state.sidebar_open && x < sidebar_width {
+            if has_tree && state.sidebar_open && x < sidebar_width {
                 match state.sidebar_mode {
                     SidebarMode::Tree => {
                         open_path = state.sidebar_click(y);
@@ -4581,26 +5541,44 @@ impl App {
                         }
                     }
                 }
-            } else if state.sidebar_open && x < sidebar_width + splitter_width {
+            } else if has_tree && state.sidebar_open && x < sidebar_width + splitter_width {
                 state.splitter_drag = true;
             } else if state.search.open && y >= state.ui_height() - state.search_bar_height() {
                 // The search bar consumes clicks inside its strip.
-            } else if let Some(block_id) = state.details_at(x, y) {
-                if state.toggle_details(block_id) {
+            } else if state.modifiers.shift_key() && state.selection_anchor.is_some() {
+                // Shift+click extends the existing selection from its anchor.
+                state.pending_body_action = None;
+                state.extend_selection_to(x, y);
+                state.request_redraw();
+            } else {
+                let clicks = state.register_click(x, y);
+                if clicks == 2 {
+                    // Double-click: select the word (or whitespace run).
+                    state.pending_body_action = None;
+                    state.select_word_at(x, y);
+                    state.request_redraw();
+                } else if clicks >= 3 {
+                    // Triple-click: select the whole visual line.
+                    state.pending_body_action = None;
+                    state.select_line_at(x, y);
+                    state.request_redraw();
+                } else {
+                    // Defer link navigation / <details> / copy until the
+                    // release, so a drag starting on them selects text instead.
+                    state.pending_body_action = if let Some(block) = state.code_copy_at(x, y) {
+                        Some(BodyAction::CodeCopy(block))
+                    } else if let Some(block_id) = state.details_at(x, y) {
+                        Some(BodyAction::Details(block_id))
+                    } else {
+                        state.link_at(x, y).map(BodyAction::Link)
+                    };
+                    state.begin_selection(x, y);
                     state.request_redraw();
                 }
-            } else if let Some(url) = state.link_at(x, y) {
-                follow_link = Some(url);
-            } else {
-                state.begin_selection(x, y);
-                state.request_redraw();
             }
         }
         if let Some(path) = open_path {
             self.open_tree_file(window_id, path);
-        }
-        if let Some(url) = follow_link {
-            self.follow_link(window_id, url);
         }
     }
 
@@ -4626,7 +5604,8 @@ impl App {
             return;
         }
         // Drawer switcher ("ファイル / 目次").
-        if state.sidebar_open
+        if state.tree_root.is_some()
+            && state.sidebar_open
             && sidebar_tab_hit(x, y, state.sidebar_rect(), state.sidebar_style).is_some()
         {
             return;
@@ -4642,9 +5621,8 @@ impl App {
         }
         // Tab bar: middle click closes the tab under the pointer.
         let tab_id = if y >= state.toolbar_height() && y < state.body_top() {
-            let items = state.tab_items();
-            let layout = TabBarLayout::compute(&items, state.ui_width(), state.tab_style);
-            let index = match layout.hit_test(x, y - state.toolbar_height()) {
+            let layout = state.tab_layout();
+            let index = match layout.hit_test(x, y - state.tab_bar_top()) {
                 TabHit::Tab(index) | TabHit::Close(index) => Some(index),
                 _ => None,
             };
@@ -4660,10 +5638,17 @@ impl App {
             return;
         }
         // Sidebar / splitter / search bar are not scroll surfaces.
-        if state.sidebar_open && x < state.sidebar_visible_width() + state.splitter_width() {
+        if state.tree_root.is_some()
+            && state.sidebar_open
+            && x < state.sidebar_visible_width() + state.splitter_width()
+        {
             return;
         }
         if state.search.open && y >= state.ui_height() - state.search_bar_height() {
+            return;
+        }
+        // The recent-access overlay covers the body; no autoscroll on top of it.
+        if state.show_recent {
             return;
         }
         // Document body: start autoscrolling from the press point.
@@ -4936,20 +5921,10 @@ impl App {
             PhysicalKey::Code(KeyCode::ArrowDown) => state.scroll_by(line),
             PhysicalKey::Code(KeyCode::PageUp) => state.scroll_by(-content_h),
             PhysicalKey::Code(KeyCode::PageDown) => state.scroll_by(content_h),
-            PhysicalKey::Code(KeyCode::Home) => {
-                state.clear_selection();
-                if let Some(tab) = state.tabs.active_mut() {
-                    tab.scroll_y = 0.0;
-                }
-                state.mark_scrolled();
-            }
+            PhysicalKey::Code(KeyCode::Home) => state.set_body_scroll(0.0),
             PhysicalKey::Code(KeyCode::End) => {
-                state.clear_selection();
                 let max = state.max_scroll();
-                if let Some(tab) = state.tabs.active_mut() {
-                    tab.scroll_y = max;
-                }
-                state.mark_scrolled();
+                state.set_body_scroll(max);
             }
             _ => return,
         }
@@ -5241,8 +6216,9 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         };
         let root = self.initial_root.take();
+        let show_recent = self.initial_show_recent;
         if self
-            .create_window(event_loop, tabs, self.bench, root)
+            .create_window(event_loop, tabs, self.bench, root, show_recent)
             .is_none()
             && self.windows.is_empty()
         {
@@ -5287,6 +6263,10 @@ impl ApplicationHandler<UserEvent> for App {
                     state.scrollbar_drag = None;
                     state.context_menu = None;
                     state.toolbar_hover = None;
+                    state.hover = None;
+                    state.tooltip_visible = false;
+                    state.search_hover = None;
+                    state.recent_hover = None;
                     state.clamp_scroll();
                     state.clamp_tree_scroll();
                     state.request_redraw();
@@ -5302,6 +6282,10 @@ impl ApplicationHandler<UserEvent> for App {
                     state.scrollbar_drag = None;
                     state.context_menu = None;
                     state.toolbar_hover = None;
+                    state.hover = None;
+                    state.tooltip_visible = false;
+                    state.search_hover = None;
+                    state.recent_hover = None;
                     // The anchor is in physical pixels and is stale now.
                     state.autoscroll = None;
                     state.clamp_scroll();
@@ -5323,10 +6307,11 @@ impl ApplicationHandler<UserEvent> for App {
                     state.context_menu = None;
                     state.autoscroll = None;
                     state.modifiers = ModifiersState::default();
-                    if state.pointer_cursor {
-                        state.pointer_cursor = false;
-                        state.window.set_cursor(CursorIcon::Default);
-                    }
+                    state.hover = None;
+                    state.tooltip_visible = false;
+                    state.search_hover = None;
+                    state.recent_hover = None;
+                    state.apply_cursor(CursorIcon::Default);
                     state.request_redraw();
                 }
             }
@@ -5342,138 +6327,191 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(state) = self.windows.get_mut(&id) {
-                    // winit reports the pointer in physical pixels, which is the
-                    // same space used for layout and hit testing.
-                    state.cursor = (position.x as f32, position.y as f32);
-                    if state.autoscroll_active() {
-                        // The autoscroll timer drives scrolling; hover and
-                        // selection tracking are suspended until it ends.
-                        return;
-                    }
-                    if state.splitter_drag {
-                        state.set_sidebar_width(state.cursor.0);
-                        state.request_redraw();
-                        return;
-                    }
-                    if state.selecting {
-                        state.update_selection(state.cursor.0, state.cursor.1);
-                        state.request_redraw();
-                        return;
-                    }
-                    // Modal overlays: while the settings panel, a context menu
-                    // or a scrollbar drag is active, only the overlay itself
-                    // tracks the pointer. The body/toolbar behind it must not
-                    // change hover state or the cursor icon.
-                    if state.settings_open
-                        || state.context_menu.is_some()
-                        || state.scrollbar_drag.is_some()
-                    {
-                        let mut changed = false;
-                        if state.toolbar_hover.take().is_some() {
-                            changed = true;
-                        }
-                        if state.scrollbar_hover {
-                            state.scrollbar_hover = false;
-                            changed = true;
-                        }
-                        if state.pointer_cursor {
-                            state.pointer_cursor = false;
-                            state.window.set_cursor(CursorIcon::Default);
-                        }
-                        // Scrollbar drag keeps the grabbed point under the pointer.
-                        if let Some(drag) = state.scrollbar_drag {
-                            if let Some(geometry) = state.scrollbar_geometry() {
-                                let scroll =
-                                    geometry.scroll_for_grab(drag.grab_offset, state.cursor.1);
-                                state.set_body_scroll(scroll);
-                                state.request_redraw();
+                let App {
+                    windows, recent, ..
+                } = self;
+                let Some(state) = windows.get_mut(&id) else {
+                    return;
+                };
+                // winit reports the pointer in physical pixels, which is the
+                // same space used for layout and hit testing.
+                state.cursor = (position.x as f32, position.y as f32);
+                if state.autoscroll_active() {
+                    // The autoscroll timer drives scrolling; hover and
+                    // selection tracking are suspended until it ends. Record
+                    // whether the pointer left the dead zone (long-press rule).
+                    let anchor = state.autoscroll.map(|session| session.anchor);
+                    if let Some(anchor) = anchor {
+                        let dx = state.cursor.0 - anchor.0;
+                        let dy = state.cursor.1 - anchor.1;
+                        let dead = AUTOSCROLL_DEAD_ZONE * state.scale;
+                        if dx * dx + dy * dy > dead * dead {
+                            if let Some(session) = state.autoscroll.as_mut() {
+                                session.moved = true;
                             }
                         }
-                        // Context menu row hover is the only background-free
-                        // hover state updated while an overlay is open.
-                        if state.context_menu.is_some() {
-                            let style = ContextMenuStyle::from_theme(&state.theme);
-                            let hover = state.context_menu.as_ref().and_then(|(menu, _)| {
-                                menu.hover_at(state.cursor.0, state.cursor.1, style)
-                            });
-                            if let Some((menu, _)) = state.context_menu.as_mut() {
-                                if menu.hover != hover {
-                                    menu.hover = hover;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if changed {
+                    }
+                    return;
+                }
+                if state.splitter_drag {
+                    state.set_sidebar_width(state.cursor.0);
+                    state.apply_cursor(CursorIcon::EwResize);
+                    state.request_redraw();
+                    return;
+                }
+                if state.selecting {
+                    state.update_selection(state.cursor.0, state.cursor.1);
+                    state.request_redraw();
+                    return;
+                }
+                // Modal overlays: while the settings panel, a context menu
+                // or a scrollbar drag is active, only the overlay itself
+                // tracks the pointer. The body/toolbar behind it must not
+                // change hover state or the cursor icon.
+                if state.settings_open
+                    || state.context_menu.is_some()
+                    || state.scrollbar_drag.is_some()
+                {
+                    let mut changed = false;
+                    if state.toolbar_hover.take().is_some() {
+                        changed = true;
+                    }
+                    if state.scrollbar_hover {
+                        state.scrollbar_hover = false;
+                        changed = true;
+                    }
+                    if state.hover.take().is_some() {
+                        changed = true;
+                    }
+                    if state.search_hover.take().is_some() {
+                        changed = true;
+                    }
+                    if state.recent_hover.take().is_some() {
+                        changed = true;
+                    }
+                    state.tooltip_visible = false;
+                    state.apply_cursor(CursorIcon::Default);
+                    // Scrollbar drag keeps the grabbed point under the pointer.
+                    if let Some(drag) = state.scrollbar_drag {
+                        if let Some(geometry) = state.scrollbar_geometry() {
+                            let scroll = geometry.scroll_for_grab(drag.grab_offset, state.cursor.1);
+                            state.set_body_scroll(scroll);
                             state.request_redraw();
                         }
-                        return;
                     }
-
-                    let mut changed = false;
-                    // Toolbar button hover.
-                    let toolbar_hover = if state.cursor.1 < state.toolbar_height() {
-                        state.enabled_toolbar_hit(state.cursor.0, state.cursor.1)
-                    } else {
-                        None
-                    };
-                    if toolbar_hover != state.toolbar_hover {
-                        state.toolbar_hover = toolbar_hover;
-                        changed = true;
-                    }
-                    // Overlay scrollbar hover (right edge of the body pane).
-                    let over_scrollbar = {
-                        let rect = state.content_rect();
-                        let inside = state.cursor.0 >= rect.x
-                            && state.cursor.0 <= rect.x + rect.width
-                            && state.cursor.1 >= rect.y
-                            && state.cursor.1 <= rect.y + rect.height;
-                        if inside
-                            && in_hover_zone_with_margin(
-                                state.cursor.0,
-                                rect,
-                                state.scrollbar_hover_margin(),
-                            )
-                        {
-                            state.scrollbar_geometry().is_some()
-                        } else {
-                            false
-                        }
-                    };
-                    if over_scrollbar != state.scrollbar_hover {
-                        state.scrollbar_hover = over_scrollbar;
-                        changed = true;
-                    }
-
-                    let over_menu = state
-                        .context_menu
-                        .as_ref()
-                        .is_some_and(|(menu, _)| menu.contains(state.cursor.0, state.cursor.1));
-                    let over_link = {
-                        let rect = state.content_rect();
-                        let inside = state.cursor.0 >= rect.x
-                            && state.cursor.0 <= rect.x + rect.width
-                            && state.cursor.1 >= rect.y
-                            && state.cursor.1 <= rect.y + rect.height;
-                        inside
-                            && (state.link_at(state.cursor.0, state.cursor.1).is_some()
-                                || state.details_at(state.cursor.0, state.cursor.1).is_some())
-                    };
-                    let pointer = state.toolbar_hover.is_some()
-                        || over_menu
-                        || state.scrollbar_hover
-                        || over_link;
-                    if pointer != state.pointer_cursor {
-                        state.pointer_cursor = pointer;
-                        state.window.set_cursor(if pointer {
-                            CursorIcon::Pointer
-                        } else {
-                            CursorIcon::Default
+                    // Context menu row hover is the only background-free
+                    // hover state updated while an overlay is open.
+                    if state.context_menu.is_some() {
+                        let style = ContextMenuStyle::from_theme(&state.theme);
+                        let hover = state.context_menu.as_ref().and_then(|(menu, _)| {
+                            menu.hover_at(state.cursor.0, state.cursor.1, style)
                         });
+                        if let Some((menu, _)) = state.context_menu.as_mut() {
+                            if menu.hover != hover {
+                                menu.hover = hover;
+                                changed = true;
+                            }
+                        }
                     }
                     if changed {
                         state.request_redraw();
                     }
+                    return;
+                }
+
+                let mut changed = false;
+                // Hover target (toolbar / toggles / tabs / search / code copy).
+                let target = state.hover_target_at(state.cursor.0, state.cursor.1);
+                let key = target.map(|target| target.key);
+                if state.hover.map(|target| target.key) != key {
+                    state.hover_since = Instant::now();
+                    state.tooltip_visible = false;
+                    changed = true;
+                }
+                state.hover = target;
+                let toolbar_hover = match key {
+                    Some(HoverKey::Toolbar(action)) => Some(action),
+                    _ => None,
+                };
+                if toolbar_hover != state.toolbar_hover {
+                    state.toolbar_hover = toolbar_hover;
+                    changed = true;
+                }
+                let search_hover = match key {
+                    Some(HoverKey::Search(action)) => Some(action),
+                    _ => None,
+                };
+                if search_hover != state.search_hover {
+                    state.search_hover = search_hover;
+                    changed = true;
+                }
+                // Recent row hover.
+                let recent_hover = if state.show_recent {
+                    let view = RecentView::compute(
+                        state.content_rect(),
+                        recent.entries(),
+                        state.recent_scroll,
+                        RecentViewStyle::from_theme(&state.theme),
+                    );
+                    view.hit(state.cursor.0, state.cursor.1)
+                } else {
+                    None
+                };
+                if recent_hover != state.recent_hover {
+                    state.recent_hover = recent_hover;
+                    changed = true;
+                }
+                // Overlay scrollbar hover (right edge of the body pane).
+                let over_scrollbar = {
+                    let rect = state.content_rect();
+                    let inside = state.cursor.0 >= rect.x
+                        && state.cursor.0 <= rect.x + rect.width
+                        && state.cursor.1 >= rect.y
+                        && state.cursor.1 <= rect.y + rect.height;
+                    if inside
+                        && in_hover_zone_with_margin(
+                            state.cursor.0,
+                            rect,
+                            state.scrollbar_hover_margin(),
+                        )
+                    {
+                        state.scrollbar_geometry().is_some()
+                    } else {
+                        false
+                    }
+                };
+                if over_scrollbar != state.scrollbar_hover {
+                    state.scrollbar_hover = over_scrollbar;
+                    changed = true;
+                }
+
+                let over_menu = state
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|(menu, _)| menu.contains(state.cursor.0, state.cursor.1));
+                let over_link = {
+                    let rect = state.content_rect();
+                    let inside = state.cursor.0 >= rect.x
+                        && state.cursor.0 <= rect.x + rect.width
+                        && state.cursor.1 >= rect.y
+                        && state.cursor.1 <= rect.y + rect.height;
+                    !state.show_recent
+                        && inside
+                        && (state.link_at(state.cursor.0, state.cursor.1).is_some()
+                            || state.details_at(state.cursor.0, state.cursor.1).is_some())
+                };
+                // The splitter handle wins over a clickable target.
+                let over_splitter = state.tree_root.is_some()
+                    && state.sidebar_open
+                    && rect_contains(state.splitter_rect(), state.cursor.0, state.cursor.1);
+                let interactive = key.is_some()
+                    || recent_hover.is_some()
+                    || state.scrollbar_hover
+                    || over_menu
+                    || over_link;
+                state.apply_cursor(cursor_for_hover(over_splitter, interactive));
+                if changed {
+                    state.request_redraw();
                 }
             }
             WindowEvent::MouseInput {
@@ -5481,6 +6519,13 @@ impl ApplicationHandler<UserEvent> for App {
                 button,
                 ..
             } => {
+                // Any press dismisses the tooltip/hover state.
+                if let Some(state) = self.windows.get_mut(&id) {
+                    state.tooltip_visible = false;
+                    if state.hover.take().is_some() {
+                        state.request_redraw();
+                    }
+                }
                 // Any primary/secondary/middle press ends an active
                 // autoscroll session, and that press is consumed (a left
                 // click must not begin a selection or follow a link).
@@ -5527,14 +6572,83 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => {
+                let mut pending = None;
                 if let Some(state) = self.windows.get_mut(&id) {
+                    let was_dragging = state.splitter_drag;
                     state.splitter_drag = false;
+                    let click_without_drag = state
+                        .selection
+                        .map_or(true, |selection| selection.is_empty());
+                    if state.selecting && click_without_drag {
+                        pending = state.pending_body_action.take();
+                    } else {
+                        state.pending_body_action = None;
+                    }
                     state.end_selection();
+                    if was_dragging {
+                        // The next move recomputes the icon over the splitter.
+                        state.apply_cursor(CursorIcon::Default);
+                    }
                     if state.scrollbar_drag.take().is_some() {
                         // Keep the bar visible briefly after the drag ends.
                         state.mark_scrolled();
                         state.request_redraw();
                     }
+                }
+                // A press that never turned into a drag runs its body action.
+                match pending {
+                    Some(BodyAction::Link(url)) => self.follow_link(id, url),
+                    Some(BodyAction::Details(block)) => {
+                        if let Some(state) = self.windows.get_mut(&id) {
+                            if state.toggle_details(block) {
+                                state.request_redraw();
+                            }
+                        }
+                    }
+                    Some(BodyAction::CodeCopy(block)) => {
+                        let text = self
+                            .windows
+                            .get(&id)
+                            .and_then(|state| state.tabs.active())
+                            .and_then(|tab| tab.document.code_block_text(block))
+                            .map(str::to_owned);
+                        if let Some(text) = text {
+                            if self.set_clipboard_text(text) {
+                                if let Some(state) = self.windows.get_mut(&id) {
+                                    state.code_notice = Some((
+                                        "コピーしました".to_owned(),
+                                        Instant::now() + Duration::from_millis(CODE_NOTICE_MS),
+                                    ));
+                                    state.request_redraw();
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Middle,
+                ..
+            } => {
+                let Some(state) = self.windows.get_mut(&id) else {
+                    return;
+                };
+                let Some(mut session) = state.autoscroll else {
+                    return;
+                };
+                if !session.middle_held {
+                    return;
+                }
+                let held = session.started_at.elapsed();
+                if autoscroll_release_stops(held, session.moved) {
+                    state.stop_autoscroll();
+                    state.request_redraw();
+                } else {
+                    // Short click without movement keeps the toggle session.
+                    session.middle_held = false;
+                    state.autoscroll = Some(session);
                 }
             }
             WindowEvent::CursorLeft { .. } => {
@@ -5544,20 +6658,26 @@ impl ApplicationHandler<UserEvent> for App {
                         state.scrollbar_hover = false;
                         changed = true;
                     }
-                    if state.toolbar_hover.is_some() {
-                        state.toolbar_hover = None;
+                    if state.toolbar_hover.take().is_some() {
                         changed = true;
                     }
+                    if state.search_hover.take().is_some() {
+                        changed = true;
+                    }
+                    if state.recent_hover.take().is_some() {
+                        changed = true;
+                    }
+                    if state.hover.take().is_some() {
+                        changed = true;
+                    }
+                    state.tooltip_visible = false;
                     if let Some((menu, _)) = state.context_menu.as_mut() {
                         if menu.hover.is_some() {
                             menu.hover = None;
                             changed = true;
                         }
                     }
-                    if state.pointer_cursor {
-                        state.pointer_cursor = false;
-                        state.window.set_cursor(CursorIcon::Default);
-                    }
+                    state.apply_cursor(CursorIcon::Default);
                     if changed {
                         state.request_redraw();
                     }
@@ -5591,11 +6711,50 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
+                // The recent view scrolls instead of the (covered) document.
+                let recent_scroll = {
+                    let App {
+                        windows, recent, ..
+                    } = self;
+                    let Some(state) = windows.get_mut(&id) else {
+                        return;
+                    };
+                    if !state.show_recent {
+                        None
+                    } else {
+                        let over_sidebar = state.tree_root.is_some()
+                            && state.sidebar_open
+                            && state.cursor.0 < state.sidebar_visible_width()
+                            && state.cursor.1 >= state.body_top();
+                        if over_sidebar {
+                            None
+                        } else {
+                            let line = state.theme.line_height_for(state.theme.base_font_size);
+                            let dy = wheel_scroll_delta(delta, line, state.scroll_lines);
+                            let view = RecentView::compute(
+                                state.content_rect(),
+                                recent.entries(),
+                                state.recent_scroll,
+                                RecentViewStyle::from_theme(&state.theme),
+                            );
+                            Some(view.scrolled_by(dy))
+                        }
+                    }
+                };
+                if let Some(scroll) = recent_scroll {
+                    if let Some(state) = self.windows.get_mut(&id) {
+                        state.context_menu = None;
+                        state.recent_scroll = scroll;
+                        state.request_redraw();
+                    }
+                    return;
+                }
                 if let Some(state) = self.windows.get_mut(&id) {
                     // A wheel scroll dismisses the context menu.
                     state.context_menu = None;
                     let cursor_x = state.cursor.0;
-                    let tree = state.sidebar_open
+                    let tree = state.tree_root.is_some()
+                        && state.sidebar_open
                         && cursor_x < state.sidebar_visible_width()
                         && state.cursor.1 >= state.body_top();
                     let line = state.theme.line_height_for(state.theme.base_font_size);
@@ -5673,6 +6832,30 @@ impl ApplicationHandler<UserEvent> for App {
             }
             if let Some(deadline) = state.scrollbar_tick() {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+            if let Some(deadline) = state.selection_autoscroll_tick() {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+            // Expire the code-copy toast.
+            if let Some((_, until)) = state.code_notice {
+                if now >= until {
+                    state.code_notice = None;
+                    state.request_redraw();
+                } else {
+                    next = min_deadline(next, Some(until));
+                }
+            }
+            // Show a pending tooltip once the hover delay has elapsed.
+            if state.hover.is_some() && !state.modal_open() {
+                let deadline = state.hover_since + TOOLTIP_DELAY;
+                if now < deadline {
+                    next = min_deadline(next, Some(deadline));
+                } else if !state.tooltip_visible {
+                    state.tooltip_visible = true;
+                    state.request_redraw();
+                }
+            } else {
+                state.tooltip_visible = false;
             }
         }
         if let Some(next) = next {
@@ -5759,18 +6942,20 @@ mod tests {
             paths: vec![docs.clone()],
             ..Cli::default()
         };
-        let launch = plan_launch(&cli, temp.path());
-        assert_eq!(launch.root, docs);
+        let launch = plan_launch(&cli, temp.path(), StartupMode::Recent);
+        assert_eq!(launch.root, Some(docs.clone()));
         assert_eq!(launch.files, vec![docs.join("readme.MD")]);
+        assert!(!launch.show_recent);
 
         let plain = TempDir::new("launch-empty-dir");
         let cli = Cli {
             paths: vec![plain.path().to_path_buf()],
             ..Cli::default()
         };
-        let launch = plan_launch(&cli, temp.path());
-        assert_eq!(launch.root, plain.path());
+        let launch = plan_launch(&cli, temp.path(), StartupMode::Recent);
+        assert_eq!(launch.root, Some(plain.path().to_path_buf()));
         assert!(launch.files.is_empty(), "no README: welcome tab instead");
+        assert!(!launch.show_recent);
     }
 
     #[test]
@@ -5787,17 +6972,24 @@ mod tests {
             paths: vec![first.clone(), second.clone()],
             ..Cli::default()
         };
-        let launch = plan_launch(&cli, temp.path());
+        let launch = plan_launch(&cli, temp.path(), StartupMode::Recent);
         assert_eq!(launch.files, vec![first, second]);
-        assert_eq!(launch.root, temp.path());
+        assert_eq!(launch.root, Some(temp.path().to_path_buf()));
+        assert!(!launch.show_recent);
     }
 
     #[test]
-    fn plan_launch_without_arguments_uses_the_current_directory() {
+    fn plan_launch_without_arguments_uses_the_startup_mode() {
         let temp = TempDir::new("launch-cwd");
-        let launch = plan_launch(&Cli::default(), temp.path());
-        assert!(launch.files.is_empty());
-        assert_eq!(launch.root, temp.path());
+        let recent = plan_launch(&Cli::default(), temp.path(), StartupMode::Recent);
+        assert!(recent.files.is_empty());
+        assert_eq!(recent.root, None);
+        assert!(recent.show_recent);
+
+        let empty = plan_launch(&Cli::default(), temp.path(), StartupMode::Empty);
+        assert!(empty.files.is_empty());
+        assert_eq!(empty.root, None);
+        assert!(!empty.show_recent);
     }
 
     #[test]
@@ -5808,9 +7000,10 @@ mod tests {
             bench_path: Some(PathBuf::from("sample.md")),
             ..Cli::default()
         };
-        let launch = plan_launch(&cli, temp.path());
+        let launch = plan_launch(&cli, temp.path(), StartupMode::Recent);
         assert_eq!(launch.files, vec![temp.path().join("sample.md")]);
-        assert_eq!(launch.root, temp.path());
+        assert_eq!(launch.root, Some(temp.path().to_path_buf()));
+        assert!(!launch.show_recent);
     }
 
     #[test]
@@ -6112,36 +7305,67 @@ mod tests {
     #[test]
     fn autoscroll_velocity_has_a_dead_zone_and_clamps() {
         // Inside ±8 px nothing moves, including the exact edges.
-        assert_eq!(autoscroll_velocity(0.0, 1.0), 0.0);
-        assert_eq!(autoscroll_velocity(8.0, 1.0), 0.0);
-        assert_eq!(autoscroll_velocity(-8.0, 1.0), 0.0);
-        assert_eq!(autoscroll_velocity(4.0, 1.0), 0.0);
-        // Outside the dead zone the speed is proportional (6 px/s per px).
-        assert!((autoscroll_velocity(20.0, 1.0) - 120.0).abs() < 1e-4);
-        assert!((autoscroll_velocity(-20.0, 1.0) + 120.0).abs() < 1e-4);
-        assert!(autoscroll_velocity(80.0, 1.0) > autoscroll_velocity(20.0, 1.0));
+        assert_eq!(autoscroll_velocity(0.0, 1.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(8.0, 1.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(-8.0, 1.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(4.0, 1.0, 1.0), 0.0);
+        // Outside the dead zone the speed is proportional (6 px/s per px at 1x).
+        assert!((autoscroll_velocity(20.0, 1.0, 1.0) - 120.0).abs() < 1e-4);
+        assert!((autoscroll_velocity(-20.0, 1.0, 1.0) + 120.0).abs() < 1e-4);
+        assert!(autoscroll_velocity(80.0, 1.0, 1.0) > autoscroll_velocity(20.0, 1.0, 1.0));
         // The magnitude is capped at 1500 px/s in both directions.
-        assert_eq!(autoscroll_velocity(300.0, 1.0), AUTOSCROLL_MAX_SPEED);
-        assert_eq!(autoscroll_velocity(-300.0, 1.0), -AUTOSCROLL_MAX_SPEED);
-        assert_eq!(autoscroll_velocity(1.0e9, 1.0), AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(300.0, 1.0, 1.0), AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(-300.0, 1.0, 1.0), -AUTOSCROLL_MAX_SPEED);
+        assert_eq!(autoscroll_velocity(1.0e9, 1.0, 1.0), AUTOSCROLL_MAX_SPEED);
         // Non-finite offsets are treated as no motion.
-        assert_eq!(autoscroll_velocity(f32::NAN, 1.0), 0.0);
-        assert_eq!(autoscroll_velocity(f32::INFINITY, 1.0), 0.0);
-        assert_eq!(autoscroll_velocity(f32::NEG_INFINITY, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(f32::NAN, 1.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(f32::INFINITY, 1.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(f32::NEG_INFINITY, 1.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn autoscroll_speed_multiplies_gain_and_cap() {
+        // The default setting (2×) makes the same pointer offset twice as fast.
+        assert!((autoscroll_velocity(20.0, 1.0, 2.0) - 240.0).abs() < 1e-4);
+        assert_eq!(
+            autoscroll_velocity(1.0e9, 1.0, 2.0),
+            AUTOSCROLL_MAX_SPEED * 2.0
+        );
+        // Invalid speed falls back to 1× and extreme values clamp to the range.
+        assert_eq!(
+            autoscroll_velocity(1.0e9, 1.0, f32::NAN),
+            AUTOSCROLL_MAX_SPEED
+        );
+        assert_eq!(
+            autoscroll_velocity(1.0e9, 1.0, 100.0),
+            AUTOSCROLL_MAX_SPEED * AUTOSCROLL_SPEED_MAX
+        );
     }
 
     #[test]
     fn autoscroll_metrics_follow_the_dpi_scale() {
         // The dead zone and the speed cap are physical pixels: at 2× they both
         // double while the gain stays in physical px/s per px.
-        assert_eq!(autoscroll_velocity(8.0, 2.0), 0.0);
-        assert_eq!(autoscroll_velocity(16.0, 2.0), 0.0);
-        assert!(autoscroll_velocity(17.0, 2.0) > 0.0);
-        assert_eq!(autoscroll_velocity(1000.0, 2.0), AUTOSCROLL_MAX_SPEED * 2.0);
-        assert_eq!(autoscroll_velocity(1.0e9, 2.0), AUTOSCROLL_MAX_SPEED * 2.0);
+        assert_eq!(autoscroll_velocity(8.0, 2.0, 1.0), 0.0);
+        assert_eq!(autoscroll_velocity(16.0, 2.0, 1.0), 0.0);
+        assert!(autoscroll_velocity(17.0, 2.0, 1.0) > 0.0);
+        assert_eq!(
+            autoscroll_velocity(1000.0, 2.0, 1.0),
+            AUTOSCROLL_MAX_SPEED * 2.0
+        );
+        assert_eq!(
+            autoscroll_velocity(1.0e9, 2.0, 1.0),
+            AUTOSCROLL_MAX_SPEED * 2.0
+        );
         // Invalid scales fall back to 1×; zero is treated as the 0.1 floor.
-        assert_eq!(autoscroll_velocity(300.0, f32::NAN), AUTOSCROLL_MAX_SPEED);
-        assert_eq!(autoscroll_velocity(300.0, 0.0), AUTOSCROLL_MAX_SPEED * 0.1);
+        assert_eq!(
+            autoscroll_velocity(300.0, f32::NAN, 1.0),
+            AUTOSCROLL_MAX_SPEED
+        );
+        assert_eq!(
+            autoscroll_velocity(300.0, 0.0, 1.0),
+            AUTOSCROLL_MAX_SPEED * 0.1
+        );
     }
 
     #[test]
@@ -6169,6 +7393,28 @@ mod tests {
         assert!(!autoscroll_step(f32::NAN, 500.0, 600.0, 0.016).1);
         assert!(!autoscroll_step(100.0, f32::NAN, 600.0, 0.016).1);
         assert!(!autoscroll_step(100.0, 500.0, f32::NAN, 0.016).1);
+    }
+
+    #[test]
+    fn middle_release_stops_only_for_a_long_press_or_movement() {
+        // Short click without movement: keep the toggle session.
+        assert!(!autoscroll_release_stops(Duration::from_millis(0), false));
+        assert!(!autoscroll_release_stops(Duration::from_millis(249), false));
+        // Long press (>= 250ms) stops.
+        assert!(autoscroll_release_stops(Duration::from_millis(250), false));
+        // Any movement stops regardless of duration.
+        assert!(autoscroll_release_stops(Duration::from_millis(10), true));
+    }
+
+    #[test]
+    fn cursor_priority_prefers_the_splitter() {
+        assert_eq!(
+            cursor_for_hover(true, true),
+            CursorIcon::EwResize,
+            "splitter resize wins over a clickable target"
+        );
+        assert_eq!(cursor_for_hover(false, true), CursorIcon::Pointer);
+        assert_eq!(cursor_for_hover(false, false), CursorIcon::Default);
     }
 
     #[test]

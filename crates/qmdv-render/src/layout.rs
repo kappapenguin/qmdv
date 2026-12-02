@@ -210,6 +210,15 @@ pub struct LeftBar {
     pub color: Color,
 }
 
+/// Clickable copy-icon target in a Markdown code-block header.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodeCopy {
+    /// [`Block::id`] of the code block (not the top-level block ordinal).
+    pub block: usize,
+    /// Label hit area in document logical coordinates.
+    pub rect: crate::Rect,
+}
+
 /// A single visual line ready to be drawn.
 #[derive(Debug, Clone)]
 pub struct Line {
@@ -247,6 +256,8 @@ pub struct Line {
     pub image: Option<ImagePlacement>,
     /// Rasterized formulas placed on this line (inline or display).
     pub maths: Vec<MathPlacement>,
+    /// Markdown code-block header copy target, when this is a header line.
+    pub code_copy: Option<CodeCopy>,
 }
 
 /// An internal styled text run (post-flatten).
@@ -704,9 +715,11 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
             blocks,
             open,
         } => layout_details(ctx, block.id, summary, blocks, *open, area, out),
-        BlockKind::CodeBlock { text, lang } => {
-            layout_code_block(ctx, block.id, text, lang, area, out)
-        }
+        BlockKind::CodeBlock {
+            text,
+            lang,
+            filename,
+        } => layout_code_block(ctx, block.id, text, lang, filename.as_deref(), area, out),
         BlockKind::MathBlock { tex } => layout_display_math(ctx, tex, Align::Center, area, out),
         BlockKind::Mermaid { source } => layout_mermaid(ctx, block.id, source, area, out),
         BlockKind::Rule => {
@@ -729,6 +742,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                     maths: Vec::new(),
                     source_row: None,
                     x_range: None,
+                    code_copy: None,
                 },
                 &ctx.y_range,
             );
@@ -919,6 +933,7 @@ fn math_line(ctx: &Ctx, x: f32, y: f32, height: f32, placement: MathPlacement) -
         maths: vec![placement],
         source_row: None,
         x_range: None,
+        code_copy: None,
     }
 }
 
@@ -1195,6 +1210,7 @@ fn layout_mermaid(
         maths: Vec::new(),
         source_row: None,
         x_range: None,
+        code_copy: None,
     };
     push_line(out, line, &ctx.y_range);
     height
@@ -1211,7 +1227,7 @@ fn mermaid_code_fallback(
     reason: &str,
 ) -> f32 {
     let base = ctx.theme.base_font_size;
-    let height = layout_code_block(ctx, block_id, source, "mermaid", area, out);
+    let height = layout_code_block(ctx, block_id, source, "mermaid", None, area, out);
     let runs = vec![Run {
         text: format!("Mermaid: {reason}"),
         style: TextStyle::default(),
@@ -1793,6 +1809,7 @@ fn layout_image(
             maths: Vec::new(),
             source_row: None,
             x_range: None,
+            code_copy: None,
         },
         &ctx.y_range,
     );
@@ -2154,6 +2171,7 @@ fn layout_table(
                 maths: Vec::new(),
                 source_row: None,
                 x_range: None,
+                code_copy: None,
             });
         }
 
@@ -2349,32 +2367,142 @@ fn measure_runs_width(ctx: &mut Ctx, runs: &[Run], font_size: f32) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-/// Layout a code block with a full-width background and no wrapping.
+/// Layout a code block with a full-width background, a header row and no
+/// wrapping.
 ///
-/// Only rows intersecting the viewport are shaped; the total height is the
-/// line count times the fixed line height. When the highlighter is loaded (it
-/// is prepared on a background thread), token colors come from
-/// [`CodeBlockStyles`]; until then rows are drawn in the plain code color.
+/// The header shows the optional file name / language on the left and a
+/// copy-icon button on the right. Only rows (and the header) intersecting the
+/// viewport (plus one row of overscan) are shaped; the total height is the
+/// header plus the line count times the fixed line height. When the
+/// highlighter is loaded (it is prepared on a background thread), token colors
+/// come from [`CodeBlockStyles`]; until then rows are drawn in the plain code
+/// color.
+#[allow(clippy::too_many_arguments)]
 fn layout_code_block(
     ctx: &mut Ctx,
     block_id: usize,
     text: &str,
     lang: &str,
+    filename: Option<&str>,
     area: Area,
     out: &mut Vec<Line>,
 ) -> f32 {
     let font_size = ctx.theme.base_font_size;
     let line_height = ctx.theme.line_height_for(font_size);
     let line_count = code_line_count(text);
-    let total = line_height * line_count as f32;
+    let header_height = line_height;
+    let total = header_height + line_height * line_count as f32;
+    let code_top = area.y + header_height;
 
-    // Visible row range (with one row of padding on each side).
-    let first = ((ctx.y_range.start - area.y) / line_height)
+    // Visible row range (with one row of padding on each side), relative to the
+    // code rows below the header.
+    let first = ((ctx.y_range.start - code_top) / line_height)
         .floor()
         .max(0.0) as usize;
     let first = first.saturating_sub(1);
     let last =
-        (((ctx.y_range.end - area.y) / line_height).ceil().max(0.0) as usize + 2).min(line_count);
+        (((ctx.y_range.end - code_top) / line_height).ceil().max(0.0) as usize + 2).min(line_count);
+    // The header follows the same one-row overscan as the code rows.
+    let header_visible = area.y + header_height >= ctx.y_range.start - line_height
+        && area.y <= ctx.y_range.end + line_height;
+    if !header_visible && first >= last {
+        return total;
+    }
+
+    if header_visible {
+        let header_spec = TextSpec::new(font_size * 0.85, ctx.theme.code_line_number);
+        let default_style = TextStyle::default();
+        let bold_style = TextStyle {
+            bold: true,
+            ..TextStyle::default()
+        };
+        let mut runs = Vec::new();
+        let filename = filename.filter(|name| !name.is_empty());
+        match filename {
+            Some(name) => {
+                runs.push(Run {
+                    text: name.to_owned(),
+                    style: bold_style,
+                    link: None,
+                });
+                if !lang.is_empty() {
+                    runs.push(Run {
+                        text: format!(" {lang}"),
+                        style: default_style,
+                        link: None,
+                    });
+                }
+            }
+            None if !lang.is_empty() => runs.push(Run {
+                text: lang.to_owned(),
+                style: default_style,
+                link: None,
+            }),
+            None => runs.push(Run {
+                text: "text".to_owned(),
+                style: default_style,
+                link: None,
+            }),
+        }
+        // Icon-only copy button at the right end of the header. Reserve the
+        // square before shaping the filename/language so long labels cannot
+        // run underneath the icon.
+        let padding = (8.0 * (font_size / 16.0).clamp(0.5, 4.0)).clamp(4.0, 32.0);
+        let button_size = header_height.min(area.width.max(1.0));
+        let copy_rect = crate::Rect::new(
+            area.x + area.width - padding - button_size,
+            area.y,
+            button_size,
+            header_height,
+        );
+        let (left_lines, _) = shape_runs_all(
+            ctx,
+            &runs,
+            Area {
+                x: area.x,
+                y: area.y,
+                width: (area.width - button_size - padding * 2.0).max(1.0),
+            },
+            header_spec,
+        );
+        let header_fragments = left_lines
+            .into_iter()
+            .next()
+            .map(|line| line.fragments)
+            .unwrap_or_default();
+
+        let decorations = vec![Decoration::fill(
+            area.x,
+            header_height - 1.0,
+            area.width,
+            1.0,
+            ctx.theme.table_border,
+        )];
+        // Header lines are pushed directly (not via `push_line`) so the same
+        // one-row overscan as the code rows applies.
+        out.push(Line {
+            y: area.y,
+            height: header_height,
+            x: area.x,
+            block: ctx.block,
+            source_row: None,
+            x_range: None,
+            fragments: header_fragments,
+            background: Some(ctx.theme.table_header_bg),
+            left_bars: Vec::new(),
+            rule: false,
+            marker: None,
+            decorations,
+            details: None,
+            image: None,
+            maths: Vec::new(),
+            code_copy: Some(CodeCopy {
+                block: block_id,
+                rect: copy_rect,
+            }),
+        });
+    }
+
     if first >= last {
         return total;
     }
@@ -2401,7 +2529,7 @@ fn layout_code_block(
                 text: &display,
                 spans,
                 x: area.x,
-                top: area.y + row as f32 * line_height,
+                top: code_top + row as f32 * line_height,
                 width: area.width.max(1.0),
                 font_size,
                 font_weight: ctx.theme.font_weight,
@@ -2535,6 +2663,7 @@ fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (V
             maths: Vec::new(),
             source_row: None,
             x_range: None,
+            code_copy: None,
         });
         total += run.line_height;
     }
@@ -2778,7 +2907,8 @@ fn estimate_into(
             }
         }
         BlockKind::CodeBlock { text, .. } => {
-            theme.line_height_for(theme.base_font_size) * code_line_count(text) as f32
+            // One extra line for the header row (file name / copy label).
+            theme.line_height_for(theme.base_font_size) * (code_line_count(text) + 1) as f32
         }
         BlockKind::MathBlock { tex } => estimate_math_height(tex, theme),
         BlockKind::Mermaid { source } => estimate_mermaid_height(source, width, theme),
@@ -3252,8 +3382,15 @@ mod tests {
             &theme,
             None,
         );
-        let expected = line_height * 5000.0 + theme.block_gap;
+        let expected = line_height * 5001.0 + theme.block_gap;
         assert!((top.total - expected).abs() < 1.0, "total {}", top.total);
+        // The off-screen estimate matches the laid-out total (header included).
+        let estimated = content_height(&doc, 400.0, &theme);
+        assert!(
+            (estimated - top.total).abs() < 1.0,
+            "estimate {estimated} != laid-out {}",
+            top.total
+        );
         // Only a handful of rows should be shaped even for 5000 lines.
         assert!(top.lines.len() < 40, "shaped {} lines", top.lines.len());
 
@@ -3268,6 +3405,65 @@ mod tests {
             None,
         );
         assert!(!mid.lines.is_empty());
+    }
+
+    #[test]
+    fn code_block_header_shows_filename_language_and_copy_target() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("```rust:src/main.rs\nfn main() {}\n```\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
+        let header = lines
+            .iter()
+            .find(|line| line.code_copy.is_some())
+            .expect("code block header");
+        assert_eq!(header.background, Some(theme.table_header_bg));
+        assert!(
+            (header.height - theme.line_height_for(theme.base_font_size)).abs() < 0.01,
+            "header height should be one line"
+        );
+        let text: String = header
+            .fragments
+            .iter()
+            .map(|fragment| fragment.text.as_str())
+            .collect();
+        assert!(text.contains("src/main.rs"), "missing filename: {text:?}");
+        assert!(text.contains("rust"), "missing language: {text:?}");
+        assert!(
+            !text.contains("コピー"),
+            "the copy button must be icon-only: {text:?}"
+        );
+
+        let copy = header.code_copy.expect("copy target");
+        assert!(
+            (copy.rect.width - header.height).abs() < 0.01,
+            "the copy button should be a square icon target"
+        );
+        assert!(copy.rect.y >= header.y);
+        assert!(copy.rect.y + copy.rect.height <= header.y + header.height + 0.01);
+        assert!(copy.rect.x >= header.x);
+        assert!(copy.rect.x + copy.rect.width <= header.x + 600.0);
+
+        // The target is hit-testable through the renderer snapshot.
+        let mut renderer = crate::Renderer::new();
+        let mut pixmap = tiny_skia::Pixmap::new(600, 200).expect("pixmap");
+        renderer.render(
+            &mut fonts,
+            crate::Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 600.0,
+                height: 200.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+        );
+        let x = copy.rect.x + copy.rect.width * 0.5;
+        let y = copy.rect.y + copy.rect.height * 0.5;
+        assert_eq!(renderer.code_copy_at(x, y), Some(copy.block));
+        assert_eq!(renderer.code_copy_at(x, y + 200.0), None);
     }
 
     #[test]
@@ -3501,7 +3697,7 @@ mod tests {
         let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 600.0, &theme);
         let code_rows = lines
             .iter()
-            .filter(|line| line.background.is_some())
+            .filter(|line| line.source_row.is_some())
             .count();
         assert_eq!(code_rows, 3, "trailing newline produced an extra row");
     }

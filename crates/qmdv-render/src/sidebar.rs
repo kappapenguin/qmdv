@@ -10,9 +10,14 @@ use tiny_skia::Pixmap;
 
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
+use crate::icons::{draw_icon, Icon};
 use crate::theme::Theme;
 use crate::ui::{draw_text, UiText};
 use crate::Rect;
+
+/// Logical width of the "sidebar close" square at the right end of the tab
+/// strip.
+pub const SIDEBAR_TOGGLE_WIDTH: f32 = 26.0;
 
 /// Metrics of the sidebar. Colors come from [`Theme`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,6 +29,8 @@ pub struct SidebarStyle {
     pub padding: f32,
     /// Height of the "ファイル / 目次" switcher strip at the top.
     pub tab_height: f32,
+    /// Width of the sidebar-close toggle at the right end of the strip.
+    pub toggle_width: f32,
 }
 
 impl Default for SidebarStyle {
@@ -35,6 +42,7 @@ impl Default for SidebarStyle {
             icon_width: 16.0,
             padding: 8.0,
             tab_height: 26.0,
+            toggle_width: SIDEBAR_TOGGLE_WIDTH,
         }
     }
 }
@@ -54,6 +62,7 @@ impl SidebarStyle {
             icon_width: base.icon_width * scale,
             padding: base.padding * scale,
             tab_height: base.tab_height * scale,
+            toggle_width: base.toggle_width * scale,
         }
     }
 }
@@ -76,9 +85,42 @@ pub fn sidebar_content_rect(rect: Rect, style: SidebarStyle) -> Rect {
     )
 }
 
+/// Square holding the sidebar-close toggle, at the right end of the tab strip.
+///
+/// The height follows the (clamped) tab-strip height; the width is the smaller
+/// of that height and [`SidebarStyle::toggle_width`] so the control stays
+/// square even when the style asks for a wider slot.
+pub fn sidebar_toggle_rect(rect: Rect, style: SidebarStyle) -> Rect {
+    if !rect.width.is_finite() || !rect.height.is_finite() {
+        return Rect::new(rect.x, rect.y, 0.0, 0.0);
+    }
+    let tab_height = style.tab_height.min(rect.height).max(0.0);
+    let width = tab_height
+        .min(style.toggle_width.max(0.0))
+        .min(rect.width.max(0.0));
+    Rect::new(rect.x + rect.width - width, rect.y, width, tab_height)
+}
+
+/// Whether `(x, y)` is inside the sidebar-close toggle square.
+pub fn sidebar_toggle_hit(x: f32, y: f32, rect: Rect, style: SidebarStyle) -> bool {
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    let toggle = sidebar_toggle_rect(rect, style);
+    toggle.width > 0.0
+        && toggle.height > 0.0
+        && x >= toggle.x
+        && x < toggle.x + toggle.width
+        && y >= toggle.y
+        && y < toggle.y + toggle.height
+}
+
 /// Hit test the "ファイル / 目次" tabs at the top of `rect`.
 ///
-/// `rect` is the full sidebar rectangle (including the switcher strip).
+/// `rect` is the full sidebar rectangle (including the switcher strip). The
+/// strip is split at its midpoint (ファイル on the left, 目次 on the right);
+/// the toggle square at the right end belongs to neither tab and returns
+/// `None` (see [`sidebar_toggle_hit`]).
 pub fn sidebar_tab_hit(x: f32, y: f32, rect: Rect, style: SidebarStyle) -> Option<SidebarMode> {
     if rect.width <= 0.0 || rect.height <= 0.0 || !x.is_finite() || !y.is_finite() {
         return None;
@@ -90,7 +132,9 @@ pub fn sidebar_tab_hit(x: f32, y: f32, rect: Rect, style: SidebarStyle) -> Optio
     if y < rect.y || y >= rect.y + tab_height {
         return None;
     }
-    // The tabs split the strip in half: ファイル on the left, 目次 on the right.
+    if sidebar_toggle_hit(x, y, rect, style) {
+        return None;
+    }
     if x < rect.x + rect.width * 0.5 {
         Some(SidebarMode::Tree)
     } else {
@@ -99,11 +143,17 @@ pub fn sidebar_tab_hit(x: f32, y: f32, rect: Rect, style: SidebarStyle) -> Optio
 }
 
 /// Draw the switcher strip at the top of `rect`.
+///
+/// When `show_toggle` is true a [`Icon::PanelLeftClose`] square is drawn at the
+/// right end and the 目次 active fill stops before it. When false the strip
+/// keeps the old 50/50 split.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_sidebar_tabs(
     fonts: &mut Fonts,
     pixmap: &mut Pixmap,
     rect: Rect,
     mode: SidebarMode,
+    show_toggle: bool,
     theme: &Theme,
     style: SidebarStyle,
 ) {
@@ -127,15 +177,26 @@ pub fn draw_sidebar_tabs(
     );
 
     let half = strip.width * 0.5;
-    let active_x = match mode {
-        SidebarMode::Tree => strip.x,
-        SidebarMode::Outline => strip.x + half,
+    let divider = strip.x + half;
+    let toggle = sidebar_toggle_rect(rect, style);
+    let outline_right = if show_toggle {
+        toggle.x.max(strip.x)
+    } else {
+        strip.x + strip.width
+    };
+    let outline_left = divider.min(outline_right);
+    let outline_width = (outline_right - outline_left).max(0.0);
+    let tree_width = (divider - strip.x).max(0.0);
+
+    let (active_x, active_w) = match mode {
+        SidebarMode::Tree => (strip.x, tree_width),
+        SidebarMode::Outline => (outline_left, outline_width),
     };
     fill_rect(
         pixmap,
         active_x,
         strip.y,
-        half,
+        active_w,
         strip.height,
         theme.sidebar_tab_active_bg,
         &clip,
@@ -150,7 +211,14 @@ pub fn draw_sidebar_tabs(
     .into_iter()
     .enumerate()
     {
-        let tab_x = strip.x + half * index as f32;
+        let (tab_x, tab_w) = if index == 0 {
+            (strip.x, tree_width)
+        } else {
+            (outline_left, outline_width)
+        };
+        if tab_w <= 0.0 {
+            continue;
+        }
         let color = if tab_mode == mode {
             theme.sidebar_tab_active_text
         } else {
@@ -165,8 +233,20 @@ pub fn draw_sidebar_tabs(
                 y: text_y,
                 font_size: style.font_size,
                 color,
-                clip: Rect::new(tab_x + 1.0, strip.y, (half - 2.0).max(1.0), strip.height),
+                clip: Rect::new(tab_x + 1.0, strip.y, (tab_w - 2.0).max(1.0), strip.height),
             },
+        );
+    }
+
+    if show_toggle && toggle.width > 0.0 && toggle.height > 0.0 {
+        let icon_size = (toggle.width.min(toggle.height) * 0.6).max(1.0);
+        draw_icon(
+            pixmap,
+            Icon::PanelLeftClose,
+            toggle.x + (toggle.width - icon_size) * 0.5,
+            toggle.y + (toggle.height - icon_size) * 0.5,
+            icon_size,
+            theme.sidebar_tab_text,
         );
     }
 
@@ -205,13 +285,14 @@ pub fn draw_sidebar(
     scroll_y: f32,
     rect: Rect,
     mode: SidebarMode,
+    show_toggle: bool,
     theme: &Theme,
     style: SidebarStyle,
 ) {
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    draw_sidebar_tabs(fonts, pixmap, rect, mode, theme, style);
+    draw_sidebar_tabs(fonts, pixmap, rect, mode, show_toggle, theme, style);
     let rect = sidebar_content_rect(rect, style);
     if rect.height <= 0.0 {
         return;
@@ -344,6 +425,7 @@ pub fn draw_outline(
     scroll_y: f32,
     rect: Rect,
     mode: SidebarMode,
+    show_toggle: bool,
     theme: &Theme,
     style: SidebarStyle,
     empty_text: &str,
@@ -351,7 +433,7 @@ pub fn draw_outline(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    draw_sidebar_tabs(fonts, pixmap, rect, mode, theme, style);
+    draw_sidebar_tabs(fonts, pixmap, rect, mode, show_toggle, theme, style);
     let rect = sidebar_content_rect(rect, style);
     if rect.height <= 0.0 {
         return;
@@ -515,6 +597,7 @@ mod tests {
             11.0,
             Rect::new(0.0, 0.0, 40.0, 40.0),
             SidebarMode::Tree,
+            false,
             &theme,
             SidebarStyle::default(),
         );
@@ -569,6 +652,7 @@ mod tests {
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
             SidebarMode::Outline,
+            false,
             &theme,
             SidebarStyle::default(),
             "アウトラインなし",
@@ -588,6 +672,7 @@ mod tests {
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
             SidebarMode::Outline,
+            false,
             &theme,
             SidebarStyle::default(),
             "アウトラインなし",
@@ -603,7 +688,7 @@ mod tests {
             Some(SidebarMode::Tree)
         );
         assert_eq!(
-            sidebar_tab_hit(190.0, 45.0, rect, style),
+            sidebar_tab_hit(160.0, 45.0, rect, style),
             Some(SidebarMode::Outline)
         );
         // Exactly on the divider belongs to the outline half.
@@ -611,6 +696,8 @@ mod tests {
             sidebar_tab_hit(100.0, 45.0, rect, style),
             Some(SidebarMode::Outline)
         );
+        // The toggle square at the right end is not a tab.
+        assert_eq!(sidebar_tab_hit(190.0, 45.0, rect, style), None);
         // Below the strip and outside the sidebar are misses.
         assert_eq!(
             sidebar_tab_hit(10.0, 40.0 + style.tab_height, rect, style),
@@ -626,6 +713,78 @@ mod tests {
             Some(SidebarMode::Tree)
         );
         assert_eq!(sidebar_tab_hit(10.0, 20.0, short, style), None);
+    }
+
+    #[test]
+    fn the_toggle_sits_at_the_right_end_of_the_strip() {
+        let style = SidebarStyle::default();
+        let rect = Rect::new(10.0, 40.0, 200.0, 300.0);
+        let toggle = sidebar_toggle_rect(rect, style);
+        // Square, flush with the right edge, on the tab strip.
+        assert!((toggle.x + toggle.width - (rect.x + rect.width)).abs() < 0.001);
+        assert_eq!(toggle.y, rect.y);
+        assert!((toggle.width - style.tab_height).abs() < 0.001);
+        assert!((toggle.height - style.tab_height).abs() < 0.001);
+        // Hit testing inside the square (and the tab hit excludes it).
+        let cx = toggle.x + toggle.width * 0.5;
+        let cy = toggle.y + toggle.height * 0.5;
+        assert!(sidebar_toggle_hit(cx, cy, rect, style));
+        assert_eq!(sidebar_tab_hit(cx, cy, rect, style), None);
+        assert!(!sidebar_toggle_hit(toggle.x - 1.0, cy, rect, style));
+        assert!(!sidebar_toggle_hit(cx, rect.y - 1.0, rect, style));
+        assert!(!sidebar_toggle_hit(f32::NAN, cy, rect, style));
+        // Shorter sidebars clamp the square to the strip height.
+        let short = Rect::new(0.0, 0.0, 200.0, 10.0);
+        let short_toggle = sidebar_toggle_rect(short, style);
+        assert!((short_toggle.height - 10.0).abs() < 0.001);
+        assert!((short_toggle.width - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn outline_active_fill_stops_before_the_toggle() {
+        let mut fonts = Fonts::new();
+        fonts.load_system_fonts();
+        if fonts.db().is_empty() {
+            return;
+        }
+        let theme = Theme::light();
+        let style = SidebarStyle::default();
+        let rect = Rect::new(0.0, 0.0, 200.0, 60.0);
+        let toggle = sidebar_toggle_rect(rect, style);
+        let mut pixmap = Pixmap::new(200, 60).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(
+            theme.background.r,
+            theme.background.g,
+            theme.background.b,
+            255,
+        ));
+        draw_sidebar_tabs(
+            &mut fonts,
+            &mut pixmap,
+            rect,
+            SidebarMode::Outline,
+            true,
+            &theme,
+            style,
+        );
+        let pixel = |x: f32, y: f32| {
+            let index = ((y as u32 * pixmap.width() + x as u32) as usize) * 4;
+            let data = pixmap.data();
+            [data[index], data[index + 1], data[index + 2]]
+        };
+        let y = rect.y + 2.0;
+        let active = theme.sidebar_tab_active_bg;
+        assert_eq!(
+            pixel(toggle.x - 2.0, y),
+            [active.r, active.g, active.b],
+            "outline active fill should extend up to the toggle"
+        );
+        let plain = theme.sidebar_tab_bg;
+        assert_eq!(
+            pixel(toggle.x + 1.0, y),
+            [plain.r, plain.g, plain.b],
+            "outline active fill must stop before the toggle"
+        );
     }
 
     #[test]

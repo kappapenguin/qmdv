@@ -92,7 +92,11 @@ pub enum BlockKind {
         blocks: Vec<Block>,
     },
     CodeBlock {
+        /// Language from the fence info string (empty when unspecified).
         lang: String,
+        /// Optional file name from the fence info string
+        /// (```` ```rust:src/main.rs ````, `title="…"`, `[Makefile]`, …).
+        filename: Option<String>,
         text: String,
     },
     /// A display-math code fence (```` ```math ```` / ```` ```latex ````).
@@ -346,6 +350,141 @@ impl Document {
         }
         walk(&mut self.blocks, id)
     }
+
+    /// Source text of the code block with the given stable [`Block::id`].
+    ///
+    /// Nested blocks inside lists, quotes and `<details>` are searched too.
+    pub fn code_block_text(&self, id: usize) -> Option<&str> {
+        fn walk(blocks: &[Block], id: usize) -> Option<&str> {
+            for block in blocks {
+                if block.id == id {
+                    if let BlockKind::CodeBlock { text, .. } = &block.kind {
+                        return Some(text.as_str());
+                    }
+                }
+                let nested = match &block.kind {
+                    BlockKind::List { items, .. } => {
+                        items.iter().find_map(|item| walk(&item.blocks, id))
+                    }
+                    BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+                        walk(blocks, id)
+                    }
+                    _ => None,
+                };
+                if nested.is_some() {
+                    return nested;
+                }
+            }
+            None
+        }
+        walk(&self.blocks, id)
+    }
+}
+
+/// Parse a code-fence info string into its language and optional file name.
+///
+/// Supported forms (quotes may be single or double):
+///
+/// * `rust` -> `("rust", None)`
+/// * `rust:src/main.rs` -> `("rust", Some("src/main.rs"))`
+/// * `:Makefile` -> `("", Some("Makefile"))`
+/// * `ts title="app.ts"` / `filename=` / `file=` / `name=` -> `("ts", Some("app.ts"))`
+/// * `js [config.js]` / `[Makefile]` -> language + bracketed file name
+///
+/// An indented code block has no info string and is handled by the caller as
+/// `("", None)`.
+pub(crate) fn parse_code_fence_info(info: &str) -> (String, Option<String>) {
+    let mut lang = String::new();
+    let mut filename: Option<String> = None;
+    for token in split_fence_info(info) {
+        if token.is_empty() {
+            continue;
+        }
+        // `[Makefile]` / `[config.js]`
+        if token.len() >= 2 && token.starts_with('[') && token.ends_with(']') {
+            if filename.is_none() {
+                filename = non_empty(strip_fence_quotes(&token[1..token.len() - 1]));
+            }
+            continue;
+        }
+        // `title="app.ts"` / `filename=…` / `file=…` / `name=…`
+        if let Some(equal) = token.find('=') {
+            let key = token[..equal].trim().to_ascii_lowercase();
+            if filename.is_none() && matches!(key.as_str(), "title" | "filename" | "file" | "name")
+            {
+                filename = non_empty(strip_fence_quotes(token[equal + 1..].trim()));
+            }
+            continue;
+        }
+        // `rust:src/main.rs` / `:Makefile`
+        if let Some(colon) = token.find(':') {
+            let before = token[..colon].trim();
+            if lang.is_empty() && !before.is_empty() {
+                lang = before.to_owned();
+            }
+            if filename.is_none() {
+                filename = non_empty(strip_fence_quotes(token[colon + 1..].trim()));
+            }
+            continue;
+        }
+        if lang.is_empty() {
+            lang = token;
+        }
+    }
+    (lang, filename)
+}
+
+/// Split a fence info string on whitespace, keeping quoted runs together.
+fn split_fence_info(info: &str) -> Vec<String> {
+    fn flush(current: &mut String, tokens: &mut Vec<String>) {
+        if !current.is_empty() {
+            tokens.push(std::mem::take(current));
+        }
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in info.chars() {
+        match quote {
+            Some(open) => {
+                current.push(ch);
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            None if ch.is_whitespace() => flush(&mut current, &mut tokens),
+            None => current.push(ch),
+        }
+    }
+    flush(&mut current, &mut tokens);
+    tokens
+}
+
+/// Remove one pair of matching single or double quotes.
+fn strip_fence_quotes(value: &str) -> &str {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
 }
 
 /// Compute byte offsets at which each 1-based line starts (the first entry is
@@ -382,9 +521,15 @@ struct Leaf {
 
 enum LeafKind {
     Paragraph,
-    Heading { level: u8, id: Option<String> },
+    Heading {
+        level: u8,
+        id: Option<String>,
+    },
     TableCell,
-    CodeBlock { lang: String },
+    CodeBlock {
+        lang: String,
+        filename: Option<String>,
+    },
     HtmlBlock,
 }
 
@@ -614,13 +759,11 @@ impl<'a> ParserState<'a> {
                 );
             }
             Tag::CodeBlock(kind) => {
-                let lang = match kind {
-                    CodeBlockKind::Indented => String::new(),
-                    CodeBlockKind::Fenced(info) => {
-                        info.split_whitespace().next().unwrap_or("").to_owned()
-                    }
+                let (lang, filename) = match kind {
+                    CodeBlockKind::Indented => (String::new(), None),
+                    CodeBlockKind::Fenced(info) => parse_code_fence_info(&info),
                 };
-                self.open_leaf(LeafKind::CodeBlock { lang }, offset);
+                self.open_leaf(LeafKind::CodeBlock { lang, filename }, offset);
             }
             Tag::HtmlBlock => self.open_leaf(LeafKind::HtmlBlock, offset),
             Tag::BlockQuote(kind) => {
@@ -1019,7 +1162,7 @@ impl<'a> ParserState<'a> {
                 }
                 return;
             }
-            LeafKind::CodeBlock { lang } => {
+            LeafKind::CodeBlock { lang, filename } => {
                 if lang.eq_ignore_ascii_case("math") || lang.eq_ignore_ascii_case("latex") {
                     BlockKind::MathBlock { tex: leaf.text }
                 } else if lang.eq_ignore_ascii_case("mermaid") {
@@ -1027,6 +1170,7 @@ impl<'a> ParserState<'a> {
                 } else {
                     BlockKind::CodeBlock {
                         lang,
+                        filename,
                         text: leaf.text,
                     }
                 }
@@ -1925,12 +2069,94 @@ mod tests {
     fn parses_code_block_with_lang() {
         let kinds = blocks("```rust\nfn main() {}\n```\n");
         match &kinds[0] {
-            BlockKind::CodeBlock { lang, text } => {
+            BlockKind::CodeBlock {
+                lang,
+                filename,
+                text,
+            } => {
                 assert_eq!(lang, "rust");
+                assert_eq!(*filename, None);
                 assert_eq!(text, "fn main() {}\n");
             }
             other => panic!("expected code block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_code_fence_info_forms() {
+        let cases: &[(&str, (&str, Option<&str>))] = &[
+            ("rust", ("rust", None)),
+            ("rust:src/main.rs", ("rust", Some("src/main.rs"))),
+            (":Makefile", ("", Some("Makefile"))),
+            ("ts title=\"app.ts\"", ("ts", Some("app.ts"))),
+            ("ts filename=\"app.ts\"", ("ts", Some("app.ts"))),
+            ("ts file=\"app.ts\"", ("ts", Some("app.ts"))),
+            ("ts name=\"app.ts\"", ("ts", Some("app.ts"))),
+            ("js [config.js]", ("js", Some("config.js"))),
+            ("[Makefile]", ("", Some("Makefile"))),
+            ("ts title='app.ts'", ("ts", Some("app.ts"))),
+            ("", ("", None)),
+        ];
+        for (info, expected) in cases {
+            let actual = super::parse_code_fence_info(info);
+            assert_eq!(actual.0, expected.0, "lang for {info:?}");
+            assert_eq!(actual.1.as_deref(), expected.1, "filename for {info:?}");
+        }
+    }
+
+    #[test]
+    fn fenced_code_block_keeps_its_filename() {
+        let kinds = blocks("```rust:src/main.rs\nfn main() {}\n```\n");
+        match &kinds[0] {
+            BlockKind::CodeBlock {
+                lang,
+                filename,
+                text,
+            } => {
+                assert_eq!(lang, "rust");
+                assert_eq!(filename.as_deref(), Some("src/main.rs"));
+                assert_eq!(text, "fn main() {}\n");
+            }
+            other => panic!("expected code block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn code_block_text_finds_nested_blocks() {
+        let doc = parse(
+            "- item\n\n  ```rust\n  fn listed() {}\n  ```\n\n> ```js\n> const quoted = 1;\n> ```\n",
+        );
+        let ids = code_block_ids(&doc.blocks);
+        assert_eq!(ids.len(), 2, "nested code blocks missing: {ids:?}");
+        assert_eq!(doc.code_block_text(ids[0]), Some("fn listed() {}\n"));
+        assert_eq!(doc.code_block_text(ids[1]), Some("const quoted = 1;\n"));
+        assert_eq!(doc.code_block_text(usize::MAX), None);
+        // A block id that is not a code block yields no text.
+        assert_eq!(doc.code_block_text(doc.blocks[0].id), None);
+    }
+
+    fn code_block_ids(blocks: &[Block]) -> Vec<usize> {
+        fn walk(blocks: &[Block], out: &mut Vec<usize>) {
+            for block in blocks {
+                if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+                    out.push(block.id);
+                }
+                match &block.kind {
+                    BlockKind::List { items, .. } => {
+                        for item in items {
+                            walk(&item.blocks, out);
+                        }
+                    }
+                    BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+                        walk(blocks, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(blocks, &mut out);
+        out
     }
 
     #[test]
@@ -2687,6 +2913,27 @@ mod tests {
         assert!(doc.blocks.iter().any(
             |block| matches!(&block.kind, BlockKind::CodeBlock { lang, .. } if lang == "rust")
         ));
+    }
+
+    #[test]
+    fn special_fences_with_filenames_keep_their_kind() {
+        let doc = parse(
+            "```math:formula.tex\nx^2\n```\n\n```mermaid:diagram.mmd\nflowchart TD\nA --> B\n```\n",
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|block| matches!(&block.kind, BlockKind::MathBlock { tex } if tex == "x^2\n")),
+            "math fence with a filename was not a MathBlock: {:?}",
+            doc.blocks
+        );
+        assert!(
+            doc.blocks.iter().any(
+                |block| matches!(&block.kind, BlockKind::Mermaid { source } if source.contains("flowchart TD"))
+            ),
+            "mermaid fence with a filename was not a Mermaid block: {:?}",
+            doc.blocks
+        );
     }
 
     #[test]

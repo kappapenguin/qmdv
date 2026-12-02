@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Neutral GitHub-like chrome (dark), overriding values/colors.xml. -->
+    <color name="qmdv_surface">#0D1117</color>
+    <color name="qmdv_surface_alt">#161B22</color>
+    <color name="qmdv_border">#30363D</color>
+    <color name="qmdv_text">#E6EDF3</color>
+    <color name="qmdv_muted">#9198A1</color>
+    <color name="qmdv_accent">#4493F8</color>
+</resources>

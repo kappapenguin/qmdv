@@ -1,6 +1,8 @@
 /target
 **/*.rs.bk
 TEMP.md
+# Local test/build logs
+*.log
 
 # Android build outputs and generated native libraries (never committed).
 android/.gradle/
@@ -15,3 +17,6 @@ android/.idea/
 # Allow the prebuilt downloads in dist/ (see README).
 !dist/*.apk
 !dist/*.exe
+
+# Local UI screenshots
+/shots/

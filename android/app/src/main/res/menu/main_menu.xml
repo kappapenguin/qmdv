@@ -2,29 +2,37 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
+    <!-- The four primary toolbar actions (Lucide line icons). -->
     <item
         android:id="@+id/action_open_file"
-        android:icon="@drawable/ic_action_add"
+        android:icon="@drawable/ic_lucide_file_text"
         android:title="ファイルを開く"
-        app:showAsAction="ifRoom" />
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/action_open_folder"
+        android:icon="@drawable/ic_lucide_folder_open"
+        android:title="フォルダを開く（ツリー）"
+        app:showAsAction="always" />
 
     <item
         android:id="@+id/action_search"
-        android:icon="@drawable/ic_action_search"
+        android:icon="@drawable/ic_lucide_search"
         android:title="検索"
-        app:showAsAction="ifRoom" />
+        app:showAsAction="always" />
 
     <item
         android:id="@+id/action_theme"
-        android:icon="@drawable/ic_action_theme"
+        android:icon="@drawable/ic_lucide_sun_moon"
         android:title="テーマ切替"
-        app:showAsAction="ifRoom" />
+        app:showAsAction="always" />
 
+    <!-- Kept in the overflow menu. -->
     <item
         android:id="@+id/action_reload"
-        android:icon="@drawable/ic_action_refresh"
+        android:icon="@drawable/ic_lucide_refresh_cw"
         android:title="再読み込み"
-        app:showAsAction="ifRoom" />
+        app:showAsAction="never" />
 
     <item
         android:id="@+id/action_theme_system"
@@ -44,11 +52,6 @@
     <item
         android:id="@+id/action_close_tab"
         android:title="タブを閉じる"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/action_open_folder"
-        android:title="フォルダを開く（ツリー）"
         app:showAsAction="never" />
 
     <item

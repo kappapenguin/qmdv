@@ -12,12 +12,14 @@ pub mod code;
 pub mod context_menu;
 mod draw;
 mod fonts;
+pub mod icons;
 pub mod image_cache;
 mod layout;
 pub mod math;
 pub mod media;
 pub mod mermaid;
 pub mod overlay;
+pub mod recent_view;
 pub mod scrollbar;
 pub mod searchbar;
 pub mod selection;
@@ -26,6 +28,7 @@ pub mod sidebar;
 pub mod tabs;
 mod theme;
 pub mod toolbar;
+pub mod tooltip;
 mod ui;
 
 pub use crate::code::{CodeView, TAB_WIDTH};
@@ -35,8 +38,8 @@ pub use crate::image_cache::{
     DecodedImage, ImageCache, ImageKey, MathKey, MediaKey, MermaidKey, DEFAULT_IMAGE_CACHE_BYTES,
 };
 pub use crate::layout::{
-    content_height, layout_lines, table_column_widths, CodeBlockStyles, Decoration, Fragment,
-    Glyph, HeightCache, ImagePlacement, ImageState, LayoutKey, LeftBar, Line, Marker,
+    content_height, layout_lines, table_column_widths, CodeBlockStyles, CodeCopy, Decoration,
+    Fragment, Glyph, HeightCache, ImagePlacement, ImageState, LayoutKey, LeftBar, Line, Marker,
     MathPlacement, TextStyle,
 };
 pub use crate::math::{
@@ -54,6 +57,14 @@ pub use crate::mermaid::{
 };
 pub use crate::selection::{CurrentMatch, Highlights, Selection, TextPos};
 pub use crate::theme::{Color, Theme};
+
+/// Upper bound on the document height laid out for a full-range copy.
+///
+/// Copying a selection that spans several screens needs every line, but the
+/// viewer must stay virtualized. Above this bound the app falls back to the
+/// visible snapshot (a deliberate memory/time guard).
+pub const MAX_FULL_COPY_HEIGHT: f32 = 120_000.0;
+pub use crate::tooltip::{Tooltip, TooltipStyle};
 
 use qmdv_core::doc::Document;
 use qmdv_core::lines::LineSource;
@@ -137,6 +148,21 @@ pub struct Renderer {
     math_requests: Vec<MathRequest>,
 }
 
+/// Replace a scroll-stable document selection with snapshot-local positions.
+fn resolve_highlights<'a>(highlights: &Highlights<'a>, lines: &[Line]) -> Highlights<'a> {
+    let Some(((anchor_x, anchor_y), (focus_x, focus_y))) = highlights.selection_doc else {
+        return highlights.clone();
+    };
+    let selection =
+        selection::resolve_doc_selection(lines, (anchor_x, anchor_y), (focus_x, focus_y));
+    Highlights {
+        selection,
+        query: highlights.query,
+        current: highlights.current.clone(),
+        selection_doc: None,
+    }
+}
+
 impl Renderer {
     pub fn new() -> Self {
         Self {
@@ -209,6 +235,28 @@ impl Renderer {
         })
     }
 
+    /// Code-block id whose "コピー" header target contains a device-space point.
+    ///
+    /// Only Markdown snapshots carry code-block headers (code tabs have a line
+    /// gutter and no header), so points in a code view always return `None`.
+    pub fn code_copy_at(&self, x: f32, y: f32) -> Option<usize> {
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot.gutter_right.is_some() {
+            return None;
+        }
+        let doc_x = x - snapshot.origin.0;
+        let doc_y = y - snapshot.origin.1 + snapshot.scroll_y;
+        snapshot.lines.iter().find_map(|line| {
+            let copy = line.code_copy?;
+            let rect = copy.rect;
+            (doc_x >= rect.x
+                && doc_x < rect.x + rect.width
+                && doc_y >= rect.y
+                && doc_y < rect.y + rect.height)
+                .then_some(copy.block)
+        })
+    }
+
     /// Drop cached layout so a newly-loaded document (or a new font database)
     /// starts fresh.
     pub fn reset(&mut self) {
@@ -267,6 +315,145 @@ impl Renderer {
         let doc_x = x - snapshot.origin.0;
         let doc_y = y - snapshot.origin.1 + snapshot.scroll_y;
         selection::hit_test(&snapshot.lines, doc_x, doc_y)
+    }
+
+    /// Scroll-stable document coordinates of a device-space point.
+    ///
+    /// Returns `None` for the line-number gutter of a code tab. The document
+    /// space is stable across scrolling, so selections stored in it can be
+    /// resolved again after the visible line range changes.
+    pub fn document_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let snapshot = self.snapshot.as_ref()?;
+        self.document_point_at_scroll(x, y, snapshot.scroll_y)
+    }
+
+    /// Like [`Renderer::document_point`] but for a scroll offset that has just
+    /// been applied (before the next frame re-lays out the document).
+    pub fn document_point_at_scroll(&self, x: f32, y: f32, scroll_y: f32) -> Option<(f32, f32)> {
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot.gutter_right.is_some_and(|right| x < right) {
+            return None;
+        }
+        Some((x - snapshot.origin.0, y - snapshot.origin.1 + scroll_y))
+    }
+
+    /// Like [`Renderer::document_point`] but clamps points in a code tab's
+    /// gutter to the start of the code text (drag selections keep updating).
+    pub fn document_point_clamped(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let snapshot = self.snapshot.as_ref()?;
+        self.document_point_clamped_at_scroll(x, y, snapshot.scroll_y)
+    }
+
+    /// Clamped document point for a scroll offset just applied.
+    pub fn document_point_clamped_at_scroll(
+        &self,
+        x: f32,
+        y: f32,
+        scroll_y: f32,
+    ) -> Option<(f32, f32)> {
+        let snapshot = self.snapshot.as_ref()?;
+        let x = snapshot.gutter_right.map_or(x, |right| x.max(right));
+        Some((x - snapshot.origin.0, y - snapshot.origin.1 + scroll_y))
+    }
+
+    /// Caret position at document-space `(x, y)` in the current snapshot.
+    pub fn position_at_document(&self, x: f32, y: f32) -> Option<TextPos> {
+        let snapshot = self.snapshot.as_ref()?;
+        selection::hit_test(&snapshot.lines, x, y)
+    }
+
+    /// Resolve a document-space selection against the current snapshot.
+    pub fn selection_at_document(
+        &self,
+        anchor: (f32, f32),
+        focus: (f32, f32),
+    ) -> Option<Selection> {
+        let snapshot = self.snapshot.as_ref()?;
+        selection::resolve_doc_selection(&snapshot.lines, anchor, focus)
+    }
+
+    /// Extract a document-space selection across the whole Markdown document.
+    ///
+    /// Lays out every line (bounded by [`MAX_FULL_COPY_HEIGHT`]) instead of only
+    /// the virtualized viewport, so a multi-screen drag copies all of it.
+    pub fn selection_text_full(
+        &mut self,
+        fonts: &mut Fonts,
+        doc: &Document,
+        width: f32,
+        theme: &Theme,
+        anchor: (f32, f32),
+        focus: (f32, f32),
+    ) -> Option<String> {
+        let total = self.total_height(doc, width, theme);
+        if !total.is_finite() || total > MAX_FULL_COPY_HEIGHT {
+            return None;
+        }
+        let mut cache = HeightCache::new();
+        let mut styles = CodeBlockStyles::default();
+        let output = layout::layout_with_heights(
+            fonts,
+            doc,
+            &mut cache,
+            &mut styles,
+            0.0..total.max(1.0),
+            width,
+            theme,
+            self.media.as_ref(),
+        );
+        let selection = selection::resolve_doc_selection(&output.lines, anchor, focus)?;
+        Some(selection::text_for(&output.lines, &selection))
+    }
+
+    /// Full-range copy for a code tab (line-number gutter excluded).
+    #[allow(clippy::too_many_arguments)]
+    pub fn selection_text_full_code(
+        &mut self,
+        fonts: &mut Fonts,
+        source: &LineSource,
+        width: f32,
+        theme: &Theme,
+        wrap: bool,
+        anchor: (f32, f32),
+        focus: (f32, f32),
+    ) -> Option<String> {
+        self.set_code_wrap(wrap);
+        let total = self.code_total_height(source, width, theme, wrap);
+        if !total.is_finite() || total > MAX_FULL_COPY_HEIGHT {
+            return None;
+        }
+        let output = code::layout_code(
+            fonts,
+            source,
+            None,
+            self.code_view,
+            &mut self.code_metrics,
+            0.0..total.max(1.0),
+            width,
+            theme,
+        );
+        let selection = selection::resolve_doc_selection(&output.lines, anchor, focus)?;
+        Some(selection::text_for(&output.lines, &selection))
+    }
+
+    /// Document-space caret point of a snapshot-local [`TextPos`].
+    pub fn caret_point_at(&self, pos: TextPos) -> Option<(f32, f32)> {
+        let snapshot = self.snapshot.as_ref()?;
+        selection::caret_point(&snapshot.lines, pos)
+    }
+
+    /// Word under a document-space point (double-click selection).
+    pub fn word_at_document(&self, x: f32, y: f32) -> Option<(TextPos, TextPos)> {
+        let snapshot = self.snapshot.as_ref()?;
+        let pos = selection::hit_test(&snapshot.lines, x, y)?;
+        selection::word_at(&snapshot.lines, pos)
+    }
+
+    /// Whole visual line under a document-space point (triple-click selection).
+    pub fn line_range_at_document(&self, x: f32, y: f32) -> Option<(TextPos, TextPos)> {
+        let snapshot = self.snapshot.as_ref()?;
+        let pos = selection::hit_test(&snapshot.lines, x, y)?;
+        selection::line_range(&snapshot.lines, pos.line)
     }
 
     /// Text covered by a selection in the most recent snapshot.
@@ -392,7 +579,8 @@ impl Renderer {
         if let Some(rect) = clip {
             view = view.with_clip(rect);
         }
-        draw(fonts, &output.lines, pixmap, theme, &view, highlights);
+        let resolved = resolve_highlights(highlights, &output.lines);
+        draw(fonts, &output.lines, pixmap, theme, &view, &resolved);
         self.snapshot = Some(LayoutSnapshot {
             lines: output.lines,
             origin,
@@ -474,7 +662,8 @@ impl Renderer {
             h_scroll,
             text_clip,
         );
-        draw(fonts, &output.lines, pixmap, theme, &view, highlights);
+        let resolved = resolve_highlights(highlights, &output.lines);
+        draw(fonts, &output.lines, pixmap, theme, &view, &resolved);
 
         self.snapshot = Some(LayoutSnapshot {
             lines: output.lines,
@@ -926,6 +1115,112 @@ mod tests {
     }
 
     #[test]
+    fn document_coordinates_keep_selection_stable_across_scroll() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("alpha beta gamma\n\nsecond paragraph\n\nthird\n");
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(600, 300).expect("pixmap");
+        let mut render = |renderer: &mut Renderer, scroll: f32, pixmap: &mut Pixmap| {
+            renderer.render(
+                &mut fonts,
+                Frame {
+                    doc: &doc,
+                    scroll_y: scroll,
+                    width: 600.0,
+                    height: 300.0,
+                    pixmap,
+                    theme: &theme,
+                },
+            );
+        };
+        render(&mut renderer, 0.0, &mut pixmap);
+        let snapshot = renderer.snapshot().expect("snapshot");
+        let line_index = snapshot
+            .lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text.contains("beta")))
+            .expect("text line");
+        let fragment = &snapshot.lines[line_index].fragments[0];
+        let beta = fragment.text.find("beta").expect("beta");
+        let start = TextPos {
+            line: line_index,
+            frag: 0,
+            byte: beta,
+        };
+        let end = TextPos {
+            line: line_index,
+            frag: 0,
+            byte: beta + 4,
+        };
+        let start_point = crate::selection::caret_point(&snapshot.lines, start).expect("caret");
+        let end_point = crate::selection::caret_point(&snapshot.lines, end).expect("caret end");
+        assert_eq!(renderer.selection_text(&Selection::new(start, end)), "beta");
+
+        // Word / line helpers used by double- and triple-click.
+        let (word_start, word_end) = renderer
+            .word_at_document(start_point.0, start_point.1)
+            .expect("word");
+        assert_eq!(
+            renderer.selection_text(&Selection::new(word_start, word_end)),
+            "beta"
+        );
+        let (line_start, line_end) = renderer
+            .line_range_at_document(start_point.0, start_point.1)
+            .expect("line");
+        assert_eq!(
+            renderer.selection_text(&Selection::new(line_start, line_end)),
+            "alpha beta gamma"
+        );
+
+        // Scrolling changes the snapshot line indices. The document-space
+        // points must still resolve to the same text.
+        render(&mut renderer, 20.0, &mut pixmap);
+        let start_again = renderer
+            .position_at_document(start_point.0, start_point.1)
+            .expect("start after scroll");
+        let end_again = renderer
+            .position_at_document(end_point.0, end_point.1)
+            .expect("end after scroll");
+        assert_eq!(
+            renderer.selection_text(&Selection::new(start_again, end_again)),
+            "beta",
+            "selection must survive scrolling"
+        );
+    }
+
+    #[test]
+    fn full_copy_includes_off_screen_lines() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let mut md = String::new();
+        for index in 0..200 {
+            md.push_str(&format!("line {index}\n\n"));
+        }
+        let doc = Document::parse(&md);
+        let mut renderer = Renderer::new();
+        let width = 600.0;
+        let total = renderer.total_height(&doc, width, &theme);
+        assert!(total > 300.0, "fixture must exceed one screen");
+        let text = renderer
+            .selection_text_full(
+                &mut fonts,
+                &doc,
+                width,
+                &theme,
+                (0.0, 0.0),
+                (width, total - 1.0),
+            )
+            .expect("full layout copy");
+        assert!(text.contains("line 0"), "missing first line");
+        assert!(text.contains("line 199"), "missing off-screen last line");
+    }
+
+    #[test]
     fn decoded_images_are_blitted_into_the_frame() {
         let Some(mut fonts) = fonts() else {
             return;
@@ -1039,6 +1334,7 @@ mod tests {
             selection: None,
             query: None,
             current: Some(current),
+            selection_doc: None,
         };
         renderer.render_in_marked(
             &mut fonts,

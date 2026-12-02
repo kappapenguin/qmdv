@@ -4,6 +4,11 @@
     <string name="drawer_open">ナビゲーションを開く</string>
     <string name="drawer_close">ナビゲーションを閉じる</string>
     <string name="search_hint">ドキュメント内を検索</string>
+    <string name="search_prev">前の一致</string>
+    <string name="search_next">次の一致</string>
+    <string name="search_close">検索を閉じる</string>
+    <string name="new_tab">新しいタブ</string>
+    <string name="tab_close">タブを閉じる</string>
     <string name="folder_mode">フォルダ</string>
     <string name="outline_mode">アウトライン</string>
 </resources>

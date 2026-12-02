@@ -25,8 +25,8 @@ Third-party software bundled with qmdv
 ===============================================================================
 
 qmdv embeds the following unmodified, version-pinned assets so that Markdown
-previews work completely offline. Both are distributed under the MIT License
-and remain under their original copyright.
+previews work completely offline. They remain under their original copyright
+and licenses.
 
 1. Mermaid
    - Version: 12.4.0 (see assets/mermaid/VERSION)
@@ -44,6 +44,29 @@ and remain under their original copyright.
    - Copyright (c) 2013-2024 Khan Academy and KaTeX contributors
    - License: MIT
    - The MIT License text above applies to this component as well.
+
+3. Lucide icons (lucide-static)
+   - Version: 1.85.0 (see assets/icons/VERSION)
+   - Files: assets/icons/*.svg
+   - Source: https://github.com/lucide-icons/lucide
+   - Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as
+     part of Feather (MIT). All other copyright (c) for Lucide are held by
+     Lucide Contributors 2022.
+   - License: ISC
+
+   ISC License text:
+
+   Permission to use, copy, modify, and/or distribute this software for any
+   purpose with or without fee is hereby granted, provided that the above
+   copyright notice and this permission notice appear in all copies.
+
+   THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+   WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+   MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+   SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+   WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
+   OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+   CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 The Rust dependencies of qmdv (for example `pulldown-cmark`, `cosmic-text`,
 `tiny-skia`, `syntect`, `resvg`, `image`, `winit`, `softbuffer`, `wry`, and

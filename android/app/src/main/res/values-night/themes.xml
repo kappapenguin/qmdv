@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Night resources replace the whole style, so it is repeated here. -->
+    <style name="Theme.Qmdv" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/qmdv_surface</item>
+        <item name="colorPrimaryDark">@color/qmdv_surface</item>
+        <item name="colorAccent">@color/qmdv_accent</item>
+        <item name="android:colorBackground">@color/qmdv_surface</item>
+        <item name="android:windowBackground">@color/qmdv_surface</item>
+        <!-- The surface is dark, so the status/navigation bars need light icons. -->
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

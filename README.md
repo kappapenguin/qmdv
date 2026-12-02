@@ -15,10 +15,10 @@ Mermaid も数式も完全オフラインで動作します。
 > A fast, lightweight, read-only Markdown viewer written in Rust.
 > GitHub-flavored rendering, Mermaid and LaTeX support — fully offline.
 
-> [!WARNING]
-> **個人用に AI に作成させたプロジェクトです。内容は十分に検証されていません。**
-> 動作・安全性・ライセンスの適合性などを保証するものではありません。利用は自己責任でお願いします。
-> 不具合を見つけた場合は、フォークして修正するか Issue で報告してください。
+> [!IMPORTANT]
+> **これは個人プロジェクトです。** 作者は必要なときにのみ手を入れ、PR・Issue への返信やサポートは行いません。
+> 内容は十分に検証されていないため、利用は自己責任でお願いします。
+> MIT ライセンスの下、フォーク・改変・再配布は自由です。
 
 ---
 
@@ -30,20 +30,40 @@ Mermaid も数式も完全オフラインで動作します。
 - 📐 **KaTeX 0.19.1 同梱** — 数式を本家品質で完全オフライン描画
 - 🧜 **mermaid.js 12.4.0 同梱** — flowchart / sequence / state / class / ER / pie / gantt などを本家品質で描画
 - 💻 **コード閲覧** — 行番号・遅延ハイライト・折り返し・横スクロール・巨大ファイル仮想化
-- 🎨 **汎用カラーリング** — 未知の拡張子や言語でも文字列・コメント・数値・キーワードを色分け（バイナリ以外は表示）
 - 🗂 **マルチウィンドウ / タブ / ディレクトリツリー / 目次 / 検索 / テーマ / ズーム**
-- 🖱 **GUI で完結する操作** — ツールバー・ドロワー・スクロールバー・右クリックメニュー・設定パネル
-- 🖱 **中クリックで自動スクロール**（ブラウザ風）
-- 🇯🇵 **日本語優先のフォント選択**（中国語専用フォントを除外し、Yu Gothic UI / Meiryo / Noto Sans CJK JP を優先）
+- 🖱 **GUI で完結** — 4 ボタンのツールバー、ツリー横の開閉ボタン、検索の前/次ボタン、ツールチップ
+- 🇯🇵 **日本語優先のフォント選択**（Yu Gothic UI / Meiryo / Noto Sans CJK JP を優先）
 - 🔒 **完全ローカル** — ネットワークアクセスなし。危険なリンク・URI は拒否
 
 ---
 
 ## Install
 
-### Windows
+### Windows（ビルド済み）
 
-前提: Rust stable 1.80+、WebView2 ランタイム（Windows 11 は標準搭載）。
+[`dist/qmdv.exe`](dist/qmdv.exe) をダウンロードし、任意のフォルダに置いて実行するだけです。**インストーラは不要**です。
+
+- コード署名はありません。SmartScreen の警告が出た場合は「詳細情報」→「実行」を選んでください。
+- Mermaid / KaTeX の描画には WebView2 ランタイムを使用します（Windows 11 は標準搭載）。無い場合も Pure Rust 実装へフォールバックして起動・閲覧できます。
+- 設定は `%APPDATA%\qmdv\settings.json` に保存されます（exe と同じフォルダには書き込みません）。
+
+PATH に追加する場合（PowerShell・現在のユーザー）:
+
+```powershell
+$dest = "$env:LOCALAPPDATA\Programs\qmdv"
+New-Item -ItemType Directory -Force $dest | Out-Null
+Copy-Item .\qmdv.exe $dest
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+[Environment]::SetEnvironmentVariable("Path", "$userPath;$dest", "User")
+```
+
+ターミナルを開き直すと `qmdv README.md` で起動できます。
+
+`.md` を qmdv で開くようにする場合は、任意で関連付けを変更します（エクスプローラで `.md` を右クリック →「プログラムから開く」→「別のプログラムを選択」→ `qmdv.exe`）。
+
+### Windows（ソースから）
+
+Rust 1.80+ が必要です。
 
 ```powershell
 git clone https://github.com/kappapenguin/qmdv.git
@@ -52,14 +72,26 @@ cargo build --release -p qmdv-app
 .\target\release\qmdv.exe
 ```
 
-- **インストーラは不要**です。`qmdv.exe` 単体（約 12MB）を任意のフォルダに置いて実行できます。
-- Mermaid / KaTeX の描画には WebView2 ランタイムが必要です（Windows 11 は標準搭載）。無い場合でも Pure Rust 実装へフォールバックして起動・閲覧できます。
-- 設定は `%APPDATA%\qmdv\settings.json` に保存されます（**exe と同じフォルダには何も書き込みません**）。
-- ターミナルを占有せずに起動します（エクスプローラから起動しても黒いコンソール窓は出ません）。
+`cargo install` で PATH の通った場所に入れることもできます（任意）:
+
+```powershell
+cargo install --path crates/qmdv-app
+qmdv --version
+```
+
+通常は `%USERPROFILE%\.cargo\bin` にインストールされます（rustup 導入済みなら PATH も設定済み）。
 
 ### Android
 
-前提: JDK 17 / Android SDK 35 / NDK / `cargo-ndk` / Rust targets（`aarch64-linux-android`）。
+ビルド済み APK（arm64-v8a・debug 署名）:
+
+```powershell
+adb install -r dist\qmdv-android-0.1.0-debug.apk
+```
+
+端末側で「提供元不明のアプリ」のインストールを許可してください。
+
+ソースからビルドする場合の前提: JDK 17 / Android SDK 35 / NDK / `cargo-ndk` / Rust target `aarch64-linux-android`。
 
 ```powershell
 .\android\build-android.ps1
@@ -71,47 +103,61 @@ cargo build --release -p qmdv-app
 ## Usage
 
 ```powershell
-qmdv                      # カレントディレクトリをツリーに載せて起動（ウェルカム画面）
+qmdv                      # 引数なし（起動モードに従う。既定は「最近のアクセス」）
 qmdv README.md            # ファイルを開く
-qmdv docs                 # ディレクトリをツリーに載せて起動（README.md があれば開く）
+qmdv docs                 # フォルダをツリーに表示（README.md があれば開く）
 qmdv a.md b.md            # 複数ファイルをタブで開く
+qmdv .                    # カレントディレクトリをツリーに表示
 qmdv --bench-startup README.md   # 起動時間と RAM を計測して終了
 qmdv --help / --version   # 使い方 / バージョンを表示
 ```
-
-起動後は GUI から、ファイル・フォルダのオープン、新規タブ/ウィンドウ、検索、テーマ、ズーム、
-ドロワー（ファイル/目次）、設定などをすべて操作できます。
 
 ### GUI 操作
 
 | 場所 | 操作 |
 | --- | --- |
-| ツールバー | ファイル/フォルダを開く、新規タブ、新規ウィンドウ、検索、テーマ、ズーム、折り返し、設定、ドロワー開閉 |
-| ドロワー上部 | 「ファイル」⇔「目次」タブ切替 |
-| ドロワー | ディレクトリツリー（遅延展開） / 見出しアウトライン（クリックでジャンプ） |
+| ツールバー | **ファイルを開く / フォルダを開く / ウィンドウ複製 / 設定** の 4 ボタン。ホバーで機能名とショートカットのツールチップを表示 |
+| サイドバー | フォルダ選択時のみ表示。「ファイル / 目次」ストリップ右端の閉じるボタンで閉じる。閉じているときはタブバー左端のボタンで開く |
+| サイドバー | ディレクトリツリー（遅延展開）と見出しアウトラインを切替。境界のスプリッタをドラッグして幅を変更（↔ カーソル） |
+| 検索バー | 前の一致 / 次の一致 / 閉じる の GUI ボタンと一致数表示。`Enter` / `Shift+Enter`、`F3` / `Shift+F3` でも移動 |
+| コードブロック | ヘッダーにファイル名と言語を表示。アイコンのコピーボタンでコード全体をコピー |
+| 本文のテキスト | ドラッグで選択。`Shift+クリック`で最初の位置から拡張、ダブルクリックで単語、トリプルクリックで行を選択。上下端までドラッグすると自動スクロールして選択を継続 |
 | 本文右端 | ホバーで表示されるスクロールバー（クリックでジャンプ、ドラッグで移動） |
 | 本文/タブの右クリック | コピー / このタブ以外を閉じる / すべてのタブを閉じる |
-| 本文の中クリック | 自動スクロール開始（マウス位置で速度調整、クリック/`Esc`で停止） |
-| タブの中クリック | そのタブを閉じる |
-| タブ | クリックで切替、`×` で閉じる、ファイルのドラッグ＆ドロップでオープン |
+| 本文の中ボタン | **長押し＋移動**で自動スクロール（離すと停止）。短い中クリックは従来どおり自動スクロールのトグル。速度は設定の「中ボタン速度」で調整 |
+| タブ | クリックで切替、`×` で閉じる、中クリックで閉じる、ファイルのドラッグ＆ドロップでオープン |
 
-### キーボードショートカット（初期値・設定で変更可能）
+### 起動モード
+
+引数なしで起動したときの表示は `startup_mode` で決まります（ファイル / フォルダを引数で指定した場合はそちらが優先）。
+
+| モード | 動作 |
+| --- | --- |
+| `recent`（既定） | 「最近のアクセス」から最近開いたファイル・フォルダを選んで開く |
+| `empty` | 何も開かず、ユーザーが明示的にフォルダを開くまでツリーを表示しない |
+
+変更は設定パネル、または `settings.json` の `"startup_mode"` で行います。
+最近のアクセス履歴は `%APPDATA%\qmdv\recent.json`（Unix: `~/.config/qmdv/recent.json`）に保存され、削除するとリセットされます。
+
+### キーボードショートカット
+
+初期値です。設定パネルで変更できます。
 
 | キー | 動作 |
 | --- | --- |
 | `Ctrl+O` | ファイルを開く |
-| `Ctrl+Shift+K` | フォルダを開く |
+| `Ctrl+Shift+O` | フォルダを開く |
+| `Ctrl+N` | ウィンドウ複製 |
 | `Ctrl+T` / `Ctrl+W` | 新しいタブ / タブを閉じる |
-| `Ctrl+Shift+N` | 新しいウィンドウ |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 次のタブ / 前のタブ |
 | `Ctrl+1` … `Ctrl+9` | 番号指定でタブ切替 |
 | `Ctrl+F` | 文書内検索 |
 | `F3` / `Shift+F3` | 次 / 前の一致 |
 | `Ctrl+A` / `Ctrl+C` | 全選択 / コピー |
-| `Ctrl+Shift+P` | テーマ切替（ライト ⇔ ダーク。システム追従は解除） |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | ズームイン / アウト / リセット |
-| `Ctrl+B` | ドロワー開閉 |
-| `Ctrl+Shift+O` | ツリー ⇔ 目次 |
+| `Ctrl+B` | サイドバー（ドロワー）開閉 |
+| `Ctrl+Shift+B` | ツリー ⇔ 目次 |
+| `Alt+T` | テーマ切替（ライト ⇔ ダーク。システム追従は解除） |
 | `Alt+Z` | コードの折り返し切替 |
 | `Ctrl+,` | 設定パネル |
 | `Shift+ホイール` / `Shift+←→` | コードの横スクロール |
@@ -129,32 +175,22 @@ macOS では `Ctrl` の代わりに `Cmd` も受け付けます。
 
 ```json
 {
-  "theme": "dark",
-  "custom_theme": {
-    "base": "dark",
-    "colors": {
-      "background": "#101418",
-      "text": "#e6edf3",
-      "heading": "#ffffff",
-      "link": "#58a6ff",
-      "code_bg": "#161b22",
-      "sidebar_bg": "#0d1117",
-      "tab_bar_bg": "#0d1117"
-    }
-  },
+  "theme": "system",
+  "startup_mode": "recent",
   "scroll_lines": 3.0,
+  "autoscroll_speed": 2.0,
   "font_size": 16.0,
   "font_weight": 400,
   "shortcuts": {
     "open_file": "Ctrl+O",
-    "open_folder": "Ctrl+Shift+K",
+    "open_folder": "Ctrl+Shift+O",
     "new_tab": "Ctrl+T",
     "close_tab": "Ctrl+W",
-    "new_window": "Ctrl+Shift+N",
+    "new_window": "Ctrl+N",
     "search": "Ctrl+F",
-    "toggle_theme": "Ctrl+Shift+P",
+    "toggle_theme": "Alt+T",
     "toggle_sidebar": "Ctrl+B",
-    "toggle_outline": "Ctrl+Shift+O",
+    "toggle_outline": "Ctrl+Shift+B",
     "toggle_wrap": "Alt+Z",
     "settings": "Ctrl+,"
   }
@@ -164,29 +200,17 @@ macOS では `Ctrl` の代わりに `Cmd` も受け付けます。
 | キー | 既定値 | 説明 |
 | --- | --- | --- |
 | `theme` | `"system"` | `system` / `light` / `dark` / `custom` |
+| `startup_mode` | `"recent"` | `recent`（最近のアクセス）/ `empty`（空で起動） |
 | `scroll_lines` | `3.0` | ホイール 1 ノッチあたりの行数（0.5〜15.0） |
+| `autoscroll_speed` | `2.0` | 中ボタンオートスクロールの速度倍率（0.5〜4.0） |
 | `font_size` | `16.0` | 基準文字サイズ px（10.0〜32.0） |
-| `font_weight` | `400` | 本文の太さ 100〜900 |
+| `font_weight` | `400` | 本文の太さ（100〜900） |
 | `shortcuts` | 上記 | コマンド ID → キー割当 |
+| `custom_theme` | — | `base`（`light` / `dark`）と `colors`（`#RRGGBB`）で配色を上書き |
 
-`settings.json` を外部エディタで編集して保存すると自動で再読み込みされます。
-設定パネルの「ショートカット」欄では、コマンドをクリックして次のキーを押すだけで再割当できます（`Esc` でキャンセル）。
+`settings.json` を外部エディタで編集して保存すると自動で再読み込みされます。設定パネルの「ショートカット」欄では、コマンドをクリックして次のキーを押すだけで再割当できます（`Esc` でキャンセル）。重複した割当は警告を表示し、新しい割当を優先します。
 
-### ダウンロード（ビルド済みバイナリ）
-
-リポジトリ内の `dist/` にビルド済みバイナリを同梱しています（ビルド不要で実行できます）。
-
-- **Windows**: [`dist/qmdv.exe`](dist/qmdv.exe) — 単体で実行可能（インストーラ不要）
-- **Android**: [`dist/qmdv-android-0.1.0-debug.apk`](dist/qmdv-android-0.1.0-debug.apk) — 端末に転送してインストール（提供元不明アプリの許可が必要）
-
-> バイナリはコード署名されていません。Windows の SmartScreen 警告が出る場合は「詳細情報」→「実行」を選択してください。
-> 内容は各ビルド時点のスナップショットです。最新のソースから自分でビルドすることもできます（上記手順）。
-重複した割当は警告を表示し、新しい割当を優先します（元のコマンドは未設定になります）。
-
-カスタムテーマの色は `#RRGGBB`（または `#RRGGBBAA`）形式で指定し、`base`（`light` / `dark`）にない色は基底テーマから継承されます。
-
-Android 版は軽量設定として、テーマ（システム / ライト / ダーク）と文字サイズ（WebView の text zoom）を
-`SharedPreferences` に保存します（メニューの「文字を大きく / 小さく」「システムテーマに戻す」）。
+Android 版は軽量設定として、テーマ（システム / ライト / ダーク）と文字サイズを `SharedPreferences` に保存します。
 
 ---
 
@@ -196,12 +220,12 @@ Windows 11 / Ryzen 環境での実測例（`--bench-startup`、リリースビ�
 
 | 対象 | 起動（テキスト初回描画） | RAM |
 | --- | --- | --- |
-| 通常の Markdown | 約 47〜82 ms | 約 27 MB |
+| 通常の Markdown | 約 32〜82 ms | 約 28 MB |
 | 数式入り Markdown | 約 48〜54 ms | 約 26 MB |
 | Mermaid 入り Markdown | 約 51〜58 ms | 約 27 MB |
 | ハイライト/WebView 利用時（親プロセス） | — | 約 35〜40 MB |
 
-リリースバイナリは約 **12 MB**（Mermaid 12.4.0 と KaTeX 0.19.1 のアセットを含む）。
+リリースバイナリは約 **12.7 MiB**（Mermaid 12.4.0 と KaTeX 0.19.1 のアセットを含む）。
 
 ---
 
@@ -218,10 +242,9 @@ crates/
 └── qmdv-app/         # デスクトップ本体（winit + softbuffer + wry）
 ```
 
-- Mermaid と KaTeX は**バージョン固定で同梱**し（`assets/`）、OS の WebView（WebView2 / WKWebView / WebKitGTK）で
-  SVG・PNG に描画してから既存のレンダラーで表示します。CDN・ネットワークには一切アクセスしません。
+- Mermaid と KaTeX は**バージョン固定で同梱**し（`assets/`）、OS の WebView（WebView2 / WKWebView / WebKitGTK）で SVG・PNG に描画してから既存のレンダラーで表示します。CDN・ネットワークには一切アクセスしません。
 - 画像・数式・Mermaid のキャッシュは共通の **10MB LRU**。
-- 設定・開発メモなど詳細仕様は [`idea.md`](idea.md) を参照してください。
+- 詳細な仕様は [`idea.md`](idea.md) を参照してください。
 
 ---
 
@@ -231,7 +254,7 @@ crates/
 | --- | --- |
 | Windows 10/11 | ✅ 実機検証済み |
 | Android 8.0+ (API 26+) | ✅ APK ビルド検証済み（実機はお使いの端末で確認してください） |
-| macOS / Linux | 🧩 OS 非依存コアにより対応可能（未検証・コミュニティ歓迎） |
+| macOS / Linux | 🧩 OS 非依存コアにより対応可能（未検証・サポート対象外） |
 
 ---
 
@@ -239,27 +262,18 @@ crates/
 
 MIT License. See [LICENSE](LICENSE).
 
-Bundled third-party assets:
+一式に同梱している第三者アセット:
 
 - [Mermaid](https://github.com/mermaid-js/mermaid) 12.4.0 — MIT
 - [KaTeX](https://katex.org/) 0.19.1 — MIT
+- [Lucide](https://lucide.dev/)（lucide-static）1.85.0 — ISC（`assets/icons/` の SVG）
 
 ---
 
-## Contributing
+## 方針 / Policy
 
-コミュニティからの改善は **フォークベース**でお願いします。
+本プロジェクトは個人利用のために作成したもので、作者は PR・Issue の返信、トリアージ、修正対応を行いません。
 
-1. このリポジトリを Fork する
-2. 自分の Fork でブランチを作成して変更する
-3. 変更内容を自分の Fork に Push する
-4. 元リポジトリへ Pull Request を送る（または Fork をそのまま公開して共有する）
-
-このリポジトリへの直接 Push 権限は付与しない方針です。Issue での不具合報告・提案も歓迎します。
-ビルド・テスト手順は [`idea.md`](idea.md) と本 README を参照してください。
-
-```powershell
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-```
+- 不具合や改善は、自分のフォークで自由に修正してください。
+- MIT ライセンスの条件に従い、フォークの公開・再配布も自由です。
+- サポート、互換性、安全性は保証しません。利用は自己責任でお願いします。

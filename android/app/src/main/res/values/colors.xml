@@ -3,4 +3,12 @@
     <color name="qmdv_blue">#0969DA</color>
     <color name="qmdv_blue_dark">#0757B3</color>
     <color name="qmdv_tab_active">#04377A</color>
+
+    <!-- Neutral GitHub-like chrome (light). values-night/colors.xml overrides. -->
+    <color name="qmdv_surface">#FFFFFF</color>
+    <color name="qmdv_surface_alt">#F6F8FA</color>
+    <color name="qmdv_border">#D0D7DE</color>
+    <color name="qmdv_text">#1F2328</color>
+    <color name="qmdv_muted">#59636E</color>
+    <color name="qmdv_accent">#0969DA</color>
 </resources>

@@ -113,9 +113,32 @@ pub struct TabBarLayout {
 impl TabBarLayout {
     /// Lay out tabs left-to-right, clipping at `available_width`.
     pub fn compute(items: &[TabBarItem], available_width: f32, style: TabBarStyle) -> Self {
-        let available_width = available_width.max(0.0);
+        Self::compute_with_inset(items, available_width, style, 0.0)
+    }
+
+    /// Like [`TabBarLayout::compute`], but leaves `left_inset` logical pixels
+    /// free at the left edge (e.g. for a sidebar-open button).
+    ///
+    /// Tabs start at `left_inset`; clipping and the visible width still
+    /// respect `available_width`.
+    pub fn compute_with_inset(
+        items: &[TabBarItem],
+        available_width: f32,
+        style: TabBarStyle,
+        left_inset: f32,
+    ) -> Self {
+        let available_width = if available_width.is_finite() {
+            available_width.max(0.0)
+        } else {
+            0.0
+        };
+        let left_inset = if left_inset.is_finite() {
+            left_inset.max(0.0)
+        } else {
+            0.0
+        };
         let mut tabs = Vec::new();
-        let mut x = 0.0;
+        let mut x = left_inset;
         for (index, item) in items.iter().enumerate() {
             if x >= available_width {
                 break;
@@ -440,6 +463,26 @@ mod tests {
         }
         // The visible strip still resolves to a tab, not the background.
         assert!(!matches!(layout.hit_test(149.0, 10.0), TabHit::Background));
+    }
+
+    #[test]
+    fn tabs_can_start_after_a_left_inset() {
+        let items = items(&["a.md", "b.md", "c.md"]);
+        let style = TabBarStyle::default();
+        let inset = 34.0;
+        let layout = TabBarLayout::compute_with_inset(&items, 260.0, style, inset);
+        assert!(!layout.tabs.is_empty());
+        assert!((layout.tabs[0].rect.x - inset).abs() < 0.001);
+        for tab in &layout.tabs {
+            assert!(tab.rect.x >= inset - 0.001);
+            assert!(tab.rect.x + tab.visible_width <= 260.0 + 0.01);
+        }
+        // `compute` keeps the old zero-inset behaviour.
+        let plain = TabBarLayout::compute(&items, 260.0, style);
+        assert_eq!(plain.tabs[0].rect.x, 0.0);
+        // An inset wider than the available width lays out nothing.
+        let none = TabBarLayout::compute_with_inset(&items, 20.0, style, 50.0);
+        assert!(none.tabs.is_empty());
     }
 
     #[test]

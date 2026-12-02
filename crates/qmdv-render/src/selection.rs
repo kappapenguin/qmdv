@@ -76,6 +76,12 @@ pub struct Highlights<'a> {
     pub query: Option<&'a SearchQuery>,
     /// The match the search cursor is on, drawn with a stronger color.
     pub current: Option<CurrentMatch<'a>>,
+    /// Scroll-stable selection in document coordinates (anchor, focus).
+    ///
+    /// The renderer resolves this against the lines laid out for the current
+    /// frame, so a selection survives scrolling, re-layout and virtualisation.
+    /// When present it takes precedence over [`Highlights::selection`].
+    pub selection_doc: Option<((f32, f32), (f32, f32))>,
 }
 
 /// Index of the line under document-space `(x, y)`.
@@ -301,6 +307,211 @@ pub fn text_for(lines: &[Line], selection: &Selection) -> String {
     out
 }
 
+/// Document-space caret position (`x`, line centre `y`) of a [`TextPos`].
+pub fn caret_point(lines: &[Line], pos: TextPos) -> Option<(f32, f32)> {
+    let line = lines.get(pos.line)?;
+    let y = line.y + line.height * 0.5;
+    let Some(fragment) = line.fragments.get(pos.frag) else {
+        return Some((line.x, y));
+    };
+    let Some(first) = fragment.glyphs.first() else {
+        return Some((line.x, y));
+    };
+    let mut x = first.x as f32;
+    for glyph in &fragment.glyphs {
+        if pos.byte <= glyph.byte || pos.byte < glyph.byte_end {
+            x = glyph.x as f32;
+            break;
+        }
+        x = glyph.x as f32 + glyph.w.max(1.0);
+    }
+    Some((x, y))
+}
+
+/// Character class used for double-click word selection.
+fn char_class(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' {
+        1
+    } else if c.is_whitespace() {
+        2
+    } else {
+        3
+    }
+}
+
+/// Expand `byte` to the surrounding word (or whitespace / punctuation run).
+///
+/// CJK characters are `is_alphanumeric`, so a run of Japanese/Chinese text is
+/// selected as one word, matching common browser behaviour.
+pub fn word_bounds(text: &str, byte: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    let (probe_start, ch) = if byte < text.len() {
+        match text[byte..].chars().next() {
+            Some(ch) => (byte, ch),
+            None => return (0, 0),
+        }
+    } else {
+        match text.char_indices().next_back() {
+            Some((index, ch)) => (index, ch),
+            None => return (0, 0),
+        }
+    };
+    let class = char_class(ch);
+    let mut start = probe_start;
+    for (index, c) in text[..probe_start].char_indices().rev() {
+        if char_class(c) == class {
+            start = index;
+        } else {
+            break;
+        }
+    }
+    let mut end = probe_start + ch.len_utf8();
+    while end < text.len() {
+        let Some(c) = text[end..].chars().next() else {
+            break;
+        };
+        if char_class(c) != class {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    (start, end)
+}
+
+/// Word (or whitespace / punctuation run) under a caret position.
+pub fn word_at(lines: &[Line], pos: TextPos) -> Option<(TextPos, TextPos)> {
+    let fragment = lines.get(pos.line)?.fragments.get(pos.frag)?;
+    let (start, end) = word_bounds(&fragment.text, pos.byte);
+    if start == end {
+        return None;
+    }
+    Some((
+        TextPos {
+            line: pos.line,
+            frag: pos.frag,
+            byte: start,
+        },
+        TextPos {
+            line: pos.line,
+            frag: pos.frag,
+            byte: end,
+        },
+    ))
+}
+
+/// Whole visual line under a click (triple-click selection).
+pub fn line_range(lines: &[Line], line_index: usize) -> Option<(TextPos, TextPos)> {
+    let line = lines.get(line_index)?;
+    let first = line
+        .fragments
+        .iter()
+        .position(|fragment| !fragment.text.is_empty())?;
+    let last = line
+        .fragments
+        .iter()
+        .rposition(|fragment| !fragment.text.is_empty())
+        .unwrap_or(first);
+    Some((
+        TextPos {
+            line: line_index,
+            frag: first,
+            byte: 0,
+        },
+        TextPos {
+            line: line_index,
+            frag: last,
+            byte: line.fragments[last].text.len(),
+        },
+    ))
+}
+
+/// Resolve a scroll-stable document selection against the visible lines.
+///
+/// The layout snapshot is virtualized, so one or both endpoints may be outside
+/// the visible slice. A fully off-screen selection returns `None` (no phantom
+/// highlight). A partially visible selection is clamped: an off-screen start
+/// becomes the first visible line start and an off-screen end becomes the last
+/// visible line end.
+pub fn resolve_doc_selection(
+    lines: &[Line],
+    anchor: (f32, f32),
+    focus: (f32, f32),
+) -> Option<Selection> {
+    let first = lines.first()?;
+    let last = lines.last()?;
+    let top = first.y;
+    let bottom = last.y + last.height;
+    let anchor_first = (anchor.1, anchor.0) <= (focus.1, focus.0);
+    let (start_point, end_point) = if anchor_first {
+        (anchor, focus)
+    } else {
+        (focus, anchor)
+    };
+    // Both endpoints above the viewport, or both below it.
+    if end_point.1 < top || start_point.1 >= bottom {
+        return None;
+    }
+    let start = if start_point.1 < top {
+        TextPos {
+            line: 0,
+            frag: 0,
+            byte: 0,
+        }
+    } else {
+        hit_test(lines, start_point.0, start_point.1)?
+    };
+    let end = if end_point.1 >= bottom {
+        let line = lines.len() - 1;
+        let frag = last.fragments.len().saturating_sub(1);
+        let byte = last
+            .fragments
+            .get(frag)
+            .map(|fragment| fragment.text.len())
+            .unwrap_or(0);
+        TextPos { line, frag, byte }
+    } else {
+        hit_test(lines, end_point.0, end_point.1)?
+    };
+    let ordered = Selection::new(start, end);
+    Some(if anchor_first {
+        ordered
+    } else {
+        Selection::new(end, start)
+    })
+}
+
+/// Continuous horizontal span of the selection on one line.
+///
+/// Drawing one rectangle per line (instead of one per glyph) avoids the thin
+/// seams / stray vertical lines that per-glyph fills produce at fractional
+/// glyph positions.
+pub fn selection_line_span(
+    line: &Line,
+    line_index: usize,
+    selection: &Selection,
+) -> Option<(f32, f32)> {
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    for (frag_index, fragment) in line.fragments.iter().enumerate() {
+        let Some((from, to)) = selection_span(fragment, line_index, frag_index, selection) else {
+            continue;
+        };
+        for glyph in &fragment.glyphs {
+            if glyph.byte < to && glyph.byte_end > from {
+                left = left.min(glyph.x as f32);
+                right = right.max((glyph.x as f32 + glyph.w).ceil());
+            }
+        }
+    }
+    (right > left).then_some((left, right))
+}
+
 /// A selection covering every line of the snapshot.
 pub fn select_all(lines: &[Line]) -> Option<Selection> {
     lines.first()?;
@@ -449,6 +660,139 @@ mod tests {
     #[test]
     fn hit_test_outside_lines_returns_none() {
         assert!(hit_test(&[], 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn word_bounds_handles_words_cjk_and_whitespace() {
+        let text = "hello world 日本語 テスト";
+        let world = text.find("world").expect("world");
+        assert_eq!(word_bounds(text, world + 2), (world, world + 5));
+        let cjk = text.find("日本語").expect("cjk");
+        assert_eq!(word_bounds(text, cjk + 3), (cjk, cjk + "日本語".len()));
+        let space = text.find(' ').expect("space");
+        assert_eq!(word_bounds(text, space), (space, space + 1));
+        assert_eq!(word_bounds("", 0), (0, 0));
+        // A byte in the middle of a multi-byte character snaps back to it.
+        assert_eq!(word_bounds(text, cjk + 1), (cjk, cjk + "日本語".len()));
+    }
+
+    #[test]
+    fn word_at_and_caret_point_map_a_double_click() {
+        let Some((_fonts, lines)) = lines_for("hello world\n") else {
+            return;
+        };
+        let line_index = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text.contains("world")))
+            .expect("line");
+        let fragment = &lines[line_index].fragments[0];
+        let world = fragment.text.find("world").expect("world");
+        let glyph = fragment
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.byte == world)
+            .expect("glyph");
+        let pos = hit_test(
+            &lines,
+            glyph.x as f32 + glyph.w * 0.5,
+            lines[line_index].y + 2.0,
+        )
+        .expect("hit");
+        let (start, end) = word_at(&lines, pos).expect("word");
+        assert_eq!(
+            text_for(&lines, &Selection::new(start, end)),
+            "world",
+            "double-click word selection"
+        );
+        let (left, _) = caret_point(&lines, start).expect("caret start");
+        let (right, _) = caret_point(&lines, end).expect("caret end");
+        assert!(right > left, "caret points must span the word");
+    }
+
+    #[test]
+    fn line_range_selects_every_fragment_on_the_line() {
+        let Some((_fonts, lines)) = lines_for("**bold** and normal\n") else {
+            return;
+        };
+        let line_index = lines
+            .iter()
+            .position(|line| !line.fragments.is_empty())
+            .expect("line");
+        let (start, end) = line_range(&lines, line_index).expect("line range");
+        assert_eq!(
+            text_for(&lines, &Selection::new(start, end)),
+            "bold and normal"
+        );
+    }
+
+    #[test]
+    fn resolve_doc_selection_clamps_partial_and_drops_fully_offscreen() {
+        let Some((_fonts, lines)) = lines_for("first line\n\nsecond line\n\nthird line\n") else {
+            return;
+        };
+        let first = &lines[0];
+        let last = lines.last().expect("last line");
+        let top = first.y;
+        let bottom = last.y + last.height;
+        // Fully above / fully below: no phantom highlight.
+        assert!(resolve_doc_selection(&lines, (0.0, top - 10.0), (0.0, top - 5.0)).is_none());
+        assert!(resolve_doc_selection(&lines, (0.0, bottom + 5.0), (0.0, bottom + 10.0)).is_none());
+
+        // Only the start is above: clamp to the first visible line start.
+        let selection = resolve_doc_selection(
+            &lines,
+            (0.0, top - 10.0),
+            (1000.0, last.y + last.height * 0.5),
+        )
+        .expect("partially visible");
+        let text = text_for(&lines, &selection);
+        assert!(text.starts_with("first line"), "{text:?}");
+        assert!(text.contains("third line"), "{text:?}");
+
+        // Both endpoints visible: resolve to the exact word.
+        let word_line = lines
+            .iter()
+            .position(|line| line.fragments.iter().any(|f| f.text.contains("second")))
+            .expect("second line");
+        let fragment = &lines[word_line].fragments[0];
+        let second = fragment.text.find("second").expect("second");
+        let glyph = fragment
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.byte == second)
+            .expect("glyph");
+        let y = lines[word_line].y + 2.0;
+        let start = (glyph.x as f32, y);
+        let end = (glyph.x as f32 + 200.0, y);
+        let selection = resolve_doc_selection(&lines, start, end).expect("visible");
+        assert!(text_for(&lines, &selection).starts_with("second"));
+    }
+
+    #[test]
+    fn selection_line_span_is_one_continuous_interval() {
+        let Some((_fonts, lines)) = lines_for("hello **bold** world\n") else {
+            return;
+        };
+        let line_index = lines
+            .iter()
+            .position(|line| !line.fragments.is_empty())
+            .expect("line");
+        let last = lines[line_index].fragments.len() - 1;
+        let selection = Selection::new(
+            TextPos {
+                line: line_index,
+                frag: 0,
+                byte: 0,
+            },
+            TextPos {
+                line: line_index,
+                frag: last,
+                byte: lines[line_index].fragments[last].text.len(),
+            },
+        );
+        let (left, right) =
+            selection_line_span(&lines[line_index], line_index, &selection).expect("span");
+        assert!(right > left + 1.0);
     }
 
     #[test]

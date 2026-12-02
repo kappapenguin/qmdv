@@ -7,9 +7,10 @@
 use tiny_skia::Pixmap;
 
 use crate::fonts::Fonts;
+use crate::icons::{draw_icon, Icon};
 use crate::image_cache::DecodedImage;
 use crate::layout::{Fragment, Glyph, ImagePlacement, Line};
-use crate::selection::{selection_span, Highlights};
+use crate::selection::{selection_line_span, Highlights};
 use crate::theme::{Color, Theme};
 
 /// A rectangle in device logical pixels.
@@ -204,6 +205,21 @@ fn draw_line(
         }
     }
 
+    // Icon-only copy button in a Markdown code-block header.
+    if let Some(copy) = line.code_copy {
+        let r = copy.rect;
+        let inset = (r.width.min(r.height) * 0.24).clamp(1.0, 8.0);
+        let size = (r.width.min(r.height) - inset * 2.0).max(1.0);
+        draw_icon(
+            pixmap,
+            Icon::Copy,
+            origin_x + r.x + inset,
+            top + (r.y - line.y) + inset,
+            size,
+            theme.link,
+        );
+    }
+
     // Block-level image (decoded pixels only; the placeholder is drawn by the
     // line decorations + caption fragments).
     if let Some(placement) = &line.image {
@@ -246,8 +262,31 @@ fn draw_highlights(
     clip: &Clip,
 ) {
     if let Some(selection) = highlights.selection {
-        for (frag_index, fragment) in line.fragments.iter().enumerate() {
-            if let Some((from, to)) = selection_span(fragment, line_index, frag_index, &selection) {
+        // One continuous rectangle per line: per-glyph fills leave thin seams
+        // (stray vertical lines) at fractional glyph positions.
+        if let Some((left, right)) = selection_line_span(line, line_index, &selection) {
+            fill_rect(
+                pixmap,
+                origin_x + left,
+                top,
+                (right - left).max(1.0),
+                line.height,
+                theme.selection_bg,
+                clip,
+            );
+        }
+    }
+
+    // Code-block header chrome (filename/language) is not part of the
+    // searchable source text; never paint search hits on it.
+    if line.code_copy.is_none() {
+        if let Some(query) = highlights.query.filter(|q| !q.is_empty()) {
+            // Match against the visual line's *concatenated* source text, then
+            // distribute the hit across the token fragments. Searching each
+            // fragment in isolation misses matches that span syntect tokens
+            // (`fn main` is two spans on one code row).
+            for (frag_index, from, to) in line_query_spans(line, query) {
+                let fragment = &line.fragments[frag_index];
                 fill_glyph_range(
                     pixmap,
                     fragment,
@@ -256,75 +295,55 @@ fn draw_highlights(
                     top,
                     origin_x,
                     line.height,
-                    theme.selection_bg,
+                    theme.search_highlight,
                     clip,
                 );
             }
         }
-    }
 
-    if let Some(query) = highlights.query.filter(|q| !q.is_empty()) {
-        // Match against the visual line's *concatenated* source text, then
-        // distribute the hit across the token fragments. Searching each
-        // fragment in isolation misses matches that span syntect tokens
-        // (`fn main` is two spans on one code row).
-        for (frag_index, from, to) in line_query_spans(line, query) {
-            let fragment = &line.fragments[frag_index];
-            fill_glyph_range(
-                pixmap,
-                fragment,
-                from,
-                to,
-                top,
-                origin_x,
-                line.height,
-                theme.search_highlight,
-                clip,
-            );
-        }
-    }
-
-    // The match the cursor is on gets a stronger color on top of the normal
-    // highlight. Layout lines know their top-level block, and code rows know
-    // their logical source row, so only the one line holding the match is
-    // considered (identical text on a different row stays normal-colored).
-    if let Some(current) = highlights
-        .current
-        .as_ref()
-        .filter(|c| c.block == line.block)
-    {
-        if let Some(row) = line.source_row {
-            if current.line_index != Some(row) {
-                return;
-            }
-        }
-        for fragment in &line.fragments {
-            let text = &fragment.text[fragment.byte_range.clone()];
-            if text.is_empty() {
-                continue;
-            }
-            let mut search = 0;
-            while let Some(offset) = current.line.get(search..).and_then(|rest| rest.find(text)) {
-                let base = search + offset;
-                if current.range.start >= base && current.range.end <= base + text.len() {
-                    fill_glyph_range(
-                        pixmap,
-                        fragment,
-                        current.range.start - base + fragment.byte_range.start,
-                        current.range.end - base + fragment.byte_range.start,
-                        top,
-                        origin_x,
-                        line.height,
-                        theme.search_highlight_current,
-                        clip,
-                    );
-                    break;
+        // The match the cursor is on gets a stronger color on top of the normal
+        // highlight. Layout lines know their top-level block, and code rows know
+        // their logical source row, so only the one line holding the match is
+        // considered (identical text on a different row stays normal-colored).
+        if let Some(current) = highlights
+            .current
+            .as_ref()
+            .filter(|c| c.block == line.block)
+        {
+            if let Some(row) = line.source_row {
+                if current.line_index != Some(row) {
+                    return;
                 }
-                let next = base + text.len().max(1);
-                if next <= search {
-                    break;
+            }
+            for fragment in &line.fragments {
+                let text = &fragment.text[fragment.byte_range.clone()];
+                if text.is_empty() {
+                    continue;
                 }
-                search = next;
+                let mut search = 0;
+                while let Some(offset) = current.line.get(search..).and_then(|rest| rest.find(text))
+                {
+                    let base = search + offset;
+                    if current.range.start >= base && current.range.end <= base + text.len() {
+                        fill_glyph_range(
+                            pixmap,
+                            fragment,
+                            current.range.start - base + fragment.byte_range.start,
+                            current.range.end - base + fragment.byte_range.start,
+                            top,
+                            origin_x,
+                            line.height,
+                            theme.search_highlight_current,
+                            clip,
+                        );
+                        break;
+                    }
+                    let next = base + text.len().max(1);
+                    if next <= search {
+                        break;
+                    }
+                    search = next;
+                }
             }
         }
     }
@@ -365,7 +384,11 @@ pub(crate) fn line_query_spans(
     spans
 }
 
-/// Fill one rectangle per glyph whose source bytes intersect `[from, to)`.
+/// Fill one continuous rectangle for the glyphs whose source bytes intersect
+/// `[from, to)`.
+///
+/// Per-glyph rectangles leave 1px seams at fractional positions (visible as
+/// stray vertical lines), so the matched span is merged into one rectangle.
 #[allow(clippy::too_many_arguments)]
 fn fill_glyph_range(
     pixmap: &mut Pixmap,
@@ -381,18 +404,24 @@ fn fill_glyph_range(
     if to <= from {
         return;
     }
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
     for glyph in &fragment.glyphs {
         if glyph.byte < to && glyph.byte_end > from {
-            fill_rect(
-                pixmap,
-                origin_x + glyph.x as f32,
-                top,
-                glyph.w.ceil().max(1.0),
-                height,
-                color,
-                clip,
-            );
+            left = left.min(glyph.x as f32);
+            right = right.max((glyph.x as f32 + glyph.w).ceil());
         }
+    }
+    if right > left {
+        fill_rect(
+            pixmap,
+            origin_x + left,
+            top,
+            (right - left).max(1.0),
+            height,
+            color,
+            clip,
+        );
     }
 }
 
@@ -775,6 +804,7 @@ mod tests {
             details: None,
             image: None,
             maths: Vec::new(),
+            code_copy: None,
         };
         let query = qmdv_core::search::SearchQuery::new("fn main");
         let spans = line_query_spans(&line, &query);

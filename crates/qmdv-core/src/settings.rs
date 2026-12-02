@@ -22,6 +22,11 @@ pub const SCROLL_LINES_MIN: f32 = 0.5;
 pub const SCROLL_LINES_MAX: f32 = 15.0;
 pub const SCROLL_LINES_DEFAULT: f32 = 3.0;
 
+/// Middle-click autoscroll speed multiplier (base gain is defined by the app).
+pub const AUTOSCROLL_SPEED_MIN: f32 = 0.5;
+pub const AUTOSCROLL_SPEED_MAX: f32 = 4.0;
+pub const AUTOSCROLL_SPEED_DEFAULT: f32 = 2.0;
+
 /// Minimum / maximum base font size in logical pixels.
 pub const FONT_SIZE_MIN: f32 = 10.0;
 pub const FONT_SIZE_MAX: f32 = 32.0;
@@ -55,6 +60,26 @@ impl ThemeMode {
             ThemeMode::Light => "light",
             ThemeMode::Dark => "dark",
             ThemeMode::Custom => "custom",
+        }
+    }
+}
+
+/// What the application opens on startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupMode {
+    /// Reopen the most recently viewed documents.
+    #[default]
+    Recent,
+    /// Start with an empty window.
+    Empty,
+}
+
+impl StartupMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartupMode::Recent => "recent",
+            StartupMode::Empty => "empty",
         }
     }
 }
@@ -99,8 +124,11 @@ impl Default for CustomTheme {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
+    pub startup_mode: StartupMode,
     pub custom_theme: CustomTheme,
     pub scroll_lines: f32,
+    /// Middle-click autoscroll speed multiplier (`0.5`..=`4.0`).
+    pub autoscroll_speed: f32,
     pub font_size: f32,
     pub font_weight: u16,
     /// Command id -> key spec (`"Ctrl+Shift+K"`, `"F3"`, ...).
@@ -114,8 +142,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            startup_mode: StartupMode::Recent,
             custom_theme: CustomTheme::default(),
             scroll_lines: SCROLL_LINES_DEFAULT,
+            autoscroll_speed: AUTOSCROLL_SPEED_DEFAULT,
             font_size: FONT_SIZE_DEFAULT,
             font_weight: FONT_WEIGHT_DEFAULT,
             shortcuts: default_shortcuts(),
@@ -143,7 +173,7 @@ pub const COMMANDS: [CommandInfo; 20] = [
     CommandInfo {
         id: "open_folder",
         label: "フォルダを開く",
-        default: "Ctrl+Shift+K",
+        default: "Ctrl+Shift+O",
     },
     CommandInfo {
         id: "new_tab",
@@ -157,8 +187,8 @@ pub const COMMANDS: [CommandInfo; 20] = [
     },
     CommandInfo {
         id: "new_window",
-        label: "新規ウィンドウ",
-        default: "Ctrl+Shift+N",
+        label: "ウィンドウ複製",
+        default: "Ctrl+N",
     },
     CommandInfo {
         id: "next_tab",
@@ -198,7 +228,7 @@ pub const COMMANDS: [CommandInfo; 20] = [
     CommandInfo {
         id: "toggle_theme",
         label: "テーマ切替",
-        default: "Ctrl+Shift+P",
+        default: "Alt+T",
     },
     CommandInfo {
         id: "zoom_in",
@@ -223,7 +253,7 @@ pub const COMMANDS: [CommandInfo; 20] = [
     CommandInfo {
         id: "toggle_outline",
         label: "ファイル / 目次切替",
-        default: "Ctrl+Shift+O",
+        default: "Ctrl+Shift+B",
     },
     CommandInfo {
         id: "toggle_wrap",
@@ -600,6 +630,12 @@ impl Settings {
             self.scroll_lines = defaults.scroll_lines;
         }
         self.scroll_lines = self.scroll_lines.clamp(SCROLL_LINES_MIN, SCROLL_LINES_MAX);
+        if !self.autoscroll_speed.is_finite() {
+            self.autoscroll_speed = defaults.autoscroll_speed;
+        }
+        self.autoscroll_speed = self
+            .autoscroll_speed
+            .clamp(AUTOSCROLL_SPEED_MIN, AUTOSCROLL_SPEED_MAX);
         if !self.font_size.is_finite() {
             self.font_size = defaults.font_size;
         }
@@ -814,6 +850,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.theme, ThemeMode::System);
         assert_eq!(settings.scroll_lines, 3.0);
+        assert_eq!(settings.autoscroll_speed, 2.0);
         assert_eq!(settings.font_size, 16.0);
         assert_eq!(settings.font_weight, 400);
         assert_eq!(settings.custom_theme.base, BaseTheme::Dark);
@@ -821,6 +858,48 @@ mod tests {
         assert_eq!(settings.shortcuts["open_file"], "Ctrl+O");
         assert_eq!(settings.shortcuts["settings"], "Ctrl+,");
         assert!(settings.shortcut_conflicts().is_empty());
+    }
+
+    #[test]
+    fn startup_mode_defaults_to_recent_and_has_stable_names() {
+        assert_eq!(Settings::default().startup_mode, StartupMode::Recent);
+        assert_eq!(StartupMode::Recent.as_str(), "recent");
+        assert_eq!(StartupMode::Empty.as_str(), "empty");
+    }
+
+    #[test]
+    fn startup_mode_round_trips_and_old_json_keeps_the_default() {
+        let path = temp_path("startup-mode");
+        let settings = Settings {
+            startup_mode: StartupMode::Empty,
+            ..Settings::default()
+        };
+        settings.save(&path).expect("save");
+        let (loaded, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded.startup_mode, StartupMode::Empty);
+        let _ = std::fs::remove_file(&path);
+
+        let legacy = temp_path("startup-legacy");
+        std::fs::write(&legacy, br#"{"font_size": 18.0}"#).unwrap();
+        let loaded = Settings::try_load(&legacy).expect("load");
+        assert_eq!(loaded.startup_mode, StartupMode::Recent);
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn default_shortcuts_match_the_new_table() {
+        let defaults = default_shortcuts();
+        assert_eq!(COMMANDS.len(), 20);
+        assert_eq!(defaults["open_file"], "Ctrl+O");
+        assert_eq!(defaults["open_folder"], "Ctrl+Shift+O");
+        assert_eq!(defaults["new_window"], "Ctrl+N");
+        assert_eq!(defaults["toggle_outline"], "Ctrl+Shift+B");
+        assert_eq!(defaults["toggle_theme"], "Alt+T");
+        assert_eq!(defaults["toggle_sidebar"], "Ctrl+B");
+        assert_eq!(defaults["settings"], "Ctrl+,");
+        assert_eq!(command_label("new_window"), "ウィンドウ複製");
+        assert!(Settings::default().shortcut_conflicts().is_empty());
     }
 
     #[test]
@@ -935,6 +1014,7 @@ mod tests {
     fn sanitize_clamps_and_drops_unknown_entries() {
         let mut settings = Settings {
             scroll_lines: 100.0,
+            autoscroll_speed: 100.0,
             font_size: 1.0,
             font_weight: 733,
             theme: ThemeMode::Custom,
@@ -960,6 +1040,7 @@ mod tests {
 
         let settings = settings.sanitized();
         assert_eq!(settings.scroll_lines, SCROLL_LINES_MAX);
+        assert_eq!(settings.autoscroll_speed, AUTOSCROLL_SPEED_MAX);
         assert_eq!(settings.font_size, FONT_SIZE_MIN);
         assert_eq!(settings.font_weight, 700);
         assert_eq!(settings.shortcuts["open_file"], "Ctrl+O");

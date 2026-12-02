@@ -9,43 +9,69 @@
         android:id="@+id/mainContent"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="?android:attr/colorBackground"
+        android:background="@color/qmdv_surface"
         android:orientation="vertical">
 
         <androidx.appcompat.widget.Toolbar
             android:id="@+id/toolbar"
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
-            android:background="?attr/colorPrimary"
-            android:theme="@style/ThemeOverlay.AppCompat.Dark.ActionBar"
-            app:popupTheme="@style/ThemeOverlay.AppCompat.Light" />
+            android:background="@color/qmdv_surface"
+            app:popupTheme="@style/ThemeOverlay.AppCompat.DayNight"
+            app:titleTextColor="@color/qmdv_text" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/qmdv_border" />
 
         <HorizontalScrollView
             android:id="@+id/tabScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="?attr/colorPrimary"
+            android:background="@color/qmdv_surface_alt"
+            android:elevation="0dp"
             android:scrollbars="none">
 
             <LinearLayout
                 android:id="@+id/tabBar"
                 android:layout_width="wrap_content"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp" />
+                android:paddingStart="6dp"
+                android:paddingTop="4dp"
+                android:paddingEnd="6dp"
+                android:paddingBottom="4dp" />
         </HorizontalScrollView>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/qmdv_border" />
+
+        <WebView
+            android:id="@+id/webView"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <View
+            android:id="@+id/searchDivider"
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/qmdv_border"
+            android:visibility="gone" />
 
         <LinearLayout
             android:id="@+id/searchBar"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:background="?android:attr/colorBackground"
+            android:layout_height="48dp"
+            android:background="@color/qmdv_surface"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingStart="8dp"
-            android:paddingEnd="4dp"
+            android:paddingEnd="8dp"
             android:visibility="gone">
 
             <EditText
@@ -53,64 +79,65 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:background="@null"
                 android:hint="@string/search_hint"
                 android:imeOptions="actionSearch"
                 android:inputType="text"
                 android:maxLines="1"
                 android:singleLine="true"
+                android:textColor="@color/qmdv_text"
+                android:textColorHint="@color/qmdv_muted"
                 android:textSize="14sp" />
 
             <TextView
                 android:id="@+id/searchCount"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:minWidth="52dp"
                 android:gravity="center"
+                android:minWidth="52dp"
                 android:text=""
+                android:textColor="@color/qmdv_muted"
                 android:textSize="12sp" />
 
-            <TextView
+            <ImageButton
                 android:id="@+id/searchPrev"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:clickable="true"
-                android:contentDescription="前の一致"
+                android:contentDescription="@string/search_prev"
                 android:focusable="true"
-                android:gravity="center"
-                android:text="▲"
-                android:textSize="14sp" />
+                android:padding="8dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_lucide_chevron_up"
+                android:tint="?attr/colorControlNormal" />
 
-            <TextView
+            <ImageButton
                 android:id="@+id/searchNext"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:clickable="true"
-                android:contentDescription="次の一致"
+                android:contentDescription="@string/search_next"
                 android:focusable="true"
-                android:gravity="center"
-                android:text="▼"
-                android:textSize="14sp" />
+                android:padding="8dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_lucide_chevron_down"
+                android:tint="?attr/colorControlNormal" />
 
-            <TextView
+            <ImageButton
                 android:id="@+id/searchClose"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:clickable="true"
-                android:contentDescription="検索を閉じる"
+                android:contentDescription="@string/search_close"
                 android:focusable="true"
-                android:gravity="center"
-                android:text="✕"
-                android:textSize="16sp" />
+                android:padding="8dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_lucide_x"
+                android:tint="?attr/colorControlNormal" />
         </LinearLayout>
-
-        <WebView
-            android:id="@+id/webView"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
 
     </LinearLayout>
 
@@ -119,39 +146,67 @@
         android:layout_width="300dp"
         android:layout_height="match_parent"
         android:layout_gravity="start"
-        android:background="?android:attr/colorBackground"
+        android:background="@color/qmdv_surface"
         android:clickable="true"
         android:elevation="8dp"
         android:focusable="true"
         android:orientation="vertical">
 
-        <TextView
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
             android:paddingStart="16dp"
-            android:paddingTop="20dp"
-            android:paddingEnd="16dp"
-            android:paddingBottom="4dp"
-            android:text="qmdv"
-            android:textSize="22sp"
-            android:textStyle="bold" />
+            android:paddingTop="12dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="8dp">
 
-        <TextView
-            android:id="@+id/drawerSubtitle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:paddingStart="16dp"
-            android:paddingEnd="16dp"
-            android:paddingBottom="12dp"
-            android:text="Quick Markdown Viewer"
-            android:textSize="12sp" />
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/drawerTitle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="qmdv"
+                    android:textColor="@color/qmdv_text"
+                    android:textSize="22sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/drawerSubtitle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Quick Markdown Viewer"
+                    android:textColor="@color/qmdv_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <ImageButton
+                android:id="@+id/drawerClose"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/drawer_close"
+                android:padding="8dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_lucide_panel_left_close"
+                android:tint="?attr/colorControlNormal" />
+        </LinearLayout>
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:layout_marginBottom="8dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/bg_segment_container"
             android:orientation="horizontal"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp">
+            android:padding="8dp">
 
             <Button
                 android:id="@+id/treeModeButton"
@@ -159,7 +214,16 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="@string/folder_mode" />
+                android:drawableStart="@drawable/ic_lucide_folder_open"
+                android:drawablePadding="6dp"
+                android:minWidth="0dp"
+                android:minHeight="40dp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:text="@string/folder_mode"
+                android:textAllCaps="false"
+                android:textColor="@color/qmdv_muted"
+                android:textSize="13sp" />
 
             <Button
                 android:id="@+id/outlineModeButton"
@@ -167,7 +231,16 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="@string/outline_mode" />
+                android:drawableStart="@drawable/ic_lucide_list"
+                android:drawablePadding="6dp"
+                android:minWidth="0dp"
+                android:minHeight="40dp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:text="@string/outline_mode"
+                android:textAllCaps="false"
+                android:textColor="@color/qmdv_muted"
+                android:textSize="13sp" />
         </LinearLayout>
 
         <androidx.recyclerview.widget.RecyclerView
@@ -196,6 +269,7 @@
             android:paddingEnd="16dp"
             android:paddingBottom="16dp"
             android:text="メニューの「フォルダを開く」からツリーを開始できます"
+            android:textColor="@color/qmdv_muted"
             android:textSize="11sp" />
 
     </LinearLayout>

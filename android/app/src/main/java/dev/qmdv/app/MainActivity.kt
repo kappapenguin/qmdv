@@ -4,8 +4,10 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -26,8 +28,10 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -35,11 +39,15 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.ActionBarDrawerToggle
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.ImageViewCompat
+import androidx.core.widget.TextViewCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -71,9 +79,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var searchBar: LinearLayout
     private lateinit var searchInput: EditText
     private lateinit var searchCount: TextView
+    private lateinit var searchDivider: View
     private lateinit var treeList: RecyclerView
     private lateinit var outlineList: RecyclerView
     private lateinit var drawerHint: TextView
+    private lateinit var drawerTitle: TextView
+    private lateinit var drawerSubtitle: TextView
+    private lateinit var treeModeButton: Button
+    private lateinit var outlineModeButton: Button
     private lateinit var treeAdapter: TreeAdapter
     private lateinit var outlineAdapter: OutlineAdapter
 
@@ -125,6 +138,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Apply the saved light/dark choice before the first inflation so the
+        // neutral chrome uses the matching color resources immediately.
+        val savedTheme = preferences.getString("theme", "system")
+        AppCompatDelegate.setDefaultNightMode(
+            when (savedTheme) {
+                "light" -> AppCompatDelegate.MODE_NIGHT_NO
+                "dark" -> AppCompatDelegate.MODE_NIGHT_YES
+                else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+            }
+        )
         setContentView(R.layout.activity_main)
 
         toolbar = findViewById(R.id.toolbar)
@@ -137,12 +160,16 @@ class MainActivity : AppCompatActivity() {
         searchBar = findViewById(R.id.searchBar)
         searchInput = findViewById(R.id.searchInput)
         searchCount = findViewById(R.id.searchCount)
+        searchDivider = findViewById(R.id.searchDivider)
         treeList = findViewById(R.id.treeList)
         outlineList = findViewById(R.id.outlineList)
         drawerHint = findViewById(R.id.drawerHint)
+        drawerTitle = findViewById(R.id.drawerTitle)
+        drawerSubtitle = findViewById(R.id.drawerSubtitle)
+        treeModeButton = findViewById(R.id.treeModeButton)
+        outlineModeButton = findViewById(R.id.outlineModeButton)
 
         darkTheme = isSystemDark()
-        val savedTheme = preferences.getString("theme", "system")
         if (savedTheme == "light" || savedTheme == "dark") {
             darkTheme = savedTheme == "dark"
             manualTheme = true
@@ -172,6 +199,7 @@ class MainActivity : AppCompatActivity() {
             ensureWelcomeTab()
         }
         refreshUi()
+        applyChromeTheme()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -215,6 +243,9 @@ class MainActivity : AppCompatActivity() {
                 rerenderForTheme()
             }
         }
+        // `uiMode` is handled in-place (the manifest keeps the Activity), so
+        // existing views keep their inflated colors; re-apply the palette.
+        applyChromeTheme()
     }
 
     // ------------------------------------------------------------------
@@ -319,6 +350,9 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
             textZoom = textZoomPercent
         }
+        // The Markdown/code copy buttons call `window.QmdvClipboard.copy(...)`;
+        // only that one method is exposed to the page.
+        webView.addJavascriptInterface(ClipboardBridge(this), "QmdvClipboard")
         webView.setBackgroundColor(pageBackground())
         webView.isLongClickable = true
         webView.isFocusable = true
@@ -411,6 +445,9 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.outlineModeButton).setOnClickListener {
             setDrawerMode(DrawerMode.OUTLINE)
+        }
+        findViewById<View>(R.id.drawerClose).setOnClickListener {
+            drawerLayout.closeDrawers()
         }
         setDrawerMode(DrawerMode.TREE)
     }
@@ -542,60 +579,78 @@ class MainActivity : AppCompatActivity() {
 
     private fun rebuildTabBar(scrollToEnd: Boolean = false) {
         tabBar.removeAllViews()
-        val activeColor = ContextCompat.getColor(this, R.color.qmdv_tab_active)
+        val surface = ContextCompat.getColor(this, R.color.qmdv_surface)
+        val border = ContextCompat.getColor(this, R.color.qmdv_border)
+        val muted = ContextCompat.getColor(this, R.color.qmdv_muted)
+        val accent = ContextCompat.getColor(this, R.color.qmdv_accent)
+        val tabCornerRadius = dp(this, 8).toFloat()
+        val tabBorderWidth = dp(this, 1).coerceAtLeast(1)
         tabs.forEachIndexed { index, tab ->
+            val isActive = index == activeIndex
             val tabView = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(this@MainActivity, 12), 0, dp(this@MainActivity, 4), 0)
-                setBackgroundColor(if (index == activeIndex) activeColor else Color.TRANSPARENT)
+                setPadding(dp(this@MainActivity, 10), 0, dp(this@MainActivity, 2), 0)
+                background = GradientDrawable().apply {
+                    setColor(if (isActive) surface else Color.TRANSPARENT)
+                    cornerRadius = tabCornerRadius
+                    if (isActive) {
+                        setStroke(tabBorderWidth, border)
+                    }
+                }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
-                ).apply { marginEnd = dp(this@MainActivity, 2) }
+                ).apply { marginEnd = dp(this@MainActivity, 4) }
                 isClickable = true
                 setOnClickListener { selectTab(index) }
             }
             val title = TextView(this).apply {
                 text = tab.name
-                maxWidth = dp(this@MainActivity, 180)
+                maxWidth = dp(this@MainActivity, 160)
                 isSingleLine = true
                 ellipsize = TextUtils.TruncateAt.END
-                setTextColor(Color.WHITE)
+                setTextColor(if (isActive) accent else muted)
                 textSize = 13f
             }
-            val close = TextView(this).apply {
-                text = "✕"
+            val close = ImageView(this).apply {
+                setImageResource(R.drawable.ic_lucide_x)
+                ImageViewCompat.setImageTintList(this, ColorStateList.valueOf(muted))
+                contentDescription = getString(R.string.tab_close)
                 setPadding(
                     dp(this@MainActivity, 8),
-                    dp(this@MainActivity, 4),
                     dp(this@MainActivity, 8),
-                    dp(this@MainActivity, 4)
+                    dp(this@MainActivity, 8),
+                    dp(this@MainActivity, 8)
                 )
-                setTextColor(Color.WHITE)
-                textSize = 12f
                 isClickable = true
                 setOnClickListener { closeTab(index) }
             }
             tabView.addView(title)
-            tabView.addView(close)
+            tabView.addView(
+                close,
+                LinearLayout.LayoutParams(
+                    dp(this@MainActivity, 32),
+                    dp(this@MainActivity, 32)
+                )
+            )
             tabBar.addView(tabView)
         }
-        val add = TextView(this).apply {
-            text = "＋"
-            gravity = Gravity.CENTER
+        val add = ImageView(this).apply {
+            setImageResource(R.drawable.ic_lucide_copy_plus)
+            ImageViewCompat.setImageTintList(this, ColorStateList.valueOf(accent))
+            contentDescription = getString(R.string.new_tab)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(
-                dp(this@MainActivity, 12),
-                0,
-                dp(this@MainActivity, 12),
-                0
+                dp(this@MainActivity, 10),
+                dp(this@MainActivity, 6),
+                dp(this@MainActivity, 10),
+                dp(this@MainActivity, 6)
             )
-            setTextColor(Color.WHITE)
-            textSize = 20f
             isClickable = true
             setOnClickListener { openDocumentLauncher.launch(arrayOf("*/*")) }
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(this@MainActivity, 40),
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
@@ -676,7 +731,9 @@ class MainActivity : AppCompatActivity() {
                     if (text.startsWith("\uFEFF")) {
                         text = text.substring(1)
                     }
-                    if (isMarkdownName(name)) {
+                    // Asset pages (welcome.md) keep a display name without an
+                    // extension; classify by the asset file name in that case.
+                    if (isMarkdownName(tab.assetName ?: name)) {
                         val json = NativeBridge.renderMarkdownJsonOrNull(text, dark)
                         val rendered = if (json != null) {
                             runCatching { JSONObject(json) }.getOrNull()
@@ -780,21 +837,62 @@ class MainActivity : AppCompatActivity() {
     private fun toggleTheme() {
         darkTheme = !darkTheme
         manualTheme = true
+        AppCompatDelegate.setDefaultNightMode(
+            if (darkTheme) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+        )
         preferences.edit()
             .putString("theme", if (darkTheme) "dark" else "light")
             .apply()
         rerenderForTheme()
+        applyChromeTheme()
     }
 
     /** Follow the OS light/dark preference again. */
     private fun useSystemTheme() {
         manualTheme = false
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         preferences.edit().putString("theme", "system").apply()
         val dark = isSystemDark()
         if (dark != darkTheme) {
             darkTheme = dark
             rerenderForTheme()
         }
+        applyChromeTheme()
+    }
+
+    /**
+     * Re-apply the neutral chrome palette to already-inflated views. `uiMode`
+     * config changes are handled in-place, so resource colors are not
+     * re-resolved automatically for existing backgrounds/text.
+     */
+    private fun applyChromeTheme() {
+        if (!::toolbar.isInitialized) {
+            return
+        }
+        val surface = ContextCompat.getColor(this, R.color.qmdv_surface)
+        val surfaceAlt = ContextCompat.getColor(this, R.color.qmdv_surface_alt)
+        val text = ContextCompat.getColor(this, R.color.qmdv_text)
+        val muted = ContextCompat.getColor(this, R.color.qmdv_muted)
+        val border = ContextCompat.getColor(this, R.color.qmdv_border)
+        window.decorView.setBackgroundColor(surface)
+        drawerLayout.setBackgroundColor(surface)
+        toolbar.setBackgroundColor(surface)
+        toolbar.setTitleTextColor(text)
+        tabScroll.setBackgroundColor(surfaceAlt)
+        tabBar.setBackgroundColor(surfaceAlt)
+        searchBar.setBackgroundColor(surface)
+        searchDivider.setBackgroundColor(border)
+        drawerPanel.setBackgroundColor(surface)
+        drawerTitle.setTextColor(text)
+        drawerSubtitle.setTextColor(muted)
+        webView.setBackgroundColor(pageBackground())
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !darkTheme
+            isAppearanceLightNavigationBars = !darkTheme
+        }
+        setDrawerMode(drawerMode)
+        rebuildTabBar()
+        invalidateOptionsMenu()
     }
 
     /** WebView text zoom (80%..200%) persisted across launches. */
@@ -839,6 +937,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openSearch() {
         searchBar.visibility = View.VISIBLE
+        searchDivider.visibility = View.VISIBLE
         val tab = tabs.getOrNull(activeIndex)
         pendingSearch = tab?.searchQuery.orEmpty()
         setSearchTextSilently(pendingSearch)
@@ -850,6 +949,7 @@ class MainActivity : AppCompatActivity() {
     private fun closeSearch() {
         searchDebounce?.let { mainHandler.removeCallbacks(it) }
         searchBar.visibility = View.GONE
+        searchDivider.visibility = View.GONE
         pendingSearch = ""
         searchCount.text = ""
         tabs.getOrNull(activeIndex)?.searchQuery = ""
@@ -884,6 +984,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun setDrawerMode(mode: DrawerMode) {
         drawerMode = mode
+        val accent = ContextCompat.getColor(this, R.color.qmdv_accent)
+        val muted = ContextCompat.getColor(this, R.color.qmdv_muted)
+        styleSegmentButton(treeModeButton, mode == DrawerMode.TREE, accent, muted)
+        styleSegmentButton(outlineModeButton, mode == DrawerMode.OUTLINE, accent, muted)
         treeList.visibility = if (mode == DrawerMode.TREE) View.VISIBLE else View.GONE
         outlineList.visibility = if (mode == DrawerMode.OUTLINE) View.VISIBLE else View.GONE
         drawerHint.text = when (mode) {
@@ -897,6 +1001,25 @@ class MainActivity : AppCompatActivity() {
         if (mode == DrawerMode.OUTLINE) {
             updateOutline()
         }
+    }
+
+    /** Segmented-control styling: accent text + pill when active, muted when not. */
+    private fun styleSegmentButton(
+        button: Button,
+        active: Boolean,
+        activeColor: Int,
+        inactiveColor: Int
+    ) {
+        val color = if (active) activeColor else inactiveColor
+        button.setTextColor(color)
+        if (active) {
+            button.setBackgroundResource(R.drawable.bg_segment_active)
+        } else {
+            button.setBackgroundColor(Color.TRANSPARENT)
+        }
+        // Tint via the compound-drawable tint list so the shared vector's
+        // constant state is not mutated (the toolbar uses the same drawable).
+        TextViewCompat.setCompoundDrawableTintList(button, ColorStateList.valueOf(color))
     }
 
     private fun updateOutline() {
@@ -1171,6 +1294,20 @@ class MainActivity : AppCompatActivity() {
             request: WebResourceRequest
         ): WebResourceResponse? {
             val url = request.url
+            // `loadDataWithBaseURL` renders from a `data:` document. Returning
+            // a response for it would replace the page with a 403 error, so
+            // non-network schemes are left to the WebView.
+            val scheme = url.scheme?.lowercase(Locale.ROOT)
+            // `loadDataWithBaseURL` renders the main document from a `data:`
+            // URL; `about:blank` is the WebView's own empty document. Both
+            // bypass the asset loader. Every other non-network scheme is
+            // blocked like any other foreign request.
+            if (scheme == "data" || scheme == "about") {
+                return null
+            }
+            if (scheme != "https" && scheme != "http") {
+                return blockedResponse()
+            }
             if (!ASSET_HOST.equals(url.host, ignoreCase = true)) {
                 return blockedResponse()
             }
@@ -1238,5 +1375,20 @@ class MainActivity : AppCompatActivity() {
         private const val BASE_URL = "https://$ASSET_HOST/assets/"
         private const val MAX_FILE_BYTES = 4 * 1024 * 1024
         private const val MAX_CACHED_TAB_HTML = 3
+    }
+}
+
+/**
+ * Minimal clipboard bridge for the rendered pages. Only [copy] is exposed to
+ * JavaScript; no file or network APIs are reachable from the WebView.
+ */
+class ClipboardBridge(private val context: Context) {
+    @android.webkit.JavascriptInterface
+    fun copy(text: String) {
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        manager.setPrimaryClip(android.content.ClipData.newPlainText("qmdv", text))
+        (context as? android.app.Activity)?.runOnUiThread {
+            android.widget.Toast.makeText(context, "コピーしました", android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 }

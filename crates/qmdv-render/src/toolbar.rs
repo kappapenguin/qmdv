@@ -1,15 +1,14 @@
 //! Toolbar geometry, hit testing and drawing.
 //!
-//! The toolbar is the full-width strip above the tab bar. Like [`crate::tabs`]
-//! the geometry is computed without fonts so it can be unit-tested headlessly;
-//! [`draw_toolbar`] only rasterizes the labels with the shared glyph cache.
+//! The toolbar is the full-width strip above the tab bar and holds four icon
+//! buttons. Geometry is computed without fonts so it can be unit-tested
+//! headlessly; [`draw_toolbar`] rasterizes the embedded SVG icons.
 
 use tiny_skia::Pixmap;
 
 use crate::draw::{fill_rect, Clip};
-use crate::fonts::Fonts;
+use crate::icons::{draw_icon, Icon};
 use crate::theme::Theme;
-use crate::ui::{draw_text, estimate_text_width, UiText};
 use crate::Rect;
 
 /// Logical height of the toolbar at the default zoom level.
@@ -18,70 +17,56 @@ pub const TOOLBAR_HEIGHT: f32 = 30.0;
 /// A command triggered by a toolbar button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolbarAction {
-    ToggleSidebar,
     OpenFile,
     OpenFolder,
-    NewTab,
-    NewWindow,
-    Search,
-    ToggleTheme,
-    ZoomOut,
-    ZoomReset,
-    ZoomIn,
-    ToggleWrap,
+    DuplicateWindow,
     Settings,
 }
 
 impl ToolbarAction {
-    /// Unscaled width of the button in logical pixels. Text buttons are wider
-    /// than plain icon buttons.
-    fn base_width(self) -> f32 {
-        match self {
-            ToolbarAction::OpenFile
-            | ToolbarAction::OpenFolder
-            | ToolbarAction::Search
-            | ToolbarAction::ToggleWrap => 34.0,
-            ToolbarAction::ZoomReset => 28.0,
-            _ => 24.0,
-        }
-    }
-
-    /// Label drawn inside the button. The theme button is state dependent and
-    /// handled by [`draw_toolbar`].
+    /// Japanese label used for tooltips / accessibility.
     pub fn label(self) -> &'static str {
         match self {
-            ToolbarAction::ToggleSidebar => "\u{2630}", // ☰
-            ToolbarAction::OpenFile => "\u{25a4}",      // ▤
-            ToolbarAction::OpenFolder => "\u{25a5}",    // ▥
-            ToolbarAction::NewTab => "+",
-            ToolbarAction::NewWindow => "\u{29c9}", // ⧉
-            ToolbarAction::Search => "Find",
-            // Text-presentation sun/moon: "☀" (U+2600) is rendered as a colour
-            // emoji by the Windows fallback fonts, so use "☼" (U+263C) instead.
-            ToolbarAction::ToggleTheme => "\u{263e}", // ☾ (light theme)
-            ToolbarAction::ZoomOut => "\u{2212}",     // −
-            ToolbarAction::ZoomReset => "1:1",
-            ToolbarAction::ZoomIn => "\u{ff0b}", // ＋
-            ToolbarAction::ToggleWrap => "Wrap",
-            ToolbarAction::Settings => "\u{2699}", // ⚙
+            ToolbarAction::OpenFile => "ファイルを開く",
+            ToolbarAction::OpenFolder => "フォルダを開く",
+            ToolbarAction::DuplicateWindow => "ウィンドウ複製",
+            ToolbarAction::Settings => "設定",
+        }
+    }
+
+    /// Keyboard shortcut shown in the tooltip.
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            ToolbarAction::OpenFile => "Ctrl+O",
+            ToolbarAction::OpenFolder => "Ctrl+Shift+O",
+            ToolbarAction::DuplicateWindow => "Ctrl+N",
+            ToolbarAction::Settings => "Ctrl+,",
+        }
+    }
+
+    /// Icon drawn inside the button.
+    pub fn icon(self) -> Icon {
+        match self {
+            ToolbarAction::OpenFile => Icon::FileText,
+            ToolbarAction::OpenFolder => Icon::FolderOpen,
+            ToolbarAction::DuplicateWindow => Icon::CopyPlus,
+            ToolbarAction::Settings => Icon::Settings,
         }
     }
 }
 
-/// What a toolbar slot is: a clickable button or the zoom percentage label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolbarItemKind {
-    Button,
-    ZoomLabel,
-}
+/// Buttons in display order (left to right).
+pub const ACTIONS: [ToolbarAction; 4] = [
+    ToolbarAction::OpenFile,
+    ToolbarAction::OpenFolder,
+    ToolbarAction::DuplicateWindow,
+    ToolbarAction::Settings,
+];
 
-/// One laid-out toolbar item.
+/// One laid-out toolbar button.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ButtonRect {
-    /// Action of the item. The zoom label reports `ZoomReset` for
-    /// identification but is not clickable.
     pub action: ToolbarAction,
-    pub kind: ToolbarItemKind,
     pub rect: Rect,
 }
 
@@ -89,13 +74,12 @@ pub struct ButtonRect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolbarStyle {
     pub height: f32,
-    pub font_size: f32,
+    /// Preferred (square) button size.
+    pub button_size: f32,
     /// Left/right padding of the strip.
     pub padding_x: f32,
-    /// Gap between adjacent items.
+    /// Gap between adjacent buttons.
     pub gap: f32,
-    pub button_size: f32,
-    pub label_width: f32,
     /// Smallest width a button is allowed to shrink to before it is dropped.
     pub min_button_size: f32,
     /// Uniform scale derived from the theme's base font size.
@@ -106,12 +90,10 @@ impl Default for ToolbarStyle {
     fn default() -> Self {
         Self {
             height: TOOLBAR_HEIGHT,
-            font_size: 12.5,
-            padding_x: 6.0,
-            gap: 3.0,
-            button_size: 24.0,
-            label_width: 42.0,
-            min_button_size: 11.0,
+            button_size: 28.0,
+            padding_x: 8.0,
+            gap: 4.0,
+            min_button_size: 14.0,
             scale: 1.0,
         }
     }
@@ -127,50 +109,14 @@ impl ToolbarStyle {
         let base = Self::default();
         Self {
             height: base.height * scale,
-            font_size: base.font_size * scale,
+            button_size: base.button_size * scale,
             padding_x: base.padding_x * scale,
             gap: base.gap * scale,
-            button_size: base.button_size * scale,
-            label_width: base.label_width * scale,
             min_button_size: base.min_button_size * scale,
             scale,
         }
     }
 }
-
-/// Toolbar slots from left to right.
-const SLOTS: [(ToolbarItemKind, ToolbarAction); 13] = [
-    (ToolbarItemKind::Button, ToolbarAction::ToggleSidebar),
-    (ToolbarItemKind::Button, ToolbarAction::OpenFile),
-    (ToolbarItemKind::Button, ToolbarAction::OpenFolder),
-    (ToolbarItemKind::Button, ToolbarAction::NewTab),
-    (ToolbarItemKind::Button, ToolbarAction::NewWindow),
-    (ToolbarItemKind::Button, ToolbarAction::Search),
-    (ToolbarItemKind::Button, ToolbarAction::ToggleTheme),
-    (ToolbarItemKind::Button, ToolbarAction::ZoomOut),
-    (ToolbarItemKind::ZoomLabel, ToolbarAction::ZoomReset),
-    (ToolbarItemKind::Button, ToolbarAction::ZoomIn),
-    (ToolbarItemKind::Button, ToolbarAction::ZoomReset),
-    (ToolbarItemKind::Button, ToolbarAction::ToggleWrap),
-    (ToolbarItemKind::Button, ToolbarAction::Settings),
-];
-
-/// Clickable actions in display order (the zoom label is excluded).
-#[cfg(test)]
-const ACTIONS: [ToolbarAction; 12] = [
-    ToolbarAction::ToggleSidebar,
-    ToolbarAction::OpenFile,
-    ToolbarAction::OpenFolder,
-    ToolbarAction::NewTab,
-    ToolbarAction::NewWindow,
-    ToolbarAction::Search,
-    ToolbarAction::ToggleTheme,
-    ToolbarAction::ZoomOut,
-    ToolbarAction::ZoomIn,
-    ToolbarAction::ZoomReset,
-    ToolbarAction::ToggleWrap,
-    ToolbarAction::Settings,
-];
 
 /// Computed toolbar layout for one frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -183,20 +129,18 @@ pub struct ToolbarLayout {
 impl ToolbarLayout {
     /// Lay out the toolbar for a window of `width` logical pixels.
     ///
-    /// Items shrink uniformly when the window is narrow but never below
-    /// [`ToolbarStyle::min_button_size`]; items that would be narrower than
+    /// Buttons shrink uniformly when the window is narrow but never below
+    /// [`ToolbarStyle::min_button_size`]; buttons that would be narrower than
     /// that are dropped instead of being squashed into unclickable slivers.
     pub fn compute(width: f32, style: ToolbarStyle) -> Self {
-        let width = width.max(0.0);
-        let count = SLOTS.len() as f32;
+        let width = if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        };
+        let count = ACTIONS.len() as f32;
         let available = (width - style.padding_x * 2.0 - style.gap * (count - 1.0)).max(0.0);
-        let desired: Vec<f32> = SLOTS
-            .iter()
-            .map(|(kind, action)| match kind {
-                ToolbarItemKind::Button => action.base_width() * style.scale,
-                ToolbarItemKind::ZoomLabel => style.label_width,
-            })
-            .collect();
+        let desired: Vec<f32> = ACTIONS.iter().map(|_| style.button_size).collect();
         let total: f32 = desired.iter().sum();
         let factor = if total > available && total > 0.0 {
             (available / total).clamp(0.0, 1.0)
@@ -204,22 +148,22 @@ impl ToolbarLayout {
             1.0
         };
 
-        let mut items = Vec::with_capacity(SLOTS.len());
+        let mut items = Vec::with_capacity(ACTIONS.len());
         let mut x = style.padding_x;
-        let top = (style.height - style.button_size).max(0.0) * 0.5;
-        for (index, (kind, action)) in SLOTS.iter().enumerate() {
+        let top = ((style.height - style.button_size) * 0.5).max(0.0);
+        for (index, action) in ACTIONS.iter().enumerate() {
             if x >= width {
                 break;
             }
             let remaining = width - x;
-            let w = (desired[index] * factor).max(style.min_button_size);
             if remaining < style.min_button_size {
                 break;
             }
-            let w = w.min(remaining);
+            let w = (desired[index] * factor)
+                .max(style.min_button_size)
+                .min(remaining);
             items.push(ButtonRect {
                 action: *action,
-                kind: *kind,
                 rect: Rect::new(x, top, w, style.button_size),
             });
             x += w + style.gap;
@@ -233,16 +177,11 @@ impl ToolbarLayout {
     }
 
     /// Action under a point in window space, if any.
-    ///
-    /// The zoom percentage label is not a button and never matches.
     pub fn hit(&self, x: f32, y: f32) -> Option<ToolbarAction> {
-        if y < 0.0 || y >= self.style.height {
+        if !x.is_finite() || !y.is_finite() || y < 0.0 || y >= self.style.height {
             return None;
         }
         for item in &self.items {
-            if item.kind != ToolbarItemKind::Button {
-                continue;
-            }
             let r = item.rect;
             if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
                 return Some(item.action);
@@ -252,113 +191,53 @@ impl ToolbarLayout {
     }
 }
 
-/// State that changes how the toolbar looks.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ToolbarState {
-    pub sidebar_open: bool,
-    pub dark: bool,
-    /// The active tab is a code tab, so the wrap toggle is clickable.
-    pub wrap_available: bool,
-    pub wrap_on: bool,
-    pub zoom: f32,
-}
-
-impl Default for ToolbarState {
-    fn default() -> Self {
-        Self {
-            sidebar_open: true,
-            dark: false,
-            wrap_available: false,
-            wrap_on: false,
-            zoom: 1.0,
-        }
-    }
-}
-
 /// Draw the toolbar into the top `style.height` pixels of `pixmap`.
 pub fn draw_toolbar(
-    fonts: &mut Fonts,
     pixmap: &mut Pixmap,
     layout: &ToolbarLayout,
-    state: &ToolbarState,
     hover: Option<ToolbarAction>,
     theme: &Theme,
 ) {
     let style = layout.style;
-    let width = layout.width.min(pixmap.width() as f32);
-    let strip = Clip::from_rect(Rect::new(0.0, 0.0, width, style.height), pixmap);
-    fill_rect(
-        pixmap,
-        0.0,
-        0.0,
-        width,
-        style.height,
-        theme.toolbar_bg,
-        &strip,
-    );
+    let width = layout.width.min(pixmap.width() as f32).max(0.0);
+    let height = style.height.min(pixmap.height() as f32).max(0.0);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let strip = Clip::from_rect(Rect::new(0.0, 0.0, width, height), pixmap);
+    fill_rect(pixmap, 0.0, 0.0, width, height, theme.toolbar_bg, &strip);
 
     for item in &layout.items {
         let r = item.rect;
-        let clip = Clip::from_rect(r, pixmap);
-        let enabled = item.action != ToolbarAction::ToggleWrap || state.wrap_available;
-        let active = match item.action {
-            ToolbarAction::ToggleSidebar => state.sidebar_open,
-            ToolbarAction::ToggleWrap => state.wrap_on,
-            _ => false,
-        };
-        if item.kind == ToolbarItemKind::Button && enabled {
-            let bg = if hover == Some(item.action) {
-                Some(theme.toolbar_hover_bg)
-            } else if active {
-                Some(theme.toolbar_active_bg)
-            } else {
-                None
-            };
-            if let Some(bg) = bg {
-                fill_rect(pixmap, r.x, r.y, r.width, r.height, bg, &clip);
-            }
+        if r.width <= 0.0 || r.height <= 0.0 {
+            continue;
         }
-
-        let text = if item.kind == ToolbarItemKind::ZoomLabel {
-            format!("{:.0}%", (state.zoom * 100.0).round())
-        } else if item.action == ToolbarAction::ToggleTheme {
-            if state.dark {
-                "\u{263c}".to_owned() // ☼ text-presentation sun
-            } else {
-                "\u{263e}".to_owned() // ☾
-            }
-        } else {
-            item.action.label().to_owned()
-        };
-        let color = if !enabled {
-            theme.toolbar_disabled
-        } else if active
-            || (item.kind == ToolbarItemKind::ZoomLabel && (state.zoom - 1.0).abs() > 0.001)
-        {
+        let hovered = hover == Some(item.action);
+        if hovered {
+            let clip = Clip::from_rect(r, pixmap);
+            fill_rect(
+                pixmap,
+                r.x,
+                r.y,
+                r.width,
+                r.height,
+                theme.toolbar_hover_bg,
+                &clip,
+            );
+        }
+        let icon_size = (r.width.min(r.height) * 0.6).max(1.0);
+        let icon_x = r.x + (r.width - icon_size) * 0.5;
+        let icon_y = r.y + (r.height - icon_size) * 0.5;
+        let color = if hovered {
             theme.toolbar_active_text
         } else {
             theme.toolbar_text
         };
-        let text_width = estimate_text_width(&text, style.font_size).min((r.width - 4.0).max(0.0));
-        let text_x = r.x + ((r.width - text_width) * 0.5).max(0.0);
-        let line_height = style.font_size * 1.3;
-        let text_y = r.y + (r.height - line_height) * 0.5;
-        draw_text(
-            fonts,
-            pixmap,
-            UiText {
-                text: &text,
-                x: text_x,
-                y: text_y,
-                font_size: style.font_size,
-                color,
-                clip: Rect::new(r.x + 1.0, r.y, (r.width - 2.0).max(1.0), r.height),
-            },
-        );
+        draw_icon(pixmap, item.action.icon(), icon_x, icon_y, icon_size, color);
     }
 
     // Bottom border separating the toolbar from the tab bar.
-    let border = Rect::new(0.0, style.height - 1.0, width, 1.0);
+    let border = Rect::new(0.0, height - 1.0, width, 1.0);
     let border_clip = Clip::from_rect(border, pixmap);
     fill_rect(
         pixmap,
@@ -377,6 +256,26 @@ mod tests {
 
     fn style() -> ToolbarStyle {
         ToolbarStyle::default()
+    }
+
+    fn painted_in(pixmap: &Pixmap, rect: Rect, background: crate::Color) -> usize {
+        let x0 = rect.x.floor().max(0.0) as u32;
+        let y0 = rect.y.floor().max(0.0) as u32;
+        let x1 = (rect.x + rect.width).ceil().min(pixmap.width() as f32) as u32;
+        let y1 = (rect.y + rect.height).ceil().min(pixmap.height() as f32) as u32;
+        let mut painted = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let index = ((y * pixmap.width() + x) as usize) * 4;
+                let pixel = &pixmap.data()[index..index + 4];
+                // Compare premultiplied-ish bytes; any channel difference counts.
+                if pixel[0] != background.r || pixel[1] != background.g || pixel[2] != background.b
+                {
+                    painted += 1;
+                }
+            }
+        }
+        painted
     }
 
     #[test]
@@ -399,35 +298,38 @@ mod tests {
     }
 
     #[test]
-    fn every_item_is_laid_out_left_to_right_without_overlap() {
+    fn the_toolbar_holds_exactly_four_actions_in_order() {
         let layout = ToolbarLayout::compute(1000.0, style());
-        assert_eq!(layout.items.len(), SLOTS.len());
+        let actions: Vec<_> = layout.items.iter().map(|item| item.action).collect();
+        assert_eq!(actions, ACTIONS.to_vec());
+        assert_eq!(actions.len(), 4);
+        // Labels and shortcuts are the documented Japanese / Ctrl combos.
+        assert_eq!(ToolbarAction::OpenFile.label(), "ファイルを開く");
+        assert_eq!(ToolbarAction::OpenFolder.label(), "フォルダを開く");
+        assert_eq!(ToolbarAction::DuplicateWindow.label(), "ウィンドウ複製");
+        assert_eq!(ToolbarAction::Settings.label(), "設定");
+        assert_eq!(ToolbarAction::OpenFile.shortcut(), "Ctrl+O");
+        assert_eq!(ToolbarAction::OpenFolder.shortcut(), "Ctrl+Shift+O");
+        assert_eq!(ToolbarAction::DuplicateWindow.shortcut(), "Ctrl+N");
+        assert_eq!(ToolbarAction::Settings.shortcut(), "Ctrl+,");
+    }
+
+    #[test]
+    fn buttons_are_laid_out_left_to_right_without_overlap() {
+        let layout = ToolbarLayout::compute(1000.0, style());
         for pair in layout.items.windows(2) {
             assert!(pair[1].rect.x >= pair[0].rect.x + pair[0].rect.width);
         }
         let last = layout.items.last().unwrap();
         assert!(last.rect.x + last.rect.width <= 1000.0 + 0.01);
         assert!(layout.items.iter().all(|item| item.rect.height > 0.0));
-        // The zoom label sits between the zoom-out and zoom-in buttons.
-        let label = layout
-            .items
-            .iter()
-            .find(|item| item.kind == ToolbarItemKind::ZoomLabel)
-            .expect("zoom label");
-        assert!(label.rect.width > 0.0);
-        assert_eq!(
-            layout.hit(label.rect.x + label.rect.width * 0.5, label.rect.y + 2.0),
-            None
-        );
+        assert_eq!(layout.items[0].rect.x, style().padding_x);
     }
 
     #[test]
     fn clicking_each_button_returns_its_action() {
         let layout = ToolbarLayout::compute(1000.0, style());
         for item in &layout.items {
-            if item.kind != ToolbarItemKind::Button {
-                continue;
-            }
             let x = item.rect.x + item.rect.width * 0.5;
             let y = item.rect.y + item.rect.height * 0.5;
             assert_eq!(layout.hit(x, y), Some(item.action));
@@ -435,18 +337,7 @@ mod tests {
         assert_eq!(layout.hit(999.0, 2.0), None);
         assert_eq!(layout.hit(-1.0, 2.0), None);
         assert_eq!(layout.hit(10.0, style().height + 1.0), None);
-    }
-
-    #[test]
-    fn the_toolbar_holds_all_actions_in_order() {
-        let layout = ToolbarLayout::compute(1000.0, style());
-        let actions: Vec<_> = layout
-            .items
-            .iter()
-            .filter(|item| item.kind == ToolbarItemKind::Button)
-            .map(|item| item.action)
-            .collect();
-        assert_eq!(actions, ACTIONS.to_vec());
+        assert_eq!(layout.hit(f32::NAN, 2.0), None);
     }
 
     #[test]
@@ -463,10 +354,10 @@ mod tests {
                 assert!(pair[1].rect.x >= pair[0].rect.x + pair[0].rect.width);
             }
         }
-        // At a very narrow width nothing (or only one button) fits, but no
-        // panic and no negative rectangles.
+        // At a very narrow width nothing fits, but no panic and no negative
+        // rectangles.
         let layout = ToolbarLayout::compute(3.0, style());
-        assert!(layout.items.is_empty() || layout.items[0].rect.width > 0.0);
+        assert!(layout.items.is_empty());
     }
 
     #[test]
@@ -474,7 +365,28 @@ mod tests {
         let style = style();
         let layout = ToolbarLayout::compute(4000.0, style);
         for item in &layout.items {
-            assert!(item.rect.width <= style.button_size.max(style.label_width) + 0.01);
+            assert!(item.rect.width <= style.button_size + 0.01);
+        }
+    }
+
+    #[test]
+    fn drawing_paints_icon_pixels() {
+        let theme = Theme::light();
+        let layout = ToolbarLayout::compute(400.0, style());
+        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(
+            theme.background.r,
+            theme.background.g,
+            theme.background.b,
+            255,
+        ));
+        draw_toolbar(&mut pixmap, &layout, None, &theme);
+        for item in &layout.items {
+            assert!(
+                painted_in(&pixmap, item.rect, theme.toolbar_bg) > 0,
+                "{:?} drew no icon pixels",
+                item.action
+            );
         }
     }
 }

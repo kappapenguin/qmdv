@@ -38,6 +38,14 @@ use serde::Serialize;
 /// an explicit truncation notice.
 pub const MAX_RENDER_LINES: usize = 20_000;
 
+/// Lucide `copy` icon (ISC, see `assets/icons/`) for the icon-only copy button.
+const COPY_ICON_SVG: &str = concat!(
+    r#"<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">"#,
+    r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>"#,
+    r#"<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#,
+    "</svg>"
+);
+
 /// Maximum Markdown source size accepted by [`render_markdown`] (4 MiB).
 ///
 /// The parsed AST, the generated HTML and the WebView's DOM all live in the
@@ -154,14 +162,22 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
 
     let mut body = String::with_capacity(bytes.min(256 * 1024) + 1024);
     body.push_str("<div class=\"qmdv-code-file-wrap\">\n");
+    body.push_str("<div class=\"qmdv-file-header\">");
     if !filename.is_empty() {
-        writeln!(
+        write!(
             body,
-            "<div class=\"qmdv-file-header\">{}</div>",
+            "<span class=\"qmdv-code-title\">{}</span>",
             escape_html(filename)
         )
         .ok();
     }
+    body.push_str(
+        "<button class=\"qmdv-copy\" type=\"button\" onclick=\"qmdvCopyFile()\" \
+         aria-label=\"コピー\" title=\"コピー\">",
+    );
+    body.push_str(COPY_ICON_SVG);
+    body.push_str("</button>");
+    body.push_str("</div>\n");
     body.push_str("<pre class=\"qmdv-code qmdv-code-file\">");
     for index in 0..limit {
         body.push_str("<span class=\"code-line\"><span class=\"ln\">");
@@ -310,7 +326,11 @@ impl HtmlRenderer {
                     out.push_str("</blockquote>\n");
                 }
             }
-            BlockKind::CodeBlock { lang, text } => self.render_code_block(lang, text, out),
+            BlockKind::CodeBlock {
+                lang,
+                filename,
+                text,
+            } => self.render_code_block(lang, filename.as_deref(), text, out),
             BlockKind::MathBlock { tex } => {
                 writeln!(
                     out,
@@ -467,12 +487,41 @@ impl HtmlRenderer {
         out.push_str("</table>\n</div>\n");
     }
 
-    fn render_code_block(&mut self, lang: &str, text: &str, out: &mut String) {
+    fn render_code_block(
+        &mut self,
+        lang: &str,
+        filename: Option<&str>,
+        text: &str,
+        out: &mut String,
+    ) {
         let source = LineSource::from_text(text);
         let total = source.line_count();
         let limit = total.min(MAX_RENDER_LINES);
 
-        out.push_str("<pre class=\"qmdv-code\"><code");
+        // The header (file name / language / copy button) is a sibling of
+        // `<pre>`, never inside it: copying `pre code` must not include it.
+        out.push_str("<div class=\"qmdv-code-block\">\n<div class=\"qmdv-code-header\">");
+        if let Some(filename) = filename.filter(|name| !name.is_empty()) {
+            write!(
+                out,
+                "<span class=\"qmdv-code-title\">{}</span>",
+                escape_html(filename)
+            )
+            .ok();
+        }
+        write!(
+            out,
+            "<span class=\"qmdv-code-lang\">{}</span>",
+            escape_html(if lang.is_empty() { "text" } else { lang })
+        )
+        .ok();
+        out.push_str(
+            "<button class=\"qmdv-copy\" type=\"button\" onclick=\"qmdvCopyCode(this)\" \
+             aria-label=\"コピー\" title=\"コピー\">",
+        );
+        out.push_str(COPY_ICON_SVG);
+        out.push_str("</button>");
+        out.push_str("</div>\n<pre class=\"qmdv-code\"><code");
         if !lang.is_empty() {
             write!(out, " class=\"language-{}\"", escape_html(lang)).ok();
         }
@@ -495,7 +544,7 @@ impl HtmlRenderer {
                 out.push_str(&escape_html(source.line(index).unwrap_or("")));
             }
         }
-        out.push_str("</code></pre>\n");
+        out.push_str("</code></pre>\n</div>\n");
         if total > limit {
             writeln!(
                 out,
@@ -983,6 +1032,78 @@ pre.qmdv-code {
     tab-size: 4;
 }
 pre.qmdv-code code { white-space: pre; }
+.qmdv-code-block {
+    margin: 0 0 16px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+}
+.qmdv-code-block > pre.qmdv-code {
+    margin: 0;
+    border-radius: 0;
+}
+.qmdv-code-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    color: var(--muted);
+    background: var(--code-bg);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    line-height: 1.5;
+}
+.qmdv-code-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--fg);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.qmdv-code-lang {
+    flex: 0 0 auto;
+    color: var(--muted);
+    font-size: 11px;
+}
+.qmdv-copy {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 22px;
+    margin-left: auto;
+    padding: 0;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: inherit;
+    font-size: 11px;
+    line-height: 1.4;
+    cursor: pointer;
+}
+.qmdv-copy svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.qmdv-copy:active { background: var(--border-muted); }
+.qmdv-copy.is-copied { color: var(--link); border-color: currentColor; }
+.qmdv-code-file-wrap > .qmdv-file-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
 pre.qmdv-raw-html {
     margin: 0 0 16px;
     padding: 12px 14px;
@@ -1102,6 +1223,95 @@ const SCRIPT: &str = r#"
 (function () {
   "use strict";
   var root = document.documentElement;
+
+  // ------------------------------------------------------------------
+  // Copy to clipboard (Markdown code blocks + standalone code pages)
+  // ------------------------------------------------------------------
+
+  var QMDV_COPY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+  var QMDV_CHECK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 6 9 17l-5-5"/></svg>';
+
+  function copyFeedback(button) {
+    if (!button) { return; }
+    button.innerHTML = QMDV_CHECK_ICON;
+    button.classList.add("is-copied");
+    button.setAttribute("aria-label", "コピー済み");
+    button.setAttribute("title", "コピー済み");
+    if (button._qmdvCopyTimer) { clearTimeout(button._qmdvCopyTimer); }
+    button._qmdvCopyTimer = setTimeout(function () {
+      button.innerHTML = QMDV_COPY_ICON;
+      button.classList.remove("is-copied");
+      button.setAttribute("aria-label", "コピー");
+      button.setAttribute("title", "コピー");
+    }, 1500);
+  }
+
+  function legacyCopy(text) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    var copied = false;
+    try {
+      area.select();
+      area.setSelectionRange(0, text.length);
+      copied = document.execCommand("copy");
+    } catch (error) {
+      copied = false;
+    }
+    document.body.removeChild(area);
+    return copied;
+  }
+
+  window.qmdvCopyText = function (text, button) {
+    text = (text === null || text === undefined) ? "" : String(text);
+    try {
+      if (window.QmdvClipboard && typeof window.QmdvClipboard.copy === "function") {
+        window.QmdvClipboard.copy(text);
+        copyFeedback(button);
+        return true;
+      }
+    } catch (error) {
+      // Fall through to the WebView clipboard APIs below.
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          copyFeedback(button);
+        }, function () {
+          if (legacyCopy(text)) { copyFeedback(button); }
+        });
+        return true;
+      }
+    } catch (error) {
+      // Fall through to the textarea fallback.
+    }
+    if (legacyCopy(text)) {
+      copyFeedback(button);
+      return true;
+    }
+    return false;
+  };
+
+  window.qmdvCopyCode = function (button) {
+    var block = button && button.closest ? button.closest(".qmdv-code-block") : null;
+    var code = block ? block.querySelector("pre code") : null;
+    return window.qmdvCopyText(code ? code.innerText : "", button);
+  };
+
+  // Copy the standalone code file page without the `.ln` line numbers.
+  window.qmdvCopyFile = function () {
+    var lines = document.querySelectorAll(".qmdv-code-file .lc");
+    var parts = [];
+    for (var i = 0; i < lines.length; i++) {
+      parts.push(lines[i].textContent || "");
+    }
+    var button = document.querySelector(".qmdv-file-header .qmdv-copy");
+    return window.qmdvCopyText(parts.join("\n"), button);
+  };
 
   function renderMath() {
     if (!window.katex) { return; }
@@ -1423,11 +1633,66 @@ mod tests {
     }
 
     #[test]
+    fn fenced_code_block_header_shows_filename_language_and_copy() {
+        let rendered = body("```rust:src/main.rs\nfn main() {}\n```\n");
+        assert!(rendered.contains("class=\"qmdv-code-block\""), "{rendered}");
+        assert!(
+            rendered.contains("class=\"qmdv-code-header\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("qmdv-code-title\">src/main.rs<"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("qmdv-code-lang\">rust<"), "{rendered}");
+        assert!(rendered.contains("qmdv-copy"), "{rendered}");
+        assert!(rendered.contains("<svg"), "copy button must be icon-only");
+        assert!(
+            !rendered.contains(">コピー</button>"),
+            "copy button must not contain a text label: {rendered}"
+        );
+        assert!(
+            rendered.contains("onclick=\"qmdvCopyCode(this)\""),
+            "{rendered}"
+        );
+        // The header must be a sibling of `<pre>`, never inside it.
+        let pre = rendered.find("<pre class=\"qmdv-code\">").expect("pre");
+        let header = rendered.find("qmdv-code-header").expect("header");
+        assert!(header < pre, "{rendered}");
+        assert!(rendered.contains("language-rust"), "{rendered}");
+    }
+
+    #[test]
+    fn fenced_code_block_without_language_is_labelled_text() {
+        let rendered = body("```\nplain\n```\n");
+        assert!(rendered.contains("qmdv-code-lang\">text<"), "{rendered}");
+        assert!(!rendered.contains("language-"), "{rendered}");
+    }
+
+    #[test]
+    fn code_block_filename_and_language_are_escaped() {
+        let rendered = body("```rust:<script>alert(1)</script>\nbody\n```\n");
+        assert!(!rendered.contains("<script>alert"), "{rendered}");
+        assert!(rendered.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        let rendered = body("```<script>\nbody\n```\n");
+        assert!(!rendered.contains("<script>body"), "{rendered}");
+        assert!(
+            rendered.contains("qmdv-code-lang\">&lt;script&gt;<"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn render_code_numbers_and_highlights_lines() {
         let page = render_code("fn main() {\n    println!(\"hi\");\n}\n", "main.rs", false);
+        assert!(page.contains("class=\"qmdv-file-header\""), "{page}");
+        assert!(page.contains("qmdv-code-title\">main.rs<"), "{page}");
+        assert!(page.contains("onclick=\"qmdvCopyFile()\""), "{page}");
+        assert!(page.contains("qmdv-copy"), "{page}");
+        assert!(page.contains("<svg"), "copy button must be icon-only");
         assert!(
-            page.contains("class=\"qmdv-file-header\">main.rs<"),
-            "{page}"
+            !page.contains(">コピー</button>"),
+            "copy button must not contain a text label: {page}"
         );
         assert!(page.contains("class=\"ln\">1<"), "{page}");
         assert!(page.contains("class=\"ln\">2<"), "{page}");
