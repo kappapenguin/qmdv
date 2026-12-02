@@ -179,6 +179,11 @@ impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
         }
     }
 
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -367,6 +372,23 @@ impl SharedImages {
             .lock()
             .map(|book| book.math_web_failed.peek(key).is_some())
             .unwrap_or(false)
+    }
+
+    /// Drop every cached raster, pending decode and failure/dimension entry.
+    ///
+    /// Used by the settings panel's "clear cache" action; the WebView failure
+    /// markers are reset too so Mermaid/KaTeX are retried.
+    pub fn clear(&self) {
+        if let Ok(mut book) = self.inner.lock() {
+            book.cache.clear();
+            book.pending.clear();
+            book.dimensions.clear();
+            book.failures.clear();
+            book.identities.clear();
+            book.mermaid_web_failed.clear();
+            book.math_web_failed.clear();
+            book.web_unavailable = false;
+        }
     }
 
     /// Number of cached media entries (images + math, diagnostics / tests).
@@ -941,6 +963,23 @@ pub fn content_hash(parts: &[&[u8]]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_drops_every_cached_raster() {
+        let images = SharedImages::new(4096);
+        let key = MathKey {
+            source_hash: 1,
+            width: 1,
+            height: 1,
+            dark: false,
+        };
+        let raster = Arc::new(DecodedImage::new(1, 1, vec![255, 255, 255, 255]).expect("image"));
+        assert!(images.insert_math(key, raster));
+        assert_eq!(images.cached_media_count(), 1);
+        images.clear();
+        assert_eq!(images.cached_media_count(), 0);
+        assert!(images.cached_math(&key).is_none());
+    }
 
     #[test]
     fn resolves_local_remote_data_and_invalid_sources() {

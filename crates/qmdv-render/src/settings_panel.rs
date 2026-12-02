@@ -35,6 +35,9 @@ pub enum SettingsAction {
     BeginCapture(String),
     /// Open `settings.json` with the OS handler.
     OpenConfig,
+    /// Drop every in-memory cache (images/math/mermaid LRU, glyphs, layout,
+    /// code highlights, chunk ASTs) and the WebView2 profile.
+    ClearCache,
     Close,
 }
 
@@ -363,6 +366,11 @@ impl SettingsPanel {
         cursor += style.button_height + style.section_gap * 0.5;
         items.push(PanelItem {
             rect: Rect::new(inner_x, cursor, inner_w, style.button_height),
+            action: SettingsAction::ClearCache,
+        });
+        cursor += style.button_height + style.section_gap * 0.5;
+        items.push(PanelItem {
+            rect: Rect::new(inner_x, cursor, inner_w, style.button_height),
             action: SettingsAction::Close,
         });
         cursor += style.button_height;
@@ -632,6 +640,7 @@ pub fn draw_settings_panel(
             | SettingsAction::WeightDelta(_)
             | SettingsAction::AutoscrollDelta(_)
             | SettingsAction::OpenConfig
+            | SettingsAction::ClearCache
             | SettingsAction::Close => Some(theme.toolbar_bg),
             SettingsAction::BeginCapture(id) if capture == Some(id.as_str()) => {
                 Some(theme.toolbar_active_bg)
@@ -694,6 +703,7 @@ pub fn draw_settings_panel(
                 theme.menu_text,
             ),
             SettingsAction::OpenConfig => ("settings.json を開く".to_owned(), theme.menu_text),
+            SettingsAction::ClearCache => ("キャッシュを削除".to_owned(), theme.menu_text),
             SettingsAction::Close => ("閉じる".to_owned(), theme.menu_text),
             _ => continue,
         };
@@ -923,6 +933,23 @@ mod tests {
             assert!(panel.rect.y >= 0.0);
             assert!(panel.rect.x + panel.rect.width <= width.max(1.0) + 0.01);
             assert!(panel.rect.y + panel.rect.height <= height.max(1.0) + 0.01);
+        }
+    }
+
+    #[test]
+    fn footer_has_a_clear_cache_button() {
+        // The footer sits below the fold on an 800px panel; scroll to it.
+        let scroll = panel(0.0).max_scroll;
+        let panel = panel(scroll);
+        for action in [
+            SettingsAction::OpenConfig,
+            SettingsAction::ClearCache,
+            SettingsAction::Close,
+        ] {
+            let rect = item_action(&panel, &action);
+            let x = rect.x + rect.width * 0.5;
+            let y = rect.y + rect.height * 0.5 - panel.scroll;
+            assert_eq!(panel.hit_test(x, y), action);
         }
     }
 

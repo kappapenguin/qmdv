@@ -293,6 +293,12 @@ class MainActivityTest {
                 val chapterSwitch =
                     display.findViewById<SwitchMaterial>(R.id.displayChapterBadge)
                 assertNotNull(chapterSwitch)
+                val clearCache = display.findViewById<View>(R.id.displayClearCache)
+                assertNotNull(clearCache)
+                assertTrue(
+                    "the clear-cache button must meet the 48dp touch target",
+                    clearCache.layoutParams.height >= dp(activity, 48)
+                )
 
                 val tabs = activity.layoutInflater.inflate(R.layout.sheet_tabs, null)
                 assertNotNull(tabs.findViewById<View>(R.id.tabsList))

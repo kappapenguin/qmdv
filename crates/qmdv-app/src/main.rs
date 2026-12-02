@@ -4814,6 +4814,7 @@ impl App {
                 }
             }
             SettingsAction::OpenConfig => self.open_settings_file(),
+            SettingsAction::ClearCache => self.clear_caches(window_id),
             SettingsAction::Close => {
                 if let Some(state) = self.windows.get_mut(&window_id) {
                     state.settings_open = false;
@@ -4821,6 +4822,33 @@ impl App {
                     state.request_redraw();
                 }
             }
+        }
+    }
+
+    /// Drop every rebuildable cache and show a short confirmation notice.
+    fn clear_caches(&mut self, window_id: WindowId) {
+        self.images.clear();
+        self.fonts.clear_glyph_cache();
+        for state in self.windows.values_mut() {
+            for renderer in state.renderers.values_mut() {
+                renderer.clear_layout();
+                renderer.clear_code_block_styles();
+            }
+            state.chunk_views.clear();
+            state.code_highlights.clear();
+        }
+        // Drop the WebView before deleting its profile directory so the helper
+        // processes can release the files (best effort).
+        self.web = None;
+        self.web_wanted = false;
+        self.web_failed = false;
+        web_engine::clear_data_directory();
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            state.code_notice = Some((
+                "キャッシュを削除しました".to_owned(),
+                Instant::now() + Duration::from_millis(CODE_NOTICE_MS),
+            ));
+            state.request_redraw();
         }
     }
 

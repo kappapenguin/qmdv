@@ -31,6 +31,7 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.ImageButton
@@ -1683,7 +1684,24 @@ class MainActivity : AppCompatActivity() {
             setHideBarsOnScroll(checkedNow)
         }
 
+        view.findViewById<View>(R.id.displayClearCache).setOnClickListener {
+            clearCaches()
+        }
+
         dialog.show()
+    }
+
+    /**
+     * Drop the WebView HTTP/cache + rendered page caches and show a fresh page.
+     * Settings, tabs and the session file are kept.
+     */
+    private fun clearCaches() {
+        webView.clearCache(true)
+        webView.clearHistory()
+        WebStorage.getInstance().deleteAllData()
+        tabs.forEach { it.html = null }
+        tabs.getOrNull(activeIndex)?.let { renderTab(it) }
+        Toast.makeText(this, getString(R.string.cache_cleared), Toast.LENGTH_SHORT).show()
     }
 
     private fun showTabsSheet() {

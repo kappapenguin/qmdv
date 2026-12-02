@@ -194,5 +194,22 @@
             android:text="@string/display_hide_bars"
             android:textColor="?attr/colorOnSurface"
             android:textSize="15sp" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="8dp"
+            android:background="?attr/colorOutlineVariant" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/displayClearCache"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginStart="12dp"
+            android:layout_marginEnd="12dp"
+            android:gravity="center_vertical|start"
+            android:text="@string/display_clear_cache"
+            android:textSize="15sp" />
     </LinearLayout>
 </ScrollView>

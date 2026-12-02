@@ -482,6 +482,17 @@ pub struct WebEngine {
     book: RequestBook,
 }
 
+/// Remove the per-user WebView2 data directory (Mermaid/KaTeX render cache).
+///
+/// Best effort: the helper processes may still hold files, in which case the
+/// leftovers are removed on the next successful call. Call this only after the
+/// engine has been dropped.
+pub fn clear_data_directory() {
+    if let Some(path) = user_data_directory() {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
 /// Per-user WebView2 data directory. Bundled applications installed under
 /// `Program Files` must not try to write their user data next to the binary.
 fn user_data_directory() -> Option<PathBuf> {
