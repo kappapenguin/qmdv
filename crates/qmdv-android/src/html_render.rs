@@ -173,6 +173,10 @@ pub fn render_markdown_json(markdown: &str, dark: bool) -> String {
 
 /// Render a source file as a line-numbered, syntax-highlighted HTML page.
 pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
+    // Markdown と同じ 4MiB 上限をコードページにも適用する。Kotlin 側は上限より
+    // 数バイト多く読むため、超過時は UTF-8 境界で切り詰めてバナーを表示する
+    //（以前は行数上限だけで、行数が少ない巨大ファイルは黙って切れていた）。
+    let (source, truncated) = clamp_source(source, MAX_MARKDOWN_BYTES);
     let lines = LineSource::from_text(source);
     let total = lines.line_count();
     let limit = total.min(MAX_RENDER_LINES);
@@ -199,6 +203,14 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
     let mut styles = StyleRegistry::default();
 
     let mut body = String::with_capacity(bytes.min(256 * 1024) + 1024);
+    if truncated {
+        writeln!(
+            body,
+            "<p class=\"qmdv-truncated\">入力が大きすぎるため先頭 {} MiB のみ表示します</p>",
+            MAX_MARKDOWN_BYTES / (1024 * 1024)
+        )
+        .ok();
+    }
     body.push_str("<div class=\"qmdv-code-file-wrap\">\n");
     body.push_str("<div class=\"qmdv-file-header\">");
     if !filename.is_empty() {
@@ -1638,14 +1650,13 @@ html[data-wrap="1"] .qmdv-code-file .lc {
     display: none;
     align-items: center;
     gap: 8px;
-    height: 34px;
-    padding: 0 14px;
+    min-height: 34px;
+    padding: 6px 14px;
     font-size: 12px;
     font-weight: 600;
     color: var(--muted);
     background: var(--bg);
     border-bottom: 1px solid var(--border-muted);
-    overflow: hidden;
     white-space: nowrap;
     pointer-events: none;
     -webkit-user-select: none;
@@ -1901,6 +1912,18 @@ const SCRIPT: &str = r#"
   var lightboxSuppressBackdrop = false;
   var lightboxBodyOverflow = "";
 
+  // Report the overlay state to the Android host so the system back gesture
+  // closes the lightbox before leaving the document. Optional in a browser.
+  function notifyLightbox(open) {
+    try {
+      if (window.QmdvHost && typeof window.QmdvHost.setLightboxOpen === "function") {
+        window.QmdvHost.setLightboxOpen(!!open);
+      }
+    } catch (error) {
+      // No host bridge (tests / desktop browser): nothing to notify.
+    }
+  }
+
   function lightboxPointersList() {
     var list = [];
     for (var key in lightboxPointers) {
@@ -2022,7 +2045,15 @@ const SCRIPT: &str = r#"
     lightboxSuppressBackdrop = false;
     document.body.style.overflow = lightboxBodyOverflow;
     document.removeEventListener("keydown", onLightboxKeydown);
+    notifyLightbox(false);
   }
+
+  // Called by the Android back handler. Returns whether a lightbox was open.
+  window.qmdvCloseLightbox = function () {
+    if (!lightbox || !lightbox.classList.contains("is-open")) { return false; }
+    closeLightbox();
+    return true;
+  };
 
   function createLightbox() {
     var el = document.createElement("div");
@@ -2139,6 +2170,7 @@ const SCRIPT: &str = r#"
     lightboxBodyOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     lightbox.classList.add("is-open");
+    notifyLightbox(true);
     document.addEventListener("keydown", onLightboxKeydown);
     var closeButton = lightbox.querySelector('[data-action="close"]');
     if (closeButton && closeButton.focus) { closeButton.focus(); }
@@ -2164,11 +2196,16 @@ const SCRIPT: &str = r#"
       theme = "amoled";
     }
     if (root.getAttribute("data-theme") === theme) { return; }
+    // Mermaid only has a light/dark palette; dark and AMOLED share "dark".
+    var previousMermaidTheme = mermaidTheme();
     root.setAttribute("data-theme", theme);
     // The lightbox shows a detached clone; close it rather than leaving a
     // diagram in the old palette on screen.
     closeLightbox();
     if (diagrams.length === 0) { return; }
+    // AMOLED と dark は実効 Mermaid テーマが同じなので再描画しない
+    //（再描画するとスクロール位置の図が一瞬消える）。
+    if (mermaidTheme() === previousMermaidTheme) { return; }
     // Drop in-flight renders and re-render the diagrams near the viewport.
     // Off-screen diagrams keep their old output and refresh when they scroll
     // back into range (the observer sees the stale theme attribute).
@@ -2194,14 +2231,19 @@ const SCRIPT: &str = r#"
       "h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]"
     );
     var current = "";
+    var firstVisible = "";
     for (var i = 0; i < headings.length; i++) {
-      if (headings[i].getBoundingClientRect().top <= 24) {
+      var rect = headings[i].getBoundingClientRect();
+      // 閉じた <details> 内の見出しは幅・高さ 0 で top も 0 を返すため飛ばす。
+      if (rect.width === 0 && rect.height === 0) { continue; }
+      if (!firstVisible) { firstVisible = headings[i].id; }
+      if (rect.top <= 24) {
         current = headings[i].id;
       } else {
         break;
       }
     }
-    if (!current && headings.length > 0) { current = headings[0].id; }
+    if (!current) { current = firstVisible; }
     return current;
   };
 
@@ -2239,7 +2281,10 @@ const SCRIPT: &str = r#"
     // Last heading whose top has scrolled past the badge.
     var current = null;
     for (var i = 0; i < headings.length; i++) {
-      if (headings[i].getBoundingClientRect().top <= 4) {
+      var rect = headings[i].getBoundingClientRect();
+      // 閉じた <details> 内は幅・高さ 0 / top 0 になるので現在章にしない。
+      if (rect.width === 0 && rect.height === 0) { continue; }
+      if (rect.top <= 4) {
         current = headings[i];
       } else {
         break;
@@ -2269,13 +2314,15 @@ const SCRIPT: &str = r#"
 
   window.qmdvSetChapterBadge = function (enabled) {
     root.setAttribute("data-chapter", enabled ? "1" : "0");
-    if (chapterBadge) {
-      if (!enabled) {
+    if (!enabled) {
+      if (chapterBadge) {
         chapterBadge.classList.remove("is-visible");
-      } else {
-        scheduleChapterBadge();
       }
+      return;
     }
+    // OFF で読み込まれたページはバッジ DOM がまだ存在しない。ON にした時点で
+    // updateChapterBadge に生成・表示させる（以前は何も起きなかった）。
+    scheduleChapterBadge();
   };
 
   window.qmdvScrollToAnchor = function (slug) {
@@ -2610,6 +2657,21 @@ mod tests {
             !page.contains("<p class=\"qmdv-truncated\">"),
             "unexpected truncation"
         );
+    }
+
+    #[test]
+    fn oversized_code_is_truncated_with_a_banner() {
+        // 300-byte lines stay below MAX_RENDER_LINES, so only the new byte
+        // clamp can produce the banner (the old code silently cut the tail).
+        let line = "a".repeat(300) + "\n";
+        let source = line.repeat(MAX_MARKDOWN_BYTES / line.len() + 16);
+        assert!(source.len() > MAX_MARKDOWN_BYTES);
+        let page = render_code(&source, "large.txt", false);
+        assert!(
+            page.contains("<p class=\"qmdv-truncated\">"),
+            "banner missing"
+        );
+        assert!(page.contains("先頭 4 MiB"), "banner text missing");
     }
 
     #[test]

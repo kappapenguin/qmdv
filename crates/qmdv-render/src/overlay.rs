@@ -135,15 +135,7 @@ pub fn draw_autoscroll_indicator_in(
         AUTOSCROLL_INDICATOR_RADIUS
     };
     let accent = theme.link;
-    let clip = Clip::from_rect(
-        Rect::new(
-            clip.x.max(0.0),
-            clip.y.max(0.0),
-            clip.width.min(canvas.width() as f32),
-            clip.height.min(canvas.height() as f32),
-        ),
-        canvas,
-    );
+    let clip = Clip::from_rect(clip, canvas);
 
     // Translucent accent disc with a slightly stronger rim.
     draw_disc(
@@ -393,6 +385,28 @@ mod tests {
         assert!(
             !painted(&canvas, 50, 40),
             "the right half (tab bar / sidebar area) stays untouched"
+        );
+    }
+
+    #[test]
+    fn negative_clip_coordinates_keep_the_right_edge() {
+        let theme = Theme::light();
+        let mut canvas = Canvas::new(80, 80);
+        canvas.fill(Color::rgb(0, 0, 0));
+        // The clip starts left of the surface, but its right edge is still
+        // x=40: clamping the origin must shrink the width, not shift the edge.
+        draw_autoscroll_indicator_in(
+            &mut canvas.as_mut(),
+            40.0,
+            40.0,
+            18.0,
+            &theme,
+            Rect::new(-20.0, 0.0, 60.0, 80.0),
+        );
+        assert!(painted(&canvas, 35, 40), "inside the clip is painted");
+        assert!(
+            !painted(&canvas, 50, 40),
+            "content right of x=40 stays untouched"
         );
     }
 }

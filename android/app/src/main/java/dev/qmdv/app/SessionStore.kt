@@ -1,8 +1,11 @@
 package dev.qmdv.app
 
+import android.net.Uri
+import android.provider.DocumentsContract
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 /** One restorable tab. Only SAF `content://` documents are ever stored. */
 data class SavedTab(
@@ -270,7 +273,102 @@ object SessionStore {
 
     fun save(file: File, state: SessionState) {
         file.parentFile?.mkdirs()
-        file.writeText(encode(state), Charsets.UTF_8)
+        val payload = encode(state)
+        // 一時ファイルに書いてから差し替える。書き込み途中でプロセスが死んでも
+        // 壊れた JSON を残して全タブを失わないようにする。
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(payload, Charsets.UTF_8)
+        if (!tmp.renameTo(file)) {
+            // 一部のファイルシステムは既存ファイルへの rename を拒否する。
+            // Files.move にフォールバックし、可能なら ATOMIC_MOVE を使う。
+            val source = tmp.toPath()
+            val target = file.toPath()
+            try {
+                java.nio.file.Files.move(
+                    source,
+                    target,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: Exception) {
+                java.nio.file.Files.move(
+                    source,
+                    target,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // SAF grant coverage
+    // ------------------------------------------------------------------
+
+    /**
+     * Identifies the persisted SAF tree that owns [uri], or `null` when the URI
+     * is not tree-based.
+     *
+     * `OpenDocumentTree` grants a *tree* URI (`…/tree/<id>`), while files opened
+     * inside it have a *document* URI (`…/tree/<id>/document/<id>`).
+     * `DocumentsContract.getTreeDocumentId` returns `<id>` for both forms, so
+     * comparing authority + tree id lets a child inherit its tree's grant.
+     */
+    internal fun treeGrantKey(uri: Uri): String? {
+        if (!DocumentsContract.isTreeUri(uri)) {
+            return null
+        }
+        val authority = uri.authority?.lowercase(Locale.ROOT) ?: return null
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+            // Fallback for providers whose tree URI is shaped like a document.
+            ?: runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+            ?: return null
+        return "$authority/$treeId"
+    }
+
+    /**
+     * Canonical `…/tree/<id>` URI for a SAF tree or a document inside one.
+     *
+     * Older sessions stored `DocumentFile.uri` (a document URI), which
+     * `DocumentFile.fromTreeUri` does not rebuild correctly. Normalising it
+     * here keeps the tree restorable after an upgrade.
+     */
+    internal fun treeUriOf(uri: Uri): Uri? {
+        if (!DocumentsContract.isTreeUri(uri)) {
+            return null
+        }
+        // `tree/<id>` already is the persisted form.
+        if (uri.pathSegments.size == 2) {
+            return uri
+        }
+        val authority = uri.authority ?: return null
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+            ?: return null
+        return runCatching {
+            DocumentsContract.buildTreeDocumentUri(authority, treeId)
+        }.getOrNull()
+    }
+
+    /**
+     * Whether [uriText] is covered by any persisted [grants]: either an exact
+     * match or a document inside a tree whose tree URI was granted.
+     *
+     * This replaces the old exact-match check, which dropped every file opened
+     * from a SAF folder after a restart (the persisted grant names the tree,
+     * not each document).
+     */
+    internal fun isGrantedUri(uriText: String, grants: Collection<String>): Boolean {
+        if (uriText in grants) {
+            return true
+        }
+        val uri = runCatching { Uri.parse(uriText) }.getOrNull() ?: return false
+        val key = treeGrantKey(uri) ?: return false
+        return grants.any { grant ->
+            val grantUri = runCatching { Uri.parse(grant) }.getOrNull() ?: return@any false
+            // Only a pure tree grant (`.../tree/<id>`, two path segments)
+            // covers its documents. A persisted single-document URI inside a
+            // tree must not be widened to the whole tree.
+            grantUri.pathSegments.size == 2 && treeGrantKey(grantUri) == key
+        }
     }
 
     private fun clampActive(index: Int, tabs: List<SavedTab>): Int =

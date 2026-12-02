@@ -380,6 +380,13 @@ enum UserEvent {
         generation: u64,
         result: Result<String, String>,
     },
+    /// A background re-read for an on-disk change finished.
+    ReloadReady {
+        path: PathBuf,
+        generation: u64,
+        attempts_left: u8,
+        result: Result<String, String>,
+    },
     /// A background image decode finished.
     ImageReady {
         key: ImageKey,
@@ -391,6 +398,8 @@ enum UserEvent {
     },
     /// `settings.json` was created/modified outside the app.
     SettingsChanged,
+    /// The background WebView2 cache deletion finished (or gave up retrying).
+    WebCacheCleared,
 }
 
 /// Syntactically parsed command line (no filesystem access).
@@ -718,6 +727,14 @@ fn main() {
 /// Files larger than this are read on a worker thread so the first frame and
 /// window creation never block on I/O/decoding (P2-1).
 const ASYNC_LOAD_BYTES: u64 = 256 * 1024;
+
+/// Maximum number of background document reads at once.
+///
+/// Opening many huge files from the command line (or a duplicated window)
+/// used to spawn one thread and one full file buffer per tab. Queuing beyond
+/// this keeps the I/O and parse bursts bounded; the queued reads start as the
+/// running ones finish.
+const MAX_CONCURRENT_DOCUMENT_LOADS: usize = 3;
 
 /// Delay before the `--bench-steady` memory snapshot (lets fonts, document
 /// loads and paint settle).
@@ -1554,14 +1571,12 @@ impl ChunkView {
         if self.key.as_ref() != Some(&key) {
             self.key = Some(key);
             self.heights = Self::initial_heights(chunked, theme);
-            let parsed: Vec<(usize, Document)> = self
-                .parsed
-                .iter()
-                .map(|(index, doc)| (*index, doc.clone()))
-                .collect();
-            for (index, doc) in parsed {
+            // Split the borrows: parsed sections only need a shared borrow
+            // while their measured heights are written back, so the whole
+            // cache does not have to be cloned on every resize.
+            for (&index, doc) in &self.parsed {
                 if let Some(height) = self.heights.get_mut(index) {
-                    *height = estimate_document_height(&doc, width, theme, None)
+                    *height = estimate_document_height(doc, width, theme, None)
                         .max(theme.line_height_for(theme.base_font_size));
                 }
             }
@@ -1580,6 +1595,21 @@ impl ChunkView {
     /// Whole-document Y where section `index` starts.
     fn section_top(&self, index: usize) -> f32 {
         self.heights.iter().take(index).sum()
+    }
+
+    /// One-pass cumulative start offset of every section.
+    ///
+    /// Callers that need many section tops (the outline asks for every
+    /// heading) use this instead of `section_top`, which would rescan the
+    /// heights array once per heading (O(headings × sections)).
+    fn cumulative_tops(&self) -> Vec<f32> {
+        let mut tops = Vec::with_capacity(self.heights.len());
+        let mut top = 0.0;
+        for height in &self.heights {
+            tops.push(top);
+            top += *height;
+        }
+        tops
     }
 
     /// Section containing whole-document Y `y`.
@@ -1607,6 +1637,7 @@ impl ChunkView {
         index: usize,
         width: f32,
         theme: &Theme,
+        protect: (usize, usize),
     ) {
         if self.parsed.contains_key(&index) {
             self.touch(index);
@@ -1622,16 +1653,33 @@ impl ChunkView {
         }
         self.parsed.insert(index, doc);
         self.order.push_back(index);
+        self.trim_cache(protect);
+    }
+
+    /// Evict least-recently-used sections outside `protect` (and outside the
+    /// current composite) until the cache fits.
+    ///
+    /// The old composite and the range currently being built are both
+    /// protected: evicting them mid-build used to drop sections that the
+    /// composite still needed (visible as missing content when 9+ sections were
+    /// requested at once).
+    fn trim_cache(&mut self, protect: (usize, usize)) {
+        let composite = self
+            .composite
+            .as_ref()
+            .map(|composite| (composite.first, composite.end));
         while self.order.len() > CHUNK_CACHE_SECTIONS {
-            let Some(old) = self.order.pop_front() else {
+            let victim = self.order.iter().position(|index| {
+                let protected = (*index >= protect.0 && *index < protect.1)
+                    || composite.is_some_and(|(first, end)| *index >= first && *index < end);
+                !protected
+            });
+            let Some(position) = victim else {
+                // Everything cached is currently needed; keep it.
                 break;
             };
-            let in_composite = self
-                .composite
-                .as_ref()
-                .is_some_and(|composite| old >= composite.first && old < composite.end);
-            if !in_composite {
-                self.parsed.remove(&old);
+            if let Some(index) = self.order.remove(position) {
+                self.parsed.remove(&index);
             }
         }
     }
@@ -1669,7 +1717,7 @@ impl ChunkView {
         }
 
         for index in desired_first..desired_end {
-            self.parse_section(chunked, index, width, theme);
+            self.parse_section(chunked, index, width, theme, (desired_first, desired_end));
         }
 
         let mut doc = Document::default();
@@ -1697,7 +1745,29 @@ impl ChunkView {
             doc,
             section_blocks,
         });
+        // The old composite is gone: release sections that are neither in the
+        // new range nor needed by the next prefetch.
+        self.trim_cache((desired_first, desired_end));
         true
+    }
+
+    /// Whole-document scroll correction that keeps the viewport anchored when
+    /// section heights above it change (estimate → parsed/measured).
+    ///
+    /// `anchor_section` / `anchor_offset` must be captured *before* the heights
+    /// are updated: the same point in the document is then restored at its new
+    /// Y, so the text under the cursor does not jump while scrolling.
+    fn anchored_scroll(&self, scroll_y: f32, anchor_section: usize, anchor_offset: f32) -> f32 {
+        if self.heights.is_empty() || anchor_section >= self.heights.len() {
+            return 0.0;
+        }
+        let desired = self.section_top(anchor_section) + anchor_offset;
+        let correction = desired - scroll_y;
+        if correction.is_finite() {
+            correction
+        } else {
+            0.0
+        }
     }
 
     /// Replace section height estimates with the heights shaped this frame.
@@ -1734,9 +1804,21 @@ impl ChunkView {
         theme: &Theme,
     ) -> Option<f32> {
         let section = chunked.headings().get(index)?.section;
-        self.parse_section(chunked, section, width, theme);
+        self.parse_section(
+            chunked,
+            section,
+            width,
+            theme,
+            (section.saturating_sub(1), section + 1),
+        );
         if section > 0 {
-            self.parse_section(chunked, section - 1, width, theme);
+            self.parse_section(
+                chunked,
+                section - 1,
+                width,
+                theme,
+                (section - 1, section + 1),
+            );
         }
         self.heading_top(chunked, index, width, theme)
     }
@@ -1754,9 +1836,25 @@ impl ChunkView {
         width: f32,
         theme: &Theme,
     ) -> Option<f32> {
+        let tops = self.cumulative_tops();
+        self.heading_top_in(chunked, index, width, theme, &tops)
+    }
+
+    /// [`ChunkView::heading_top`] with precomputed cumulative section tops.
+    fn heading_top_in(
+        &self,
+        chunked: &ChunkedMarkdown,
+        index: usize,
+        width: f32,
+        theme: &Theme,
+        tops: &[f32],
+    ) -> Option<f32> {
         let heading = chunked.headings().get(index)?;
         let section = chunked.sections().get(heading.section)?;
-        let start = self.section_top(heading.section);
+        // `estimate_block_height` expects the text width *inside* the page
+        // margins (the same width `estimate_document_height` uses).
+        let content_width = (width - theme.margin * 2.0).max(1.0);
+        let start = tops.get(heading.section).copied().unwrap_or(0.0);
         if let Some(doc) = self.parsed.get(&heading.section) {
             // Parsed section block line numbers are 1-based *inside the slice*.
             let line_offset = section.start_line.saturating_sub(1);
@@ -1767,7 +1865,7 @@ impl ChunkView {
                 if first <= heading.line && heading.line <= last {
                     return Some(y);
                 }
-                y += estimate_block_height(block, width, theme, None);
+                y += estimate_block_height(block, content_width, theme, None);
             }
             return Some(y);
         }
@@ -2800,11 +2898,14 @@ impl WindowState {
             }
             let view = self.chunk_views.entry(id).or_default();
             view.ensure(&chunked, hash, width, &theme);
+            // Compute the section offsets once; the previous implementation
+            // summed the height array per heading (O(headings × sections)).
+            let tops = view.cumulative_tops();
             let mut active = None;
             let mut rows = Vec::with_capacity(chunked.headings().len());
             for (index, heading) in chunked.headings().iter().enumerate() {
                 let top = view
-                    .heading_top(&chunked, index, width, &theme)
+                    .heading_top_in(&chunked, index, width, &theme, &tops)
                     .unwrap_or(0.0);
                 if top <= target {
                     active = Some(index);
@@ -2985,13 +3086,18 @@ impl WindowState {
     /// documents use the parsed AST directly.
     fn code_block_text(&self, block: usize) -> Option<String> {
         let id = self.tabs.active_id()?;
-        if let Some(composite) = self
-            .chunk_views
-            .get(&id)
-            .and_then(|view| view.composite.as_ref())
-        {
-            if let Some(text) = composite.doc.code_block_text(block) {
-                return Some(text.to_owned());
+        // A stale `ChunkView` can survive a reload that shrank the file below
+        // the chunk threshold; only consult it while the tab is chunked.
+        let chunked = self.tabs.tab(id).is_some_and(|tab| tab.chunked.is_some());
+        if chunked {
+            if let Some(composite) = self
+                .chunk_views
+                .get(&id)
+                .and_then(|view| view.composite.as_ref())
+            {
+                if let Some(text) = composite.doc.code_block_text(block) {
+                    return Some(text.to_owned());
+                }
             }
         }
         self.tabs
@@ -3473,9 +3579,21 @@ impl WindowState {
             // Use the parsed block height when the target section has not been
             // displayed yet (the coarse line estimate is inaccurate enough to
             // land a screen or two away in long sections).
-            view.parse_section(&chunked, section_index, width, &theme);
+            view.parse_section(
+                &chunked,
+                section_index,
+                width,
+                &theme,
+                (section_index.saturating_sub(1), section_index + 1),
+            );
             if section_index > 0 {
-                view.parse_section(&chunked, section_index - 1, width, &theme);
+                view.parse_section(
+                    &chunked,
+                    section_index - 1,
+                    width,
+                    &theme,
+                    (section_index - 1, section_index + 1),
+                );
             }
             let bytes = section.byte_range.len().max(1) as f32;
             let fraction = (range.start.saturating_sub(section.byte_range.start) as f32 / bytes)
@@ -4045,8 +4163,15 @@ impl WindowState {
             eprintln!("qmdv: failed to acquire the window buffer");
             return;
         };
-        let canvas = &mut CanvasMut::new(self.physical_w, self.physical_h, &mut buffer);
+        let Some(mut canvas) = CanvasMut::try_new(self.physical_w, self.physical_h, &mut buffer)
+        else {
+            // The OS buffer can be smaller than the window for a frame during
+            // a resize; skip this frame instead of aborting in release.
+            return;
+        };
+        let canvas = &mut canvas;
 
+        let mut need_redraw = false;
         if !fonts_loaded {
             // First frame: background only (fonts are loaded lazily afterwards).
             canvas.fill(self.theme.background);
@@ -4054,6 +4179,7 @@ impl WindowState {
             // Clone the Arc (cheap) before borrowing the renderer; the job may
             // still be in flight, in which case the code view draws plain text.
             let code_job = active.and_then(|id| self.code_highlights.get(&id).cloned());
+            let mut scroll_correction = 0.0f32;
             if let Some(id) = active {
                 if let (Some(tab), Some(renderer)) =
                     (self.tabs.tab(id), self.renderers.get_mut(&id))
@@ -4087,16 +4213,37 @@ impl WindowState {
                         }
                     } else if let Some(chunked) = tab.chunked.clone() {
                         let theme = self.theme;
+                        let hash = tab.content_hash;
                         let view = self.chunk_views.entry(id).or_default();
+                        // `ensure` may be reached earlier via scroll/extent
+                        // queries, but the recent view skips those: guarantee
+                        // the section heights exist before the composite is
+                        // built (or the body would silently render empty).
+                        view.ensure(&chunked, hash, content_w, &theme);
+                        // Capture the anchor before parsing / measuring can
+                        // change the heights of sections above the viewport.
+                        let anchor_section = view.section_at_y(scroll_y);
+                        let anchor_offset = scroll_y - view.section_top(anchor_section);
                         let rebuilt =
                             view.ensure_composite(&chunked, scroll_y, content_h, content_w, &theme);
                         if rebuilt {
                             // Block ids are dense per slice; never let the
                             // renderer carry measurements from the old range.
+                            // The code-highlight cache is keyed by
+                            // (block id, pointer, length) too, so a freed
+                            // string whose address is reused could otherwise
+                            // show another section's code.
                             renderer.clear_layout();
+                            renderer.clear_code_block_styles();
                         }
+                        // Parsing the visible section may already have changed
+                        // its estimated height. Apply that correction before
+                        // drawing so the frame does not jump by one frame.
+                        let parse_correction =
+                            view.anchored_scroll(scroll_y, anchor_section, anchor_offset);
+                        let effective_scroll = scroll_y + parse_correction;
                         if let Some(composite) = view.composite.as_ref() {
-                            let local_scroll = (scroll_y - composite.start_y).max(0.0);
+                            let local_scroll = (effective_scroll - composite.start_y).max(0.0);
                             renderer.render_in_marked_offset(
                                 fonts,
                                 Frame {
@@ -4113,6 +4260,12 @@ impl WindowState {
                                 composite.start_y,
                             );
                             view.apply_measured(renderer);
+                            let measured_correction = view.anchored_scroll(
+                                effective_scroll,
+                                anchor_section,
+                                anchor_offset,
+                            );
+                            scroll_correction = parse_correction + measured_correction;
                         } else {
                             canvas.fill(theme.background);
                         }
@@ -4135,6 +4288,12 @@ impl WindowState {
                 }
             } else {
                 canvas.fill(self.theme.background);
+            }
+            if scroll_correction.abs() > 0.01 {
+                if let Some(tab) = active.and_then(|id| self.tabs.tab_mut(id)) {
+                    tab.scroll_y = (tab.scroll_y + scroll_correction).max(0.0);
+                }
+                need_redraw = true;
             }
 
             draw_tab_bar_at(fonts, canvas, &items, &layout, &self.theme, tab_bar_top);
@@ -4307,17 +4466,16 @@ impl WindowState {
                 .tabs
                 .active_id()
                 .and_then(|id| self.renderers.get(&id))
-                .and_then(|renderer| {
-                    let start = renderer.position_at_document(anchor.0, anchor.1)?;
-                    let end = renderer.position_at_document(focus.0, focus.1)?;
-                    Some(Selection::new(start, end))
-                }),
+                .and_then(|renderer| renderer.selection_at_document(anchor, focus)),
             _ => None,
         };
 
         // The canvas wrote straight into softbuffer's XRGB buffer: present it
         // without any per-frame RGBA→u32 conversion.
         buffer.present().ok();
+        if need_redraw {
+            self.request_redraw();
+        }
 
         // Measurements may have changed the document height; re-clamp and
         // schedule one more frame if the scroll position moved.
@@ -4371,8 +4529,19 @@ struct App {
     /// Newest generation requested per normalized path; older results are
     /// discarded in `on_document_ready`.
     pending_loads: HashMap<String, u64>,
+    /// Background document reads currently in flight (bounded by
+    /// [`MAX_CONCURRENT_DOCUMENT_LOADS`]).
+    active_document_loads: usize,
+    /// Reads waiting for a free worker slot, started by `pump_document_loads`.
+    queued_document_loads: VecDeque<(PathBuf, u64)>,
     watcher: Option<FileWatcher>,
     pending_reloads: Vec<PendingReload>,
+    /// Normalized keys of large files currently being re-read on a worker,
+    /// mapped to the generation of that read. A newer change invalidates the
+    /// in-flight read so its result cannot overwrite fresher content.
+    reload_reads: HashMap<String, u64>,
+    /// Monotonic generation for background reload reads.
+    next_reload_generation: u64,
     /// Normalized keys of every open tab path, refreshed with the watches so
     /// unrelated filesystem events return before touching any tab.
     open_path_keys: HashSet<String>,
@@ -4400,6 +4569,9 @@ struct App {
     web_wanted: bool,
     /// WebView creation failed; the Pure Rust renderers stay in use.
     web_failed: bool,
+    /// The WebView2 profile is being deleted in the background; do not create a
+    /// new engine (which would recreate the directory) until it finishes.
+    web_cache_clearing: bool,
     /// Requests waiting for the lazily created WebView.
     web_mermaid_queue: Vec<MermaidRequest>,
     web_math_queue: Vec<MathRequest>,
@@ -4502,8 +4674,12 @@ impl App {
             proxy,
             doc_generation: Arc::new(AtomicU64::new(0)),
             pending_loads: HashMap::new(),
+            active_document_loads: 0,
+            queued_document_loads: VecDeque::new(),
             watcher: None,
             pending_reloads: Vec::new(),
+            reload_reads: HashMap::new(),
+            next_reload_generation: 1,
             open_path_keys: HashSet::new(),
             clipboard: None,
             highlight_started: false,
@@ -4515,6 +4691,7 @@ impl App {
             web: None,
             web_wanted: false,
             web_failed: false,
+            web_cache_clearing: false,
             web_mermaid_queue: Vec::new(),
             web_math_queue: Vec::new(),
             settings,
@@ -4829,6 +5006,11 @@ impl App {
     fn clear_caches(&mut self, window_id: WindowId) {
         self.images.clear();
         self.fonts.clear_glyph_cache();
+        // Drop queued/in-flight engine jobs and highlight tasks so nothing
+        // re-populates a cache we just cleared.
+        self.pending_highlights.clear();
+        self.web_mermaid_queue.clear();
+        self.web_math_queue.clear();
         for state in self.windows.values_mut() {
             for renderer in state.renderers.values_mut() {
                 renderer.clear_layout();
@@ -4836,20 +5018,43 @@ impl App {
             }
             state.chunk_views.clear();
             state.code_highlights.clear();
+            state.search.invalidate();
+            state.clear_selection();
         }
         // Drop the WebView before deleting its profile directory so the helper
-        // processes can release the files (best effort).
+        // processes can release the files.
         self.web = None;
         self.web_wanted = false;
         self.web_failed = false;
-        web_engine::clear_data_directory();
+        // WebView2 helpers can hold the profile lock for a few hundred ms after
+        // Drop. Delete once here; if it fails, retry in the background and gate
+        // `ensure_web` so a redraw cannot recreate the directory mid-delete.
+        if self.web_cache_clearing {
+            // A deletion is already running; a best-effort attempt is enough
+            // (the existing thread will post WebCacheCleared).
+            let _ = web_engine::clear_data_directory();
+        } else if web_engine::clear_data_directory() {
+            self.web_cache_clearing = false;
+        } else {
+            self.web_cache_clearing = true;
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if web_engine::clear_data_directory() {
+                        break;
+                    }
+                }
+                let _ = proxy.send_event(UserEvent::WebCacheCleared);
+            });
+        }
         if let Some(state) = self.windows.get_mut(&window_id) {
             state.code_notice = Some((
                 "キャッシュを削除しました".to_owned(),
                 Instant::now() + Duration::from_millis(CODE_NOTICE_MS),
             ));
-            state.request_redraw();
         }
+        self.request_redraw_all();
     }
 
     /// Open `settings.json` with the OS handler, writing it first if needed.
@@ -5173,7 +5378,7 @@ impl App {
 
     /// Create the shared Mermaid/KaTeX WebView and drain the queued requests.
     fn ensure_web(&mut self, event_loop: &ActiveEventLoop) {
-        if self.windows.is_empty() || self.bench {
+        if self.windows.is_empty() || self.bench || self.web_cache_clearing {
             return;
         }
         if !self.web_wanted || self.web.is_some() || self.web_failed {
@@ -5461,10 +5666,11 @@ impl App {
             }
         }
         // Keep syntect's dumps (and code highlighting) off the startup and
-        // benchmark path; load them once on a worker thread instead. Only warm
-        // them up when an open tab can actually use the highlighter.
+        // `--bench-startup` path; load them once on a worker thread instead.
+        // `--bench-steady` measures the post-warm-up state, so it must load
+        // the highlighter like a normal session.
         if self.fonts_loaded
-            && !self.bench
+            && (!self.bench || self.bench_steady)
             && !self.highlight_started
             && self.any_tab_wants_highlighting()
         {
@@ -5609,8 +5815,15 @@ impl App {
         let show_recent = state.show_recent;
 
         let mut tabs = TabSet::new();
+        let mut async_paths: Vec<PathBuf> = Vec::new();
         for (path, placeholder) in &tab_specs {
             match path {
+                Some(path) if is_large_file(path) => {
+                    // Duplicating must not block on re-reading a huge file; show
+                    // the placeholder and let the shared load worker fill it.
+                    tabs.open_loading(path.clone());
+                    async_paths.push(path.clone());
+                }
                 Some(path) => {
                     tabs.open_path(path);
                 }
@@ -5641,6 +5854,9 @@ impl App {
             new_state.show_recent = show_recent;
             new_state.update_title();
             new_state.request_redraw();
+        }
+        for path in async_paths {
+            self.spawn_document_load(path);
         }
         self.sync_watches();
     }
@@ -5713,10 +5929,22 @@ impl App {
     ///
     /// The request gets a fresh generation so an older in-flight read for the
     /// same path (closed/reopened tab) cannot overwrite the newer content.
+    /// At most [`MAX_CONCURRENT_DOCUMENT_LOADS`] reads run at once; the rest
+    /// wait in `queued_document_loads` and start as running reads finish.
     fn spawn_document_load(&mut self, path: PathBuf) {
         let generation = self.doc_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.pending_loads
             .insert(normalize_path_key(&path), generation);
+        if self.active_document_loads >= MAX_CONCURRENT_DOCUMENT_LOADS {
+            self.queued_document_loads.push_back((path, generation));
+        } else {
+            self.start_document_load(path, generation);
+        }
+    }
+
+    /// Spawn one document-read worker (the caller respects the cap).
+    fn start_document_load(&mut self, path: PathBuf, generation: u64) {
+        self.active_document_loads += 1;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let result = read_text(&path).map_err(|e| e.to_string());
@@ -5726,6 +5954,22 @@ impl App {
                 result,
             });
         });
+    }
+
+    /// Start queued reads while worker slots are free.
+    ///
+    /// A queued request whose generation was superseded (the same path was
+    /// reopened) is dropped without touching the disk.
+    fn pump_document_loads(&mut self) {
+        while self.active_document_loads < MAX_CONCURRENT_DOCUMENT_LOADS {
+            let Some((path, generation)) = self.queued_document_loads.pop_front() else {
+                break;
+            };
+            if self.pending_loads.get(&normalize_path_key(&path)) != Some(&generation) {
+                continue;
+            }
+            self.start_document_load(path, generation);
+        }
     }
 
     /// Install a background-loaded file into every matching loading tab.
@@ -5739,11 +5983,33 @@ impl App {
         generation: u64,
         result: Result<String, String>,
     ) {
+        // The worker released its slot; a queued read may start immediately.
+        self.active_document_loads = self.active_document_loads.saturating_sub(1);
         if !is_current_load(&self.pending_loads, &path, generation) {
+            self.pump_document_loads();
             return;
         }
         self.pending_loads.remove(&normalize_path_key(&path));
 
+        // The same file can be open in several (duplicated) windows. Give the
+        // Own the string for the *last* matching tab and clone only for the
+        // earlier ones, so the common single-tab case never copies the whole
+        // document. Counting down (instead of remembering a HashMap iterator
+        // position) keeps this independent of iteration order.
+        let mut result = result;
+        let mut remaining: usize = self
+            .windows
+            .values()
+            .flat_map(|state| {
+                state.tabs.tabs().iter().filter(|tab| {
+                    tab.loading
+                        && tab
+                            .path
+                            .as_deref()
+                            .is_some_and(|open| same_path(open, &path))
+                })
+            })
+            .count();
         let mut finished = false;
         for state in self.windows.values_mut() {
             let ids: Vec<TabId> = state
@@ -5764,8 +6030,16 @@ impl App {
             }
             let active_id = state.tabs.active_id();
             for id in ids {
-                let installed = match &result {
-                    Ok(text) => state.tabs.finish_loading(id, text.clone()),
+                let owned = remaining == 1;
+                remaining = remaining.saturating_sub(1);
+                let installed = match &mut result {
+                    Ok(text) => {
+                        if owned {
+                            state.tabs.finish_loading(id, std::mem::take(text))
+                        } else {
+                            state.tabs.finish_loading(id, text.clone())
+                        }
+                    }
                     Err(message) => state.tabs.fail_loading(id, message.clone()),
                 };
                 if !installed {
@@ -5776,6 +6050,7 @@ impl App {
                     renderer.reset();
                 }
                 state.code_highlights.remove(&id);
+                state.chunk_views.remove(&id);
                 if active_id == Some(id) {
                     state.on_active_changed();
                 }
@@ -5783,6 +6058,7 @@ impl App {
             state.update_title();
             state.request_redraw();
         }
+        self.pump_document_loads();
         if finished {
             self.sync_watches();
             self.request_redraw_all();
@@ -5821,6 +6097,7 @@ impl App {
                                 renderer.reset();
                             }
                             state.code_highlights.remove(&id);
+                            state.chunk_views.remove(&id);
                         }
                     } else if let Ok(text) = read_text(&path) {
                         if state.tabs.reload(id, &text) {
@@ -5828,6 +6105,7 @@ impl App {
                                 renderer.reset();
                             }
                             state.code_highlights.remove(&id);
+                            state.chunk_views.remove(&id);
                         }
                     }
                 }
@@ -6037,6 +6315,7 @@ impl App {
             let keep: HashSet<TabId> = state.tabs.ids().into_iter().collect();
             state.renderers.retain(|id, _| keep.contains(id));
             state.code_highlights.retain(|id, _| keep.contains(id));
+            state.chunk_views.retain(|id, _| keep.contains(id));
             if was_active != state.tabs.active_id() {
                 state.on_active_changed();
             }
@@ -6059,6 +6338,7 @@ impl App {
         state.tabs.close_all();
         state.renderers.clear();
         state.code_highlights.clear();
+        state.chunk_views.clear();
         state.clear_selection();
         state.search.invalidate();
         let id = state.tabs.open_text(None, WELCOME_MD);
@@ -6959,6 +7239,7 @@ impl App {
                     }
                     // The old highlight job describes the old text.
                     state.code_highlights.remove(&id);
+                    state.chunk_views.remove(&id);
                     changed = true;
                     active_changed |= Some(id) == active;
                     reloaded.push((*window_id, id));
@@ -6999,11 +7280,30 @@ impl App {
             .partition(|pending| pending.due <= now);
         self.pending_reloads = remaining;
         for pending in ready {
+            let key = normalize_path_key(&pending.path);
             // The tab may have been closed while the reload was pending.
-            if !self
-                .open_path_keys
-                .contains(&normalize_path_key(&pending.path))
-            {
+            if !self.open_path_keys.contains(&key) {
+                continue;
+            }
+            // A newer change supersedes any read still in flight for this path,
+            // even if the file shrank below the large-file threshold meanwhile.
+            self.reload_reads.remove(&key);
+            if is_large_file(&pending.path) {
+                let generation = self.next_reload_generation;
+                self.next_reload_generation = self.next_reload_generation.wrapping_add(1).max(1);
+                self.reload_reads.insert(key, generation);
+                let proxy = self.proxy.clone();
+                let path = pending.path.clone();
+                let attempts_left = pending.attempts_left;
+                std::thread::spawn(move || {
+                    let result = read_text(&path).map_err(|error| error.to_string());
+                    let _ = proxy.send_event(UserEvent::ReloadReady {
+                        path,
+                        generation,
+                        attempts_left,
+                        result,
+                    });
+                });
                 continue;
             }
             match read_text(&pending.path) {
@@ -7669,11 +7969,14 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::FontsReady(db) => {
                 self.fonts.install_database(*db);
                 self.fonts_loaded = true;
-                // Font ids changed; every renderer must re-shape.
+                // Font ids changed; every renderer must re-shape. Chunked
+                // section heights and composites were measured with the old
+                // font metrics, so drop them too (they are rebuilt lazily).
                 for state in self.windows.values_mut() {
                     for renderer in state.renderers.values_mut() {
                         renderer.reset();
                     }
+                    state.chunk_views.clear();
                 }
                 self.request_redraw_all();
             }
@@ -7683,6 +7986,28 @@ impl ApplicationHandler<UserEvent> for App {
                 generation,
                 result,
             } => self.on_document_ready(path, generation, result),
+            UserEvent::ReloadReady {
+                path,
+                generation,
+                attempts_left,
+                result,
+            } => {
+                let key = normalize_path_key(&path);
+                // Ignore a result that a newer change already superseded.
+                if self.reload_reads.get(&key) == Some(&generation) {
+                    self.reload_reads.remove(&key);
+                    match result {
+                        Ok(text) => {
+                            self.apply_reload(&path, &text);
+                            self.sync_watches();
+                        }
+                        Err(_) if attempts_left > 0 => {
+                            self.schedule_retry(path, attempts_left - 1);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
             UserEvent::BenchSteady => {
                 let usage = bench::process_memory_usage();
                 if usage.is_empty() {
@@ -7694,6 +8019,16 @@ impl ApplicationHandler<UserEvent> for App {
                         usage.private_bytes as f64 / 1_048_576.0
                     );
                 }
+                // Steady-state benchmarks now load the lazy highlighter (see
+                // the redraw path); report whether it was warm at snapshot time.
+                println!(
+                    "steady: highlighter: {}",
+                    if self.highlight_ready {
+                        "ready"
+                    } else {
+                        "not ready"
+                    }
+                );
                 self.bench_steady_done = true;
                 // Re-enter the redraw path so `bench_should_exit` is observed.
                 self.request_redraw_all();
@@ -7704,6 +8039,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::WebIpc { body } => self.on_web_ipc(&body),
             UserEvent::SettingsChanged => self.on_settings_changed(),
+            UserEvent::WebCacheCleared => {
+                self.web_cache_clearing = false;
+                self.request_redraw_all();
+            }
         }
     }
 
@@ -8108,6 +8447,40 @@ mod tests {
         let composite = view.composite.as_ref().expect("composite");
         assert!(composite.first > 0);
         assert!(composite.start_y > 0.0);
+    }
+
+    #[test]
+    fn cumulative_section_tops_match_the_per_section_sum() {
+        let source = synthetic_markdown(600 * 1024);
+        let chunked = ChunkedMarkdown::build(Arc::from(source));
+        let theme = Theme::light();
+        let mut view = ChunkView::default();
+        view.total(&chunked, 1, 800.0, &theme);
+        assert!(view.heights.len() > 2);
+
+        let tops = view.cumulative_tops();
+        assert_eq!(tops.len(), view.heights.len());
+        let mut expected = 0.0;
+        for (index, top) in tops.iter().enumerate() {
+            assert!((top - expected).abs() < 0.01, "section {index} top");
+            assert!(
+                (view.section_top(index) - expected).abs() < 0.01,
+                "section_top({index}) must agree with the one-pass offsets"
+            );
+            expected += view.heights[index];
+        }
+        assert!((view.section_top(view.heights.len()) - expected).abs() < 0.01);
+
+        // The precomputed array must produce the same heading position as the
+        // convenience wrapper (which re-derives it).
+        let index = chunked.headings().len() / 2;
+        let with_offsets = view.heading_top_in(&chunked, index, 800.0, &theme, &tops);
+        let with_wrapper = view.heading_top(&chunked, index, 800.0, &theme);
+        match (with_offsets, with_wrapper) {
+            (Some(a), Some(b)) => assert!((a - b).abs() < 0.01),
+            (None, None) => {}
+            other => panic!("heading top mismatch: {other:?}"),
+        }
     }
 
     #[test]

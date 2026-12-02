@@ -72,7 +72,9 @@ import java.io.File
 import java.io.InputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * qmdv for Android: tabbed, read-only Markdown/code viewer backed by the Rust
@@ -127,12 +129,19 @@ class MainActivity : AppCompatActivity() {
     private var pendingSearch = ""
     private var suppressSearchWatcher = false
     private var backCallback: OnBackPressedCallback? = null
+    /** The Mermaid lightbox is a page-local overlay; back must close it first. */
+    private var lightboxOpen = false
 
     private var chromeHidden = false
     private var barScrollAccum = 0
 
     private val renderExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    /**
+     * Session writes live on their own executor so an in-flight SAF tree scan
+     * can never delay (or be cancelled together with) the `onPause` flush.
+     */
+    private val sessionExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var searchDebounce: Runnable? = null
 
@@ -144,6 +153,10 @@ class MainActivity : AppCompatActivity() {
     private var navFilterQuery = ""
 
     private var treeRoot: DocumentFile? = null
+    /** The raw `OpenDocumentTree` URI; [treeRoot]'s URI is a document URI. */
+    private var treeRootUri: Uri? = null
+    /** Invalidates in-flight scans so a stale tree cannot overwrite the adapter. */
+    private var treeGeneration = 0
     private val expandedTreeKeys = mutableSetOf<String>()
 
     /**
@@ -160,6 +173,7 @@ class MainActivity : AppCompatActivity() {
 
     private var navMode = DrawerMode.OUTLINE
     private var navSheet: BottomSheetDialog? = null
+    private var displaySheet: BottomSheetDialog? = null
     private var navTreeAdapter: TreeAdapter? = null
     private var navOutlineAdapter: OutlineAdapter? = null
     private var navRecentAdapter: RecentAdapter? = null
@@ -236,7 +250,10 @@ class MainActivity : AppCompatActivity() {
         setupBackNavigation()
         toolbar.setOnClickListener { showTabsSheet() }
 
-        val restored = savedInstanceState == null && restoreSession()
+        // セッションは毎回復元する。savedInstanceState だけではタブの URI 一覧
+        // を持てないため、旧実装ではプロセス再生成時にタブが消えていた。
+        // 起動インテント (ACTION_VIEW) の処理だけを初回起動に限定する。
+        val restored = restoreSession()
         if (savedInstanceState == null) {
             handleIntent(intent)
         }
@@ -306,17 +323,37 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         navSheet?.dismiss()
         tabsSheet?.dismiss()
+        displaySheet?.dismiss()
+        displaySheet = null
         renderExecutor.shutdownNow()
+        // `onPause` で投入したセッション保存を `shutdownNow` で捨てないように、
+        // 専用 executor は猶予付きで停止する。
+        shutdownGracefully(sessionExecutor, SESSION_SHUTDOWN_TIMEOUT_MS)
         ioExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
         // Detach before destroying so the WebView's internal views are torn down
         // while its parent still exists (destroying an attached WebView is
         // undefined behaviour on some OEM WebView builds).
         (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.removeJavascriptInterface("QmdvClipboard")
+        webView.removeJavascriptInterface("QmdvHost")
         webView.stopLoading()
         webView.webViewClient = WebViewClientCompat()
         webView.destroy()
         super.onDestroy()
+    }
+
+    /** Let [executor] drain its queue, interrupting it only after [timeoutMs]. */
+    private fun shutdownGracefully(executor: ExecutorService, timeoutMs: Long) {
+        executor.shutdown()
+        try {
+            if (!executor.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)) {
+                executor.shutdownNow()
+            }
+        } catch (_: InterruptedException) {
+            executor.shutdownNow()
+            Thread.currentThread().interrupt()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -443,6 +480,8 @@ class MainActivity : AppCompatActivity() {
         // The Markdown/code copy buttons call `window.QmdvClipboard.copy(...)`;
         // only that one method is exposed to the page.
         webView.addJavascriptInterface(ClipboardBridge(this), "QmdvClipboard")
+        // The Mermaid lightbox reports open/close so Android back can close it.
+        webView.addJavascriptInterface(LightboxBridge(), "QmdvHost")
         webView.setBackgroundColor(pageBackground())
         webView.isLongClickable = true
         webView.isFocusable = true
@@ -522,14 +561,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupBackNavigation() {
         // Disabled by default: the system owns the back gesture unless a
-        // transient UI (the search field) needs to consume it first.
+        // transient UI (the search field / Mermaid lightbox) needs it first.
         val callback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
-                if (searchBar.visibility == View.VISIBLE) {
-                    closeSearch()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
+                when {
+                    lightboxOpen -> closeLightbox()
+                    searchBar.visibility == View.VISIBLE -> closeSearch()
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
                 }
             }
         }
@@ -540,7 +581,19 @@ class MainActivity : AppCompatActivity() {
     private fun updateBackCallback() {
         // Never intercept back just because a document is open: closing tabs
         // is an explicit action in the tab sheet, not a side effect of back.
-        backCallback?.isEnabled = searchBar.visibility == View.VISIBLE
+        backCallback?.isEnabled =
+            lightboxOpen || searchBar.visibility == View.VISIBLE
+    }
+
+    /** Close the page-local Mermaid lightbox (no-op when it is already closed). */
+    private fun closeLightbox() {
+        lightboxOpen = false
+        webView.evaluateJavascript(
+            "(function(){try{if(window.qmdvCloseLightbox){" +
+                "return window.qmdvCloseLightbox();}}catch(e){}return false;})()",
+            null
+        )
+        updateBackCallback()
     }
 
     // ------------------------------------------------------------------
@@ -761,6 +814,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTab(tab: DocTab) {
         showChrome()
+        // The previous page's lightbox is gone once another tab is shown.
+        lightboxOpen = false
+        updateBackCallback()
         if (tab.html == null) {
             tab.renderedDark = darkTheme
             val placeholder = placeholderHtml("読み込み中…", tab.name, jsThemeName())
@@ -778,7 +834,29 @@ class MainActivity : AppCompatActivity() {
         pendingScroll = tab.scrollY
         pendingSearch = tab.searchQuery
         setSearchTextSilently(tab.searchQuery)
-        webView.loadDataWithBaseURL(BASE_URL, cached, "text/html", "utf-8", null)
+        // Cached HTML was rendered with whatever theme was active then. Patch
+        // only the root `data-theme` so switching back to the tab does not
+        // flash the old palette before `qmdvApplyTheme` runs.
+        webView.loadDataWithBaseURL(
+            BASE_URL,
+            rethemeCachedHtml(cached),
+            "text/html",
+            "utf-8",
+            null
+        )
+    }
+
+    /**
+     * Rewrite only the root `<html … data-theme="…">` attribute. The CSS
+     * selectors (`html[data-theme="dark"] …`) must keep every palette entry.
+     */
+    private fun rethemeCachedHtml(html: String): String {
+        val match = HTML_THEME_ATTRIBUTE.find(html) ?: return html
+        return html.substring(0, match.range.first) +
+            match.groupValues[1] +
+            jsThemeName() +
+            match.groupValues[2] +
+            html.substring(match.range.last + 1)
     }
 
     private fun saveActiveScroll() {
@@ -901,7 +979,13 @@ class MainActivity : AppCompatActivity() {
                     pendingScroll = tab.scrollY
                     pendingSearch = tab.searchQuery
                     setSearchTextSilently(tab.searchQuery)
-                    webView.loadDataWithBaseURL(BASE_URL, html, "text/html", "utf-8", null)
+                    webView.loadDataWithBaseURL(
+                        BASE_URL,
+                        rethemeCachedHtml(html),
+                        "text/html",
+                        "utf-8",
+                        null
+                    )
                 }
                 refreshUi()
             }
@@ -925,8 +1009,9 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Read at most [MAX_FILE_BYTES] (plus a few bytes so the Rust-side
-     * truncation banner can detect the overflow). UTF-8 boundaries are fixed
-     * by the native `clamp_source`, so a plain byte limit is safe here.
+     * truncation banner can detect the overflow). The last partial UTF-8
+     * sequence is padded with spaces (see [padIncompleteUtf8Tail]) so the page
+     * never ends with U+FFFD, while keeping the byte count above the limit.
      */
     private fun readLimited(input: InputStream): LimitedRead {
         val output = ByteArrayOutputStream()
@@ -953,7 +1038,56 @@ class MainActivity : AppCompatActivity() {
                 truncated = true
             }
         }
-        return LimitedRead(output.toByteArray(), truncated)
+        return LimitedRead(
+            output.toByteArray().also { bytes ->
+                if (truncated) {
+                    padIncompleteUtf8Tail(bytes)
+                }
+            },
+            truncated
+        )
+    }
+
+    /**
+     * When the byte limit cuts a multi-byte character, decoding the raw bytes
+     * would end the page with U+FFFD (`�`). Replace only the incomplete tail
+     * with spaces; the length still exceeds [MAX_FILE_BYTES], so the Rust
+     * `clamp_source` keeps emitting the truncation banner.
+     */
+    private fun padIncompleteUtf8Tail(bytes: ByteArray) {
+        val boundary = utf8Boundary(bytes)
+        if (boundary >= bytes.size) {
+            return
+        }
+        for (index in boundary until bytes.size) {
+            bytes[index] = ' '.code.toByte()
+        }
+    }
+
+    /** Largest prefix length of [bytes] that ends on a complete UTF-8 sequence. */
+    private fun utf8Boundary(bytes: ByteArray): Int {
+        if (bytes.isEmpty()) {
+            return 0
+        }
+        var index = bytes.size - 1
+        var continuations = 0
+        while (index > 0 && continuations < 3) {
+            val byte = bytes[index].toInt() and 0xff
+            if (byte and 0xC0 != 0x80) {
+                break
+            }
+            index--
+            continuations++
+        }
+        val lead = bytes[index].toInt() and 0xff
+        val needed = when {
+            lead and 0x80 == 0 -> 1
+            lead and 0xE0 == 0xC0 -> 2
+            lead and 0xF0 == 0xE0 -> 3
+            lead and 0xF8 == 0xF0 -> 4
+            else -> 1
+        }
+        return if (index + needed <= bytes.size) bytes.size else index
     }
 
     private fun parseToc(json: JSONObject?): List<TocItem> {
@@ -1609,6 +1743,10 @@ class MainActivity : AppCompatActivity() {
         if (isFinishing || isDestroyed) {
             return
         }
+        // Guard duplicate opens (a theme switch dismisses and reopens it).
+        if (displaySheet?.isShowing == true) {
+            return
+        }
         showChrome()
         val context = sheetContext()
         val dialog = BottomSheetDialog(context)
@@ -1688,6 +1826,12 @@ class MainActivity : AppCompatActivity() {
             clearCaches()
         }
 
+        displaySheet = dialog
+        dialog.setOnDismissListener {
+            if (displaySheet === dialog) {
+                displaySheet = null
+            }
+        }
         dialog.show()
     }
 
@@ -1762,7 +1906,11 @@ class MainActivity : AppCompatActivity() {
     private fun setTreeRoot(uri: Uri) {
         persistRead(uri)
         dirCache.clear()
+        // Keep the raw `tree/…` URI (what SAF persists) separate from the
+        // `DocumentFile` (whose `.uri` is a `tree/…/document/…` URI).
+        treeRootUri = uri
         treeRoot = DocumentFile.fromTreeUri(this, uri)
+        treeGeneration++
         expandedTreeKeys.clear()
         recordRecent(uri, displayName(uri) ?: getString(R.string.recent_folder), isFolder = true)
         navMode = DrawerMode.TREE
@@ -1785,10 +1933,14 @@ class MainActivity : AppCompatActivity() {
     /** Drop the tree when its persisted SAF grant has been revoked. */
     private fun verifyTreeAccess() {
         val root = treeRoot ?: return
-        if (hasPersistedRead(root.uri)) {
+        // SAF persists the tree URI, never the DocumentFile's document URI.
+        val treeUri = treeRootUri ?: root.uri
+        if (hasPersistedRead(treeUri)) {
             return
         }
         treeRoot = null
+        treeRootUri = null
+        treeGeneration++
         expandedTreeKeys.clear()
         dirCache.clear()
         navTreeAdapter?.submit(emptyList())
@@ -1803,9 +1955,14 @@ class MainActivity : AppCompatActivity() {
         val root = treeRoot
         val adapter = navTreeAdapter ?: return
         if (root == null) {
+            treeGeneration++
             adapter.submit(emptyList())
             return
         }
+        // A newer toggle / folder change invalidates this scan. Without the
+        // token an older (slower) scan could finish last and replace the rows
+        // the user is currently looking at.
+        val generation = ++treeGeneration
         val expanded = expandedTreeKeys.toSet()
         ioExecutor.execute {
             val rows = ArrayList<TreeRow>()
@@ -1817,6 +1974,9 @@ class MainActivity : AppCompatActivity() {
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                if (generation != treeGeneration) {
                     return@runOnUiThread
                 }
                 if (navTreeAdapter === adapter) {
@@ -1935,7 +2095,7 @@ class MainActivity : AppCompatActivity() {
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
                 val uri = item.optString("uri")
-                if (uri.isEmpty() || uri !in allowed) {
+                if (uri.isEmpty() || !SessionStore.isGrantedUri(uri, allowed)) {
                     continue
                 }
                 rows.add(
@@ -1964,19 +2124,32 @@ class MainActivity : AppCompatActivity() {
      * longer exists is skipped silently. Returns whether any tab was restored.
      */
     private fun restoreSession(): Boolean {
+        // 二重復元しない（既にタブがある場合は呼び出し元の状態を尊重する）。
+        if (tabs.isNotEmpty()) {
+            return false
+        }
         val file = sessionFile()
         if (!file.isFile) {
             return false
         }
         val allowed = persistedReadUris()
-        val state = SessionStore.load(file) { allowed.contains(it) } ?: return false
+        // A file opened inside a SAF folder inherits the folder's persisted
+        // tree grant, so exact-match-only filtering dropped it on restart.
+        val state = SessionStore.load(file) {
+            SessionStore.isGrantedUri(it, allowed)
+        } ?: return false
 
         recentEntries = state.recent
         state.treeRootUri?.let { text ->
-            val uri = Uri.parse(text)
+            val raw = runCatching { Uri.parse(text) }.getOrNull() ?: return@let
+            // SAF persists the raw tree URI; restore the DocumentFile from it.
+            // (Legacy sessions stored a document URI, normalised here.)
+            val uri = SessionStore.treeUriOf(raw) ?: return@let
             val doc = runCatching { DocumentFile.fromTreeUri(this, uri) }.getOrNull()
             if (doc != null && runCatching { doc.exists() }.getOrDefault(false)) {
+                treeRootUri = uri
                 treeRoot = doc
+                treeGeneration++
                 expandedTreeKeys.clear()
                 expandedTreeKeys.addAll(state.expandedTreeKeys)
             }
@@ -2031,7 +2204,7 @@ class MainActivity : AppCompatActivity() {
         return SessionState(
             tabs = savedTabs,
             activeIndex = savedActive,
-            treeRootUri = treeRoot?.uri?.toString(),
+            treeRootUri = (treeRootUri ?: treeRoot?.uri)?.toString(),
             expandedTreeKeys = expandedTreeKeys.toList(),
             recent = recentEntries
         )
@@ -2059,7 +2232,7 @@ class MainActivity : AppCompatActivity() {
         val state = snapshotSession()
         val file = sessionFile()
         runCatching {
-            ioExecutor.execute {
+            sessionExecutor.execute {
                 runCatching { SessionStore.save(file, state) }
             }
         }
@@ -2072,7 +2245,7 @@ class MainActivity : AppCompatActivity() {
             .mapTo(HashSet()) { it.uri.toString() }
 
     private fun hasPersistedRead(uri: Uri): Boolean =
-        contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri == uri }
+        SessionStore.isGrantedUri(uri.toString(), persistedReadUris())
 
     private fun uriExists(uriText: String): Boolean {
         val uri = runCatching { Uri.parse(uriText) }.getOrNull() ?: return false
@@ -2139,7 +2312,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isMarkdownName(name: String): Boolean {
-        val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        // Rust `is_markdown_filename` requires a non-empty stem, so ".md" is
+        // not Markdown (Kotlin's old substringAfterLast('.') returned "md").
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0) {
+            return false
+        }
+        val extension = name.substring(dot + 1).lowercase(Locale.ROOT)
         return extension in setOf("md", "markdown", "mdown", "mkd", "mkdn", "mdx", "mdtxt", "mdtext")
     }
 
@@ -2176,7 +2355,8 @@ class MainActivity : AppCompatActivity() {
             "body{margin:0;padding:24px;background:var(--bg);color:var(--fg);" +
             "font-family:-apple-system,Roboto,\"Noto Sans JP\",sans-serif;line-height:1.6}" +
             "h1{font-size:1.2em;margin:0 0 12px}p{color:var(--muted);margin:0}</style></head>" +
-            "<body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p></body></html>"
+            "<body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p>" +
+            "${themeScript()}</body></html>"
     }
 
     private fun placeholderHtml(label: String, name: String, theme: String): String {
@@ -2186,7 +2366,8 @@ class MainActivity : AppCompatActivity() {
             "<style>${pageStyleVars()}" +
             "body{margin:0;padding:32px;background:var(--bg);color:var(--muted);" +
             "font-family:-apple-system,Roboto,\"Noto Sans JP\",sans-serif}</style></head>" +
-            "<body><p>${escapeHtml(label)} ${escapeHtml(name)}</p></body></html>"
+            "<body><p>${escapeHtml(label)} ${escapeHtml(name)}</p>" +
+            "${themeScript()}</body></html>"
     }
 
     private fun plainPage(
@@ -2211,8 +2392,20 @@ class MainActivity : AppCompatActivity() {
             "font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5}" +
             "code{background:var(--code-bg);border-radius:4px}</style>" +
             "</head><body><h1>${escapeHtml(name)}</h1>$notice" +
-            "<pre>${escapeHtml(text.take(200_000))}</pre></body></html>"
+            "<pre>${escapeHtml(text.take(200_000))}</pre>" +
+            "${themeScript()}</body></html>"
     }
+
+    /**
+     * Minimal `qmdvApplyTheme` for the statically generated pages. The Rust
+     * pages ship the full hook (Mermaid etc.); these pages only need the
+     * `data-theme` switch so an in-app theme change does not leave a stale
+     * palette behind.
+     */
+    private fun themeScript(): String =
+        "<script>window.qmdvApplyTheme=function(m){var t=(m===\"amoled\")?\"amoled\":" +
+            "((m===true||m===\"dark\")?\"dark\":\"light\");" +
+            "document.documentElement.setAttribute(\"data-theme\",t);};</script>"
 
     /**
      * Theme variables shared by every statically generated page (loading,
@@ -2295,6 +2488,9 @@ class MainActivity : AppCompatActivity() {
             handleNavigation(Uri.parse(url))
 
         override fun onPageFinished(view: WebView, url: String?) {
+            // A freshly loaded page cannot have its lightbox open.
+            lightboxOpen = false
+            updateBackCallback()
             if (pendingScroll > 0) {
                 // Physical pixels, matching `WebView.scrollY` in
                 // `saveActiveScroll` (no CSS/logical conversion).
@@ -2340,6 +2536,24 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
+    /**
+     * Reports the page-local Mermaid lightbox state so the system back gesture
+     * closes the overlay before it leaves the document.
+     */
+    private inner class LightboxBridge {
+        @android.webkit.JavascriptInterface
+        fun setLightboxOpen(open: Boolean) {
+            // Called on a WebView-owned thread; touch UI state on the main one.
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                lightboxOpen = open
+                updateBackCallback()
+            }
+        }
+    }
+
     companion object {
         private const val ASSET_HOST = "appassets.androidplatform.net"
         private const val BASE_URL = "https://$ASSET_HOST/assets/"
@@ -2348,8 +2562,13 @@ class MainActivity : AppCompatActivity() {
         private const val TREE_MAX_DEPTH = 24
         private const val TREE_MAX_ENTRIES = 4000
         private const val SESSION_SAVE_DEBOUNCE_MS = 300L
+        private const val SESSION_SHUTDOWN_TIMEOUT_MS = 500L
         private const val CHROME_ANIM_MS = 180L
         private const val LOADING_BAR_DELAY_MS = 120L
+
+        /** Root `<html … data-theme="…">` only; CSS selectors stay untouched. */
+        private val HTML_THEME_ATTRIBUTE =
+            Regex("(<html\\b[^>]*\\bdata-theme=\")[^\"]*(\")")
     }
 }
 
@@ -2360,7 +2579,14 @@ class MainActivity : AppCompatActivity() {
 class ClipboardBridge(private val context: Context) {
     @android.webkit.JavascriptInterface
     fun copy(text: String) {
-        copyToClipboard(context, text)
+        // `addJavascriptInterface` invokes this on a WebView binder thread; the
+        // clipboard APIs must run on the UI thread.
+        val activity = context as? android.app.Activity
+        if (activity != null) {
+            activity.runOnUiThread { copyToClipboard(activity, text) }
+        } else {
+            copyToClipboard(context, text)
+        }
     }
 
     companion object {
@@ -2370,10 +2596,10 @@ class ClipboardBridge(private val context: Context) {
          * Android 13's system clipboard overlay already confirms the copy.
          */
         fun copyToClipboard(context: Context, text: String) {
-            val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-            manager.setPrimaryClip(android.content.ClipData.newPlainText("qmdv", text))
             val activity = context as? android.app.Activity
-            val feedback = Runnable {
+            val copyAndFeedback = Runnable {
+                val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                manager.setPrimaryClip(android.content.ClipData.newPlainText("qmdv", text))
                 activity?.window?.decorView?.performHapticFeedback(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         HapticFeedbackConstants.CONFIRM
@@ -2390,9 +2616,9 @@ class ClipboardBridge(private val context: Context) {
                 }
             }
             if (activity != null) {
-                activity.runOnUiThread(feedback)
+                activity.runOnUiThread(copyAndFeedback)
             } else {
-                feedback.run()
+                copyAndFeedback.run()
             }
         }
     }

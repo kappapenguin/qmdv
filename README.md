@@ -94,8 +94,13 @@ adb install -r dist\qmdv-android-0.1.0.apk
 ソースからビルドする場合の前提: JDK 17 / Android SDK 35 / NDK / `cargo-ndk` / Rust target `aarch64-linux-android`。
 
 ```powershell
+# 開発用 debug APK
 .\android\build-android.ps1
 # 生成物: android\app\build\outputs\apk\debug\app-debug.apk
+
+# 配布用 R8 最適化 release APK
+.\android\build-android.ps1 -Release
+# 生成物: android\app\build\outputs\apk\release\app-release.apk
 ```
 
 ---

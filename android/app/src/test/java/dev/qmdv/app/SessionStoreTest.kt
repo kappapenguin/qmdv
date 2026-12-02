@@ -1,6 +1,8 @@
 package dev.qmdv.app
 
+import android.net.Uri
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -189,6 +191,30 @@ class SessionStoreTest {
         assertEquals(2, filtered.tabs.size)
         assertEquals(1, filtered.activeIndex)
         assertEquals("content://qmdv/doc/c.md", filtered.tabs[filtered.activeIndex].uri)
+    }
+
+    @Test
+    fun aPersistedTreeGrantCoversDocumentsInsideTheTree() {
+        val tree =
+            "content://com.android.externalstorage.documents/tree/primary%3ADocuments"
+        val child = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3ADocuments/document/primary%3ADocuments%2Fnote.md"
+        val other = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3AOther/document/primary%3AOther%2Fnote.md"
+
+        // The raw tree URI (what SAF persists) and any document below it are
+        // granted; an unrelated tree / non-tree document is not.
+        assertTrue(SessionStore.isGrantedUri(tree, setOf(tree)))
+        assertTrue(SessionStore.isGrantedUri(child, setOf(tree)))
+        assertFalse(SessionStore.isGrantedUri(other, setOf(tree)))
+        assertFalse(SessionStore.isGrantedUri("content://qmdv/doc/a.md", setOf(tree)))
+
+        // Legacy sessions stored a document URI; normalise it back to the tree.
+        assertEquals(
+            Uri.parse(tree),
+            SessionStore.treeUriOf(Uri.parse(child))
+        )
+        assertEquals(Uri.parse(tree), SessionStore.treeUriOf(Uri.parse(tree)))
     }
 
     @Test

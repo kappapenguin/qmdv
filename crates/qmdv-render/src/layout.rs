@@ -241,6 +241,12 @@ pub struct Line {
     /// `0` means "no group". Triple-click and copy use this so a soft-wrapped
     /// line is treated as its original text, not as several display rows.
     pub logical: u32,
+    /// Whether the soft wrap that ended this visual line consumed a whitespace
+    /// character from the source. Copy uses this to restore the space that
+    /// shaping removed (`"Hello," + " world"`), while mid-word wraps such as
+    /// long URLs keep their text contiguous. Always `false` for hard breaks,
+    /// CJK wraps and code rows.
+    pub soft_break: bool,
     /// Horizontal cell box for table cells (`None` for other lines). Points in
     /// this range hit this line when several lines share the same Y band.
     pub x_range: Option<(f32, f32)>,
@@ -456,6 +462,13 @@ impl CodeBlockStyles {
                     || (entry.text_ptr != text_ptr && entry.content_hash != content_hash(text))
             }
         };
+        if let Some(entry) = self.entries.get_mut(&block_id) {
+            if !stale_source && entry.text_ptr != text_ptr {
+                // Same content at a new address: remember it so later frames
+                // can take the pointer fast path instead of re-hashing.
+                entry.text_ptr = text_ptr;
+            }
+        }
         if stale_source {
             if self.entries.len() >= MAX_CACHED_CODE_BLOCKS {
                 self.entries.clear();
@@ -523,6 +536,10 @@ struct Ctx<'a> {
     /// Next logical-line group id within the current block (see
     /// [`Line::logical`]). Starts at 1 so `0` can mean "no group".
     next_logical: u32,
+    /// Logical id of the last non-empty hard-break segment shaped by the most
+    /// recent [`shape_runs_all`] call. `None` when the input ended at an
+    /// explicit hard break, so a continuation starts a fresh group.
+    last_logical: Option<u32>,
 }
 
 impl Ctx<'_> {
@@ -665,6 +682,7 @@ pub(crate) fn layout_with_heights(
                 math_requests: &mut math_requests,
                 block: top_index,
                 next_logical: 1,
+                last_logical: None,
             };
             layout_block(&mut ctx, block, area, &mut out)
         };
@@ -780,6 +798,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                     maths: Vec::new(),
                     source_row: None,
                     logical: 0,
+                    soft_break: false,
                     x_range: None,
                     code_copy: None,
                 },
@@ -815,6 +834,10 @@ fn layout_paragraph(
     out: &mut Vec<Line>,
 ) -> f32 {
     let mut y = area.y;
+    // Track the logical group that continues across inline formulas. A hard
+    // break ends it (`ctx.last_logical == None`), so the next piece starts a
+    // fresh group instead of reusing an id from the previous source line.
+    let mut current_logical: Option<u32> = None;
     let mut start = 0usize;
     let mut index = 0usize;
     while index < inlines.len() {
@@ -822,16 +845,14 @@ fn layout_paragraph(
             Inline::Image(image) => {
                 if index > start {
                     let runs = flatten(&inlines[start..index]);
-                    y += shape_runs_aligned(
+                    y += shape_paragraph_text(
                         ctx,
                         &runs,
-                        Area {
-                            x: area.x,
-                            y,
-                            width: area.width,
-                        },
+                        area,
+                        y,
                         spec,
                         align,
+                        &mut current_logical,
                         out,
                     );
                 }
@@ -849,22 +870,23 @@ fn layout_paragraph(
                     },
                     out,
                 );
+                // The image is its own logical unit; text on either side must
+                // not be joined into one triple-click/copy group.
+                current_logical = None;
                 start = index + 1;
                 index += 1;
             }
             Inline::Math(math) if math.display => {
                 if index > start {
                     let runs = flatten(&inlines[start..index]);
-                    y += shape_runs_aligned(
+                    y += shape_paragraph_text(
                         ctx,
                         &runs,
-                        Area {
-                            x: area.x,
-                            y,
-                            width: area.width,
-                        },
+                        area,
+                        y,
                         spec,
                         align,
+                        &mut current_logical,
                         out,
                     );
                 }
@@ -879,6 +901,9 @@ fn layout_paragraph(
                     },
                     out,
                 );
+                // A display formula is a block of its own; the following text
+                // is a new logical group.
+                current_logical = None;
                 start = index + 1;
                 index += 1;
             }
@@ -886,24 +911,31 @@ fn layout_paragraph(
                 let had_text = index > start;
                 if had_text {
                     let runs = flatten(&inlines[start..index]);
-                    y += shape_runs_aligned(
+                    y += shape_paragraph_text(
                         ctx,
                         &runs,
-                        Area {
-                            x: area.x,
-                            y,
-                            width: area.width,
-                        },
+                        area,
+                        y,
                         spec,
                         align,
+                        &mut current_logical,
                         out,
                     );
                 }
                 let next = inlines[index + 1..]
                     .iter()
-                    .position(|inline| matches!(inline, Inline::Image(_) | Inline::Math(_)))
+                    .position(|inline| {
+                        matches!(
+                            inline,
+                            Inline::Image(_) | Inline::Math(_) | Inline::HardBreak
+                        )
+                    })
                     .map(|offset| index + 1 + offset)
                     .unwrap_or(inlines.len());
+                let logical = match current_logical {
+                    Some(id) => id,
+                    None => ctx.take_logical(),
+                };
                 let (advance, consumed) = layout_inline_math(
                     ctx,
                     &math.tex,
@@ -914,13 +946,20 @@ fn layout_paragraph(
                         width: area.width,
                     },
                     spec,
-                    // Attach whenever the previous line ends exactly at the
-                    // current Y (text or an earlier formula), not only when
-                    // text was flushed in this iteration.
-                    true,
+                    // Attach only when the preceding content stayed on the
+                    // same logical line. A hard break clears `current_logical`
+                    // so the formula starts on the next line instead of being
+                    // glued to the line before the break.
+                    current_logical.is_some(),
+                    logical,
                     out,
                 );
                 y += advance;
+                // An attached tail always shares this formula's logical group.
+                // A tail that could not be attached (a hard break or a wide
+                // formula) is reprocessed by the outer loop, which assigns the
+                // next group id itself.
+                current_logical = Some(logical);
                 start = index + 1 + consumed;
                 index = start;
             }
@@ -929,24 +968,51 @@ fn layout_paragraph(
     }
     if start < inlines.len() {
         let runs = flatten(&inlines[start..]);
-        y += shape_runs_aligned(
-            ctx,
-            &runs,
-            Area {
-                x: area.x,
-                y,
-                width: area.width,
-            },
-            spec,
-            align,
-            out,
-        );
+        y += shape_paragraph_text(ctx, &runs, area, y, spec, align, &mut current_logical, out);
     }
     y - area.y
 }
 
+/// Shape one stretch of paragraph text, carrying the logical group id across
+/// the inline formulas that split the paragraph.
+#[allow(clippy::too_many_arguments)]
+fn shape_paragraph_text(
+    ctx: &mut Ctx,
+    runs: &[Run],
+    area: Area,
+    y: f32,
+    spec: TextSpec,
+    align: Align,
+    current_logical: &mut Option<u32>,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let advance = shape_runs_aligned(
+        ctx,
+        runs,
+        Area {
+            x: area.x,
+            y,
+            width: area.width,
+        },
+        spec,
+        align,
+        *current_logical,
+        out,
+    );
+    // `shape_runs_all` records whether the stretch ended at a hard break.
+    *current_logical = ctx.last_logical;
+    advance
+}
+
 /// Build an empty visual line carrying only a formula placement.
-fn math_line(ctx: &Ctx, x: f32, y: f32, height: f32, placement: MathPlacement) -> Line {
+fn math_line(
+    ctx: &Ctx,
+    x: f32,
+    y: f32,
+    height: f32,
+    placement: MathPlacement,
+    logical: u32,
+) -> Line {
     Line {
         y,
         height,
@@ -962,7 +1028,8 @@ fn math_line(ctx: &Ctx, x: f32, y: f32, height: f32, placement: MathPlacement) -
         image: None,
         maths: vec![placement],
         source_row: None,
-        logical: 0,
+        logical,
+        soft_break: false,
         x_range: None,
         code_copy: None,
     }
@@ -1034,6 +1101,7 @@ fn layout_display_math(
             tex: tex.to_owned(),
             display: true,
         },
+        0,
     );
     push_line(out, line, &ctx.y_range);
     height
@@ -1241,6 +1309,7 @@ fn layout_mermaid(
         maths: Vec::new(),
         source_row: None,
         logical: ctx.take_logical(),
+        soft_break: false,
         x_range: None,
         code_copy: None,
     };
@@ -1281,6 +1350,7 @@ fn mermaid_code_fallback(
 
 /// Place an inline formula. Returns how much extra vertical space was used
 /// beyond the already-laid text.
+#[allow(clippy::too_many_arguments)]
 fn layout_inline_math(
     ctx: &mut Ctx,
     tex: &str,
@@ -1288,6 +1358,7 @@ fn layout_inline_math(
     area: Area,
     spec: TextSpec,
     allow_attach: bool,
+    logical: u32,
     out: &mut Vec<Line>,
 ) -> (f32, usize) {
     let pad = math::MATH_PAD;
@@ -1331,7 +1402,10 @@ fn layout_inline_math(
                                 },
                                 link: None,
                             }];
-                            return (shape_runs(ctx, &runs, area, spec, out), 0);
+                            return (
+                                shape_runs_with_logical(ctx, &runs, area, spec, logical, out),
+                                0,
+                            );
                         }
                     },
                 }
@@ -1360,7 +1434,10 @@ fn layout_inline_math(
                             },
                             link: None,
                         }];
-                        return (shape_runs(ctx, &runs, area, spec, out), 0);
+                        return (
+                            shape_runs_with_logical(ctx, &runs, area, spec, logical, out),
+                            0,
+                        );
                     }
                 }
             }
@@ -1449,6 +1526,7 @@ fn layout_inline_math(
                 tex: tex.to_owned(),
                 display: false,
             },
+            logical,
         );
         push_line(out, line, &ctx.y_range);
         if out.len() > before {
@@ -1478,8 +1556,9 @@ fn layout_inline_math(
                         width: remaining,
                     },
                     spec,
+                    Some(logical),
                 );
-                if lines.len() == 1 {
+                if lines.len() == 1 && !runs.iter().any(|run| run.text.contains('\n')) {
                     if let Some(mut tail_line) = lines.pop() {
                         let tail_baseline = tail_line.y + tail_line.height * 0.78;
                         shift_line(
@@ -1540,9 +1619,10 @@ fn shape_runs_aligned(
     area: Area,
     spec: TextSpec,
     align: Align,
+    fixed_logical: Option<u32>,
     out: &mut Vec<Line>,
 ) -> f32 {
-    let (mut lines, total) = shape_runs_all(ctx, runs, area, spec);
+    let (mut lines, total) = shape_runs_all(ctx, runs, area, spec, fixed_logical);
     if align != Align::None {
         for line in &mut lines {
             if let Some((left, right)) = line_content_bounds(line) {
@@ -1586,6 +1666,7 @@ fn layout_details(
         &runs,
         area,
         TextSpec::new(ctx.theme.base_font_size, ctx.theme.text),
+        None,
     );
     let marker_color = ctx.theme.details_marker;
     // Only the leading marker glyphs of the first line carry the marker color:
@@ -1800,6 +1881,7 @@ fn layout_image(
                     width: (metrics.width - IMAGE_PAD * 2.0).max(1.0),
                 },
                 TextSpec::new(ctx.theme.base_font_size * 0.9, ctx.theme.image_text),
+                None,
             );
             if let Some(line) = lines.first_mut() {
                 fragments = std::mem::take(&mut line.fragments);
@@ -1841,6 +1923,7 @@ fn layout_image(
             maths: Vec::new(),
             source_row: None,
             logical: ctx.take_logical(),
+            soft_break: false,
             x_range: None,
             code_copy: None,
         },
@@ -2154,6 +2237,7 @@ fn layout_table(
                     width: inner_width,
                 },
                 TextSpec::new(font_size, ctx.theme.text),
+                None,
             );
             let align = alignments.get(column).copied().unwrap_or(Align::None);
             for line in &mut lines {
@@ -2204,6 +2288,7 @@ fn layout_table(
                 maths: Vec::new(),
                 source_row: None,
                 logical: 0,
+                soft_break: false,
                 x_range: None,
                 code_copy: None,
             });
@@ -2498,6 +2583,7 @@ fn layout_code_block(
                 width: (area.width - button_size - padding * 2.0).max(1.0),
             },
             header_spec,
+            None,
         );
         let header_fragments = left_lines
             .into_iter()
@@ -2535,6 +2621,7 @@ fn layout_code_block(
                 rect: copy_rect,
             }),
             logical: ctx.take_logical(),
+            soft_break: false,
         });
     }
 
@@ -2589,7 +2676,24 @@ fn code_line_count(text: &str) -> usize {
 
 /// Shape a sequence of styled runs (a paragraph/heading) into visual lines.
 fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut Vec<Line>) -> f32 {
-    let (lines, total) = shape_runs_all(ctx, runs, area, spec);
+    let (lines, total) = shape_runs_all(ctx, runs, area, spec, None);
+    for line in lines {
+        push_line(out, line, &ctx.y_range);
+    }
+    total
+}
+
+/// Shape runs whose first hard-break segment belongs to an existing logical
+/// group (a paragraph split around inline math).
+fn shape_runs_with_logical(
+    ctx: &mut Ctx,
+    runs: &[Run],
+    area: Area,
+    spec: TextSpec,
+    logical: u32,
+    out: &mut Vec<Line>,
+) -> f32 {
+    let (lines, total) = shape_runs_all(ctx, runs, area, spec, Some(logical));
     for line in lines {
         push_line(out, line, &ctx.y_range);
     }
@@ -2602,28 +2706,54 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
 /// Explicit hard breaks (`  \n` / `<br>`, represented as `"\n"` runs) split the
 /// input into separate logical groups so triple-click and copy keep the source
 /// line break, while soft-wrapped rows of one paragraph share a group.
-fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (Vec<Line>, f32) {
+fn shape_runs_all(
+    ctx: &mut Ctx,
+    runs: &[Run],
+    area: Area,
+    spec: TextSpec,
+    fixed_logical: Option<u32>,
+) -> (Vec<Line>, f32) {
     let metrics = Metrics::new(spec.font_size, ctx.theme.line_height_for(spec.font_size));
     let segments = hard_break_segments(runs);
+    let segment_count = segments.len();
     let mut lines = Vec::new();
     let mut total = 0.0;
-    for segment in segments {
+    let mut first_segment = true;
+    let mut last_logical: Option<u32> = None;
+    for (segment_index, segment) in segments.iter().enumerate() {
         if segment.is_empty() {
-            // A blank hard-break line still occupies one row.
-            total += metrics.line_height;
+            // A break at the very start/end of this stretch is only a line
+            // separator; the caller's Y already points at the next line. Only
+            // an interior empty segment is a real blank line.
+            if segment_index > 0 && segment_index + 1 < segment_count {
+                total += metrics.line_height;
+            }
+            last_logical = None;
+            first_segment = false;
             continue;
         }
-        let logical = ctx.take_logical();
+        // A caller that owns one logical unit of source text (a paragraph
+        // interrupted by inline math) pins the first segment to its id; later
+        // hard-break segments are separate lines of the same block and get
+        // fresh ids so triple-click keeps the explicit break.
+        let logical = if first_segment {
+            first_segment = false;
+            fixed_logical.unwrap_or_else(|| ctx.take_logical())
+        } else {
+            ctx.take_logical()
+        };
         let segment_area = Area {
             x: area.x,
             y: area.y + total,
             width: area.width,
         };
         let (mut segment_lines, segment_height) =
-            shape_segment(ctx, &segment, segment_area, spec, metrics, logical);
+            shape_segment(ctx, segment, segment_area, spec, metrics, logical);
         lines.append(&mut segment_lines);
         total += segment_height;
+        last_logical = Some(logical);
     }
+    ctx.last_logical = last_logical;
     (lines, total)
 }
 
@@ -2739,6 +2869,20 @@ fn shape_segment(
         }
         let decorations =
             inline_code_decorations(&fragments, run.line_height, spec.font_size, ctx.theme);
+        // `run.text` is the original (unwrapped) line text and glyph offsets
+        // index into it, so the bytes after the last glyph of this visual line
+        // are exactly the whitespace consumed by the soft wrap (if any).
+        let line_end = run
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.end.min(line_text.len()))
+            .max()
+            .unwrap_or(0);
+        let soft_break = run
+            .text
+            .get(line_end..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(char::is_whitespace);
         lines.push(Line {
             y: line_top,
             height: run.line_height,
@@ -2755,6 +2899,7 @@ fn shape_segment(
             maths: Vec::new(),
             source_row: None,
             logical,
+            soft_break,
             x_range: None,
             code_copy: None,
         });
@@ -3899,6 +4044,191 @@ mod tests {
                     .all(|g| g.byte_end <= fragment.text.len()));
             }
         }
+    }
+
+    #[test]
+    fn inline_math_keeps_the_paragraph_in_one_logical_group() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("before $x$ after\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 500.0, &theme);
+        let paragraph: Vec<&Line> = lines
+            .iter()
+            .filter(|line| !line.fragments.is_empty() || !line.maths.is_empty())
+            .collect();
+        assert!(!paragraph.is_empty(), "paragraph laid out no lines");
+        let logical = paragraph[0].logical;
+        assert_ne!(logical, 0, "paragraph must carry a logical group");
+        assert!(
+            paragraph.iter().all(|line| line.logical == logical),
+            "inline math split the paragraph: {:?}",
+            paragraph
+                .iter()
+                .map(|line| line.logical)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn hard_break_ends_the_logical_group_before_inline_math() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("line1  \n$x$ line2\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 300.0, &theme);
+        let logical_of = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line.fragments.iter().any(|f| f.text.contains(needle)))
+                .map(|line| line.logical)
+                .unwrap_or_else(|| panic!("no line contains {needle:?}"))
+        };
+        let line1 = logical_of("line1");
+        let line2 = logical_of("line2");
+        assert_ne!(
+            line1, line2,
+            "content after a hard break must start a new logical group"
+        );
+    }
+
+    #[test]
+    fn inline_math_after_a_hard_break_keeps_that_lines_group() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("line1  \nline2 $x$ after\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 110.0, &theme);
+        let logical_of = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line.fragments.iter().any(|f| f.text.contains(needle)))
+                .map(|line| line.logical)
+                .unwrap_or_else(|| panic!("no line contains {needle:?}"))
+        };
+        let line1 = logical_of("line1");
+        let line2 = logical_of("line2");
+        let after = logical_of("after");
+        assert_ne!(line1, line2, "hard break must split the group");
+        assert_eq!(
+            line2, after,
+            "inline math must not split the second source line's group"
+        );
+    }
+
+    #[test]
+    fn hard_break_after_inline_math_is_not_swallowed() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("before $x$  \nbar\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 400.0, &theme);
+        let logical_of = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line.fragments.iter().any(|f| f.text.contains(needle)))
+                .map(|line| line.logical)
+                .unwrap_or_else(|| panic!("no line contains {needle:?}"))
+        };
+        assert_ne!(
+            logical_of("before"),
+            logical_of("bar"),
+            "the hard break after $x$ must start a new logical group"
+        );
+    }
+
+    #[test]
+    fn trailing_hard_break_after_inline_math_keeps_two_math_groups() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("before $x$ foo  \n$y$\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 120.0, &theme);
+        let maths: Vec<&Line> = lines.iter().filter(|line| !line.maths.is_empty()).collect();
+        assert_eq!(maths.len(), 2, "both formulas must be laid out");
+        assert_ne!(
+            maths[0].logical, maths[1].logical,
+            "the hard break must separate the two formula groups"
+        );
+    }
+
+    #[test]
+    fn image_breaks_the_logical_group() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("before ![alt](missing.png) after\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..600.0, 300.0, &theme);
+        let logical_of = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line.fragments.iter().any(|f| f.text.contains(needle)))
+                .map(|line| line.logical)
+                .unwrap_or_else(|| panic!("no line contains {needle:?}"))
+        };
+        assert_ne!(
+            logical_of("before"),
+            logical_of("after"),
+            "an image is its own logical unit, so the text must not be joined"
+        );
+    }
+
+    #[test]
+    fn inline_math_hard_break_does_not_add_a_blank_line() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let line_height = theme.line_height_for(theme.base_font_size);
+        let doc = Document::parse("before $x$  \nbar\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 400.0, &theme);
+        let find = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line.fragments.iter().any(|f| f.text.contains(needle)))
+                .unwrap_or_else(|| panic!("no line contains {needle:?}"))
+        };
+        let math_line = lines
+            .iter()
+            .find(|line| !line.maths.is_empty())
+            .expect("math line");
+        let bar = find("bar");
+        let gap = bar.y - math_line.y;
+        assert!(
+            gap < line_height * 1.5,
+            "a single hard break must not add a blank line (gap {gap} vs {line_height})"
+        );
+    }
+
+    #[test]
+    fn multiple_inline_maths_keep_one_logical_group_when_wrapped() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("before $x$ middle $y$ after\n");
+        let lines = layout_lines(&mut fonts, &doc, 0.0..400.0, 90.0, &theme);
+        let paragraph: Vec<&Line> = lines
+            .iter()
+            .filter(|line| !line.fragments.is_empty() || !line.maths.is_empty())
+            .collect();
+        assert!(paragraph.len() > 1, "expected the paragraph to wrap");
+        let logical = paragraph[0].logical;
+        assert_ne!(logical, 0);
+        assert!(
+            paragraph.iter().all(|line| line.logical == logical),
+            "a second inline formula split the paragraph: {:?}",
+            paragraph
+                .iter()
+                .map(|line| line.logical)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

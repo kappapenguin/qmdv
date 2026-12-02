@@ -484,25 +484,36 @@ pub struct WebEngine {
 
 /// Remove the per-user WebView2 data directory (Mermaid/KaTeX render cache).
 ///
-/// Best effort: the helper processes may still hold files, in which case the
-/// leftovers are removed on the next successful call. Call this only after the
-/// engine has been dropped.
-pub fn clear_data_directory() {
-    if let Some(path) = user_data_directory() {
-        let _ = std::fs::remove_dir_all(path);
+/// Returns `true` if the directory is gone (removed now or already absent).
+/// Best effort: helper processes may still hold files, in which case `false`
+/// is returned and the caller can retry later. The path is never recreated.
+pub fn clear_data_directory() -> bool {
+    let Some(path) = webview_data_path() else {
+        return true;
+    };
+    if !path.exists() {
+        return true;
     }
+    std::fs::remove_dir_all(&path).is_ok() || !path.exists()
 }
 
-/// Per-user WebView2 data directory. Bundled applications installed under
-/// `Program Files` must not try to write their user data next to the binary.
-fn user_data_directory() -> Option<PathBuf> {
+/// Compute the per-user WebView2 data path without touching the filesystem.
+fn webview_data_path() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
         None
     };
     let base = base.unwrap_or_else(std::env::temp_dir);
-    let path = base.join("qmdv").join("webview2");
+    Some(base.join("qmdv").join("webview2"))
+}
+
+/// Per-user WebView2 data directory, created if necessary.
+///
+/// Bundled applications installed under `Program Files` must not try to write
+/// their user data next to the binary.
+fn user_data_directory() -> Option<PathBuf> {
+    let path = webview_data_path()?;
     let _ = std::fs::create_dir_all(&path);
     Some(path)
 }

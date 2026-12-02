@@ -110,10 +110,12 @@ pub fn draw_icon(canvas: &mut CanvasMut<'_>, icon: Icon, x: f32, y: f32, size: f
     let dy = y.round() as i32;
     with_cached_raster(icon, pixels, packed, |raster| {
         let data = raster.data();
-        let stride = pixels as usize * 4;
-        for oy in 0..pixels as i32 {
+        let width = raster.width() as i32;
+        let height = raster.height() as i32;
+        let stride = width as usize * 4;
+        for oy in 0..height {
             let row = oy as usize * stride;
-            for ox in 0..pixels as i32 {
+            for ox in 0..width {
                 let index = row + ox as usize * 4;
                 let alpha = data[index + 3];
                 if alpha == 0 {
@@ -130,10 +132,62 @@ pub fn draw_icon(canvas: &mut CanvasMut<'_>, icon: Icon, x: f32, y: f32, size: f
     });
 }
 
-/// Pack straight RGBA into a `u32` cache key (alpha is ignored: Lucide icons
-/// are opaque strokes).
+/// Draw `icon` clipped to `clip` (used inside the scrollable document body).
+pub(crate) fn draw_icon_clipped(
+    canvas: &mut CanvasMut<'_>,
+    clip: &crate::draw::Clip,
+    icon: Icon,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: Color,
+) {
+    if !size.is_finite() || size <= 0.0 || !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    let size = size.clamp(MIN_ICON_SIZE, MAX_ICON_SIZE);
+    let pixels = size.round().clamp(MIN_ICON_SIZE, MAX_ICON_SIZE) as u32;
+    if pixels == 0 {
+        return;
+    }
+    let packed = pack_color(color);
+    let dx = x.round() as i32;
+    let dy = y.round() as i32;
+    with_cached_raster(icon, pixels, packed, |raster| {
+        let data = raster.data();
+        let width = raster.width() as i32;
+        let height = raster.height() as i32;
+        let stride = width as usize * 4;
+        for oy in 0..height {
+            let row = oy as usize * stride;
+            for ox in 0..width {
+                if !clip.contains(dx + ox, dy + oy) {
+                    continue;
+                }
+                let index = row + ox as usize * 4;
+                let alpha = data[index + 3];
+                if alpha == 0 {
+                    continue;
+                }
+                canvas.blend_premultiplied(
+                    dx + ox,
+                    dy + oy,
+                    [data[index], data[index + 1], data[index + 2], alpha],
+                );
+            }
+        }
+    });
+}
+
+/// Pack straight RGBA into a `u32` cache key.
+///
+/// Alpha is part of the key because translucent icon colors rasterize with a
+/// different stroke alpha (see [`rasterize`]).
 fn pack_color(color: Color) -> u32 {
-    (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
+    (u32::from(color.a) << 24)
+        | (u32::from(color.r) << 16)
+        | (u32::from(color.g) << 8)
+        | u32::from(color.b)
 }
 
 /// Run `f` with the cached raster, rasterizing and caching it on first use.
@@ -161,16 +215,22 @@ fn with_cached_raster<R>(
 
 /// Parse `currentColor`-substituted SVG and rasterize it at `pixels` square.
 fn rasterize(icon: Icon, pixels: u32, packed: u32) -> Option<Pixmap> {
+    let a = (packed >> 24) & 0xff;
     let r = (packed >> 16) & 0xff;
     let g = (packed >> 8) & 0xff;
     let b = packed & 0xff;
-    // `#rrggbb` is the same length as `currentColor`? No: build a fresh string.
-    let svg = icon
-        .svg()
-        .replace("currentColor", &format!("#{r:02x}{g:02x}{b:02x}"));
+    // Build a fresh string: `#rrggbb` for opaque strokes, `rgba()` when the
+    // caller asked for a translucent icon (Lucide strokes are opaque by
+    // default, so alpha has to be pushed into the substituted color).
+    let color = if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("rgba({r},{g},{b},{:.3})", a as f32 / 255.0)
+    };
+    let svg = icon.svg().replace("currentColor", &color);
     let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
-    // resvg re-exports its own tiny-skia (0.11) build; rasterize there and copy
-    // the premultiplied RGBA buffer into the crate's tiny-skia 0.12 pixmap.
+    // resvg re-exports the same tiny-skia 0.11 crate, so its pixmap is the
+    // crate's `Pixmap` and can be returned without an intermediate copy.
     let mut source = resvg::tiny_skia::Pixmap::new(pixels, pixels)?;
     let scale = pixels as f32 / 24.0;
     resvg::render(
@@ -178,10 +238,7 @@ fn rasterize(icon: Icon, pixels: u32, packed: u32) -> Option<Pixmap> {
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut source.as_mut(),
     );
-    let data = source.take();
-    let mut raster = Pixmap::new(pixels, pixels)?;
-    raster.data_mut().copy_from_slice(&data);
-    Some(raster)
+    Some(source)
 }
 
 #[cfg(test)]
@@ -246,6 +303,36 @@ mod tests {
             Color::rgb(0, 0, 255),
         );
         assert_ne!(red.pixels(), blue.pixels());
+    }
+
+    #[test]
+    fn translucent_color_reaches_the_rasterized_strokes() {
+        let opaque =
+            rasterize(Icon::Check, 16, pack_color(Color::rgb(0, 0, 0))).expect("opaque raster");
+        let opaque_max = opaque
+            .data()
+            .chunks_exact(4)
+            .map(|pixel| pixel[3])
+            .max()
+            .unwrap_or(0);
+        assert!(opaque_max > 0, "opaque icon produced no strokes");
+        let translucent = rasterize(Icon::Check, 16, pack_color(Color::rgba(0, 0, 0, 128)))
+            .expect("translucent raster");
+        let translucent_max = translucent
+            .data()
+            .chunks_exact(4)
+            .map(|pixel| pixel[3])
+            .max()
+            .unwrap_or(0);
+        assert!(translucent_max > 0, "translucent icon produced no strokes");
+        assert!(
+            translucent_max <= 128,
+            "requested alpha was not applied (max {translucent_max})"
+        );
+        assert!(
+            translucent_max < opaque_max,
+            "translucent strokes ({translucent_max}) must be lighter than opaque ({opaque_max})"
+        );
     }
 
     #[test]

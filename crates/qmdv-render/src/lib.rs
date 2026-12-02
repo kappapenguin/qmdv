@@ -157,12 +157,24 @@ pub struct Renderer {
 }
 
 /// Replace a scroll-stable document selection with snapshot-local positions.
-fn resolve_highlights<'a>(highlights: &Highlights<'a>, lines: &[Line]) -> Highlights<'a> {
+///
+/// `doc_offset` is the global Y of the laid-out slice start. Stored selections
+/// are in whole-document coordinates while `lines` use chunk-local Y, so the
+/// offset is subtracted before resolving (matching
+/// [`Renderer::selection_at_document`]).
+fn resolve_highlights<'a>(
+    highlights: &Highlights<'a>,
+    lines: &[Line],
+    doc_offset: f32,
+) -> Highlights<'a> {
     let Some(((anchor_x, anchor_y), (focus_x, focus_y))) = highlights.selection_doc else {
         return highlights.clone();
     };
-    let selection =
-        selection::resolve_doc_selection(lines, (anchor_x, anchor_y), (focus_x, focus_y));
+    let selection = selection::resolve_doc_selection(
+        lines,
+        (anchor_x, anchor_y - doc_offset),
+        (focus_x, focus_y - doc_offset),
+    );
     Highlights {
         selection,
         query: highlights.query,
@@ -635,7 +647,7 @@ impl Renderer {
         if let Some(rect) = clip {
             view = view.with_clip(rect);
         }
-        let resolved = resolve_highlights(highlights, &output.lines);
+        let resolved = resolve_highlights(highlights, &output.lines, doc_offset);
         draw(fonts, &output.lines, canvas, theme, &view, &resolved);
         self.snapshot = Some(LayoutSnapshot {
             lines: output.lines,
@@ -725,7 +737,7 @@ impl Renderer {
             h_scroll,
             text_clip,
         );
-        let resolved = resolve_highlights(highlights, &output.lines);
+        let resolved = resolve_highlights(highlights, &output.lines, 0.0);
         draw(fonts, &output.lines, canvas, theme, &view, &resolved);
 
         self.snapshot = Some(LayoutSnapshot {
@@ -861,6 +873,51 @@ mod tests {
         assert!(
             non_background_pixels(&canvas, &theme) > 0,
             "expected non-background pixels to be drawn"
+        );
+    }
+
+    #[test]
+    fn selection_highlights_subtract_the_chunk_offset() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("first paragraph line\n\nsecond paragraph line\n");
+        let mut renderer = Renderer::new();
+        let mut canvas = Canvas::new(300, 200);
+        let offset = 500.0f32;
+        renderer.render_in_marked_offset(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 300.0,
+                height: 200.0,
+                canvas: &mut canvas.as_mut(),
+                theme: &theme,
+            },
+            (0.0, 0.0),
+            None,
+            &Highlights::default(),
+            offset,
+        );
+        let snapshot = renderer.snapshot().expect("snapshot");
+        assert!((snapshot.doc_offset - offset).abs() < f32::EPSILON);
+        let line = snapshot.lines.first().expect("laid out line");
+        // Whole-document coordinates: local Y plus the chunk offset. Before the
+        // fix `resolve_highlights` compared this directly against chunk-local
+        // line Y, so the selection silently disappeared.
+        let point = (line.x + 1.0, line.y + line.height * 0.5 + offset);
+        let highlights = Highlights {
+            selection: None,
+            query: None,
+            current: None,
+            selection_doc: Some((point, point)),
+        };
+        let resolved = resolve_highlights(&highlights, &snapshot.lines, snapshot.doc_offset);
+        assert!(
+            resolved.selection.is_some(),
+            "document-space selection must resolve after subtracting doc_offset"
         );
     }
 

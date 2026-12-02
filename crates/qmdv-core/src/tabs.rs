@@ -581,6 +581,10 @@ impl TabSet {
         tab.code = code;
         tab.content_hash = hash;
         tab.updated = active != Some(id);
+        // A pending background load (started before this reload) carries older
+        // content; clearing `loading` makes its `finish_loading` a harmless
+        // no-op instead of overwriting the fresher text.
+        tab.loading = false;
         true
     }
 

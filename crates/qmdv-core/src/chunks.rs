@@ -23,6 +23,12 @@ pub const FULL_PARSE_BYTES: usize = 512 * 1024;
 /// is still readable but is not rendered as Markdown.
 pub const MAX_MARKDOWN_BYTES: usize = 16 * 1024 * 1024;
 
+/// Hard upper bound for one section. A construct that never closes (a runaway
+/// `<details>`, a fence opened by an inline-code line, …) must still not be
+/// parsed as a single multi-megabyte AST, so sections are force-split at a line
+/// boundary once they exceed this size.
+pub const MAX_SECTION_BYTES: usize = 256 * 1024;
+
 /// One contiguous, independently parseable slice of the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
@@ -182,13 +188,13 @@ pub fn scan_headings(source: &str, sections: &[Section]) -> Vec<ChunkHeading> {
         let trimmed = raw.trim_start();
 
         if let Some((marker, length)) = fence {
-            if trimmed.len() >= length && trimmed.bytes().take(length).all(|byte| byte == marker) {
+            if is_fence_close(raw, marker, length) {
                 fence = None;
             }
             continue;
         }
         if !in_comment && !in_math {
-            if let Some(marker) = fence_marker(trimmed) {
+            if let Some(marker) = fence_marker(raw) {
                 fence = Some(marker);
                 continue;
             }
@@ -199,11 +205,14 @@ pub fn scan_headings(source: &str, sections: &[Section]) -> Vec<ChunkHeading> {
             }
             continue;
         }
-        if let Some((_, rest)) = raw.split_once("<!--") {
-            if !rest.contains("-->") {
-                in_comment = true;
-                continue;
-            }
+        // Only a line-leading `<!--` opens a block comment; inline mentions and
+        // code spans must not hide the rest of the document's headings.
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        let leading_comment =
+            indent <= 3 && !raw[indent..].starts_with('\t') && raw[indent..].starts_with("<!--");
+        if leading_comment && !raw[indent..].contains("-->") {
+            in_comment = true;
+            continue;
         }
         if in_math {
             if raw.matches("$$").count() % 2 == 1 {
@@ -294,20 +303,6 @@ pub fn split_sections(source: &str, target: usize) -> Vec<Section> {
         return Vec::new();
     }
 
-    // Byte offset of each line start plus the end of the source.
-    let mut boundaries: Vec<usize> = Vec::new();
-    boundaries.push(0);
-    for (index, byte) in source.bytes().enumerate() {
-        if byte == b'\n' {
-            boundaries.push(index + 1);
-        }
-    }
-    if *boundaries.last().unwrap_or(&0) < source.len() {
-        boundaries.push(source.len());
-    }
-    // `boundaries` now holds line starts with a final sentinel end offset.
-    let line_count = boundaries.len() - 1;
-
     let mut sections = Vec::new();
     let mut section_start_line = 0usize;
     let mut section_start_byte = 0usize;
@@ -317,20 +312,40 @@ pub fn split_sections(source: &str, target: usize) -> Vec<Section> {
     let mut details_depth = 0usize;
     let mut in_math = false;
 
-    for line_index in 0..line_count {
-        let start = boundaries[line_index];
-        let end = boundaries[line_index + 1];
-        let raw = &source[start..end];
+    // Walk the source line by line without materialising a per-line offset
+    // table (which cost several MB for an 8 MiB source).
+    let mut cursor = 0usize;
+    let mut total_lines = 0usize;
+    for (line_index, raw) in source.split_inclusive('\n').enumerate() {
+        total_lines = line_index + 1;
+        let start = cursor;
+        let end = cursor + raw.len();
+        cursor = end;
         let line = raw.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start();
 
+        // Hard cap: never hand a multi-megabyte slice to the parser, even when
+        // an unterminated construct would otherwise suppress every boundary.
+        if start.saturating_sub(section_start_byte) >= MAX_SECTION_BYTES
+            && line_index > section_start_line
+        {
+            sections.push(Section {
+                byte_range: section_start_byte..start,
+                start_line: section_start_line + 1,
+                line_count: line_index - section_start_line,
+                estimated_lines: 0,
+            });
+            section_start_line = line_index;
+            section_start_byte = start;
+        }
+
         // Fenced code blocks.
         if let Some((marker, length)) = fence {
-            if trimmed.len() >= length && trimmed.bytes().take(length).all(|byte| byte == marker) {
+            if is_fence_close(line, marker, length) {
                 fence = None;
             }
         } else if !in_comment && !in_math {
-            if let Some(marker) = fence_marker(trimmed) {
+            if let Some(marker) = fence_marker(line) {
                 fence = Some(marker);
             }
         }
@@ -339,18 +354,21 @@ pub fn split_sections(source: &str, target: usize) -> Vec<Section> {
             continue;
         }
 
-        // HTML comments (may span lines).
+        // HTML comments (may span lines). Only a line-leading `<!--` opens a
+        // block comment; an inline comment or a code-span mention does not.
         if in_comment {
             if line.contains("-->") {
                 in_comment = false;
             }
             continue;
         }
-        if let Some(rest) = line.split_once("<!--") {
-            if !rest.1.contains("-->") {
-                in_comment = true;
-                continue;
-            }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let tag_line = indent <= 3 && !line[indent..].starts_with('\t');
+        let block_comment = tag_line && line[indent..].starts_with("<!--");
+        let complete_comment = block_comment && line[indent..].contains("-->");
+        if block_comment && !complete_comment {
+            in_comment = true;
+            continue;
         }
 
         // `$$` display math.
@@ -367,9 +385,13 @@ pub fn split_sections(source: &str, target: usize) -> Vec<Section> {
         }
 
         // `<details>` containers may contain blank lines; never split inside.
-        let opens = line.matches("<details").count();
-        let closes = line.matches("</details>").count();
-        details_depth = details_depth.saturating_add(opens).saturating_sub(closes);
+        // Only line-leading HTML tags count, and a complete `<!-- ... -->`
+        // line is skipped so a commented-out tag cannot open a container.
+        if !complete_comment {
+            if let Some(delta) = details_delta(line) {
+                details_depth = details_depth.saturating_add_signed(delta);
+            }
+        }
         if details_depth > 0 {
             continue;
         }
@@ -393,7 +415,7 @@ pub fn split_sections(source: &str, target: usize) -> Vec<Section> {
         sections.push(Section {
             byte_range: section_start_byte..source.len(),
             start_line: section_start_line + 1,
-            line_count: line_count - section_start_line,
+            line_count: total_lines - section_start_line,
             estimated_lines: 0,
         });
     }
@@ -401,13 +423,75 @@ pub fn split_sections(source: &str, target: usize) -> Vec<Section> {
 }
 
 /// Fence opener: three or more backticks or tildes at the start of a line.
-fn fence_marker(trimmed: &str) -> Option<(u8, usize)> {
-    let marker = *trimmed.as_bytes().first()?;
+///
+/// CommonMark rules that matter to the splitter: the fence may be indented by
+/// at most three spaces, and a backtick fence's info string may not contain a
+/// backtick (so an inline-code line like ```` ```inline``` ```` is not a fence).
+fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 || line[indent..].starts_with('\t') {
+        return None;
+    }
+    let rest = &line[indent..];
+    let marker = *rest.as_bytes().first()?;
     if marker != b'`' && marker != b'~' {
         return None;
     }
-    let length = trimmed.bytes().take_while(|byte| *byte == marker).count();
-    (length >= 3).then_some((marker, length))
+    let length = rest.bytes().take_while(|byte| *byte == marker).count();
+    if length < 3 {
+        return None;
+    }
+    let info = &rest[length..];
+    if marker == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, length))
+}
+
+/// Whether `line` closes a fence opened with `marker` repeated `length` times.
+///
+/// The closing fence may be indented up to three spaces and must be followed
+/// only by whitespace (a longer run of the marker, then blanks).
+fn is_fence_close(line: &str, marker: u8, length: usize) -> bool {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 || line[indent..].starts_with('\t') {
+        return false;
+    }
+    let rest = &line[indent..];
+    let count = rest.bytes().take_while(|byte| *byte == marker).count();
+    count >= length && rest[count..].trim().is_empty()
+}
+
+/// Net `<details>` open/close delta for a line-leading HTML tag.
+///
+/// Returns `None` for lines that do not start with `<` (after at most three
+/// spaces), which filters prose mentions and inline code.
+fn details_delta(line: &str) -> Option<isize> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 || line[indent..].starts_with('\t') {
+        return None;
+    }
+    let rest = &line[indent..];
+    if !rest.starts_with('<') {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let opens = count_tag(&lower, "<details");
+    let closes = count_tag(&lower, "</details");
+    (opens != 0 || closes != 0).then_some(opens as isize - closes as isize)
+}
+
+/// Count `tag` occurrences that end at a tag boundary (`>` or whitespace).
+fn count_tag(haystack: &str, tag: &str) -> usize {
+    haystack
+        .match_indices(tag)
+        .filter(
+            |(index, _)| match haystack[index + tag.len()..].chars().next() {
+                None => true,
+                Some(next) => next == '>' || next.is_whitespace(),
+            },
+        )
+        .count()
 }
 
 #[cfg(test)]
@@ -566,5 +650,95 @@ mod tests {
         assert!(chunked.find_heading("#hello-world").is_some());
         assert!(chunked.find_heading("hello-world").is_some());
         assert!(chunked.find_heading("missing").is_none());
+    }
+
+    #[test]
+    fn inline_code_line_does_not_open_a_fence() {
+        // A line that is itself an inline code span must not be treated as a
+        // fence opener (its info string contains a backtick).
+        let mut source = String::from("```inline```\n\n");
+        for index in 0..40 {
+            source.push_str(&format!("## Heading {index}\n\nparagraph {index}\n\n"));
+        }
+        let chunked = ChunkedMarkdown::build(Arc::from(source.clone()));
+        assert!(
+            chunked.headings().len() >= 40,
+            "headings after an inline-code line must be scanned: {:?}",
+            chunked.headings().len()
+        );
+        // The document must still split at blank lines (a real fence would
+        // suppress every boundary once opened).
+        let sections = split_sections(&source, 512);
+        assert!(sections.len() > 1);
+        assert_covers(&source, &sections);
+    }
+
+    #[test]
+    fn closing_fence_must_be_alone_on_the_line() {
+        // ```rust is an opening fence, not a close for the ``` above; nesting
+        // must not end the outer fence early.
+        let source = "````md\n```rust\nfn main() {}\n```\n````\n\n# Outside\n";
+        let chunked = ChunkedMarkdown::build(Arc::from(source));
+        let texts: Vec<&str> = chunked.headings().iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, vec!["Outside"]);
+    }
+
+    #[test]
+    fn prose_details_mention_does_not_block_splitting() {
+        // An inline-code mention of <details> with no close tag must not make
+        // the rest of the file one unsplittable section.
+        let mut source = String::from("Use `<details>` for disclosures.\n\n");
+        for index in 0..200 {
+            source.push_str(&format!("paragraph {index} with enough words to grow\n\n"));
+        }
+        let sections = split_sections(&source, 512);
+        assert!(
+            sections.len() > 1,
+            "a prose <details> mention must not suppress boundaries"
+        );
+        assert_covers(&source, &sections);
+    }
+
+    #[test]
+    fn commented_out_details_and_inline_comment_do_not_block_structure() {
+        let mut source = String::from("<!-- <details> -->\n\nUse `<!--` inline.\n\n");
+        for index in 0..60 {
+            source.push_str(&format!("## Heading {index}\n\nparagraph {index}\n\n"));
+        }
+        let chunked = ChunkedMarkdown::build(Arc::from(source.clone()));
+        assert!(
+            chunked.headings().len() >= 60,
+            "inline comments hid the headings: {}",
+            chunked.headings().len()
+        );
+        let sections = split_sections(&source, 512);
+        assert!(
+            sections.len() > 1,
+            "a commented-out <details> must not suppress boundaries"
+        );
+        assert_covers(&source, &sections);
+    }
+
+    #[test]
+    fn huge_unterminated_construct_is_force_split() {
+        // An unclosed fence longer than MAX_SECTION_BYTES must be split so no
+        // single section can produce a multi-megabyte AST.
+        let mut source = String::from("```\n");
+        let line = "x".repeat(120);
+        while source.len() < MAX_SECTION_BYTES + 64 * 1024 {
+            source.push_str(&line);
+            source.push('\n');
+        }
+        let sections = split_sections(&source, TARGET_SECTION_BYTES);
+        assert!(sections.len() > 1, "unterminated fence must be force-split");
+        assert_covers(&source, &sections);
+        for section in &sections {
+            // Allow one over-long line beyond the cap.
+            assert!(
+                section.byte_range.len() <= MAX_SECTION_BYTES + 1024,
+                "section exceeded the hard cap: {}",
+                section.byte_range.len()
+            );
+        }
     }
 }

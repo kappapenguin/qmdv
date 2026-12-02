@@ -63,6 +63,24 @@ impl<'a> CanvasMut<'a> {
         }
     }
 
+    /// Non-panicking [`CanvasMut::new`] for runtime-sized window buffers.
+    ///
+    /// Returns `None` when the OS hands back a buffer smaller than the window,
+    /// which can happen transiently during a resize. In release builds
+    /// (`panic = "abort"`) the assertion in [`CanvasMut::new`] would otherwise
+    /// terminate the process.
+    pub fn try_new(width: u32, height: u32, pixels: &'a mut [u32]) -> Option<Self> {
+        let needed = (width as usize).checked_mul(height as usize)?;
+        if width == 0 || height == 0 || pixels.len() < needed {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -116,9 +134,9 @@ impl<'a> CanvasMut<'a> {
         let dr = (dst >> 16) & 0xff;
         let dg = (dst >> 8) & 0xff;
         let db = dst & 0xff;
-        let r = u32::from(color.r) * sa / 255 + dr * inv / 255;
-        let g = u32::from(color.g) * sa / 255 + dg * inv / 255;
-        let b = u32::from(color.b) * sa / 255 + db * inv / 255;
+        let r = (u32::from(color.r) * sa + dr * inv + 127) / 255;
+        let g = (u32::from(color.g) * sa + dg * inv + 127) / 255;
+        let b = (u32::from(color.b) * sa + db * inv + 127) / 255;
         self.pixels[index] = (r << 16) | (g << 8) | b;
     }
 
@@ -137,10 +155,10 @@ impl<'a> CanvasMut<'a> {
         let dr = (dst >> 16) & 0xff;
         let dg = (dst >> 8) & 0xff;
         let db = dst & 0xff;
-        let r = (u32::from(sr) + dr * inv / 255).min(255);
-        let g = (u32::from(sg) + dg * inv / 255).min(255);
-        let b = (u32::from(sb) + db * inv / 255).min(255);
-        self.pixels[index] = (r << 16) | (g << 8) | b;
+        let r = (u32::from(sr) * 255 + dr * inv + 127) / 255;
+        let g = (u32::from(sg) * 255 + dg * inv + 127) / 255;
+        let b = (u32::from(sb) * 255 + db * inv + 127) / 255;
+        self.pixels[index] = (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
     }
 
     /// Mutable row `y` (clamped rows return an empty slice).
@@ -336,7 +354,7 @@ mod tests {
             );
             surface.set_pixel(4, 3, Color::rgb(1, 2, 3));
         }
-        assert_eq!(owned.pixel(1, 1), Some([103, 53, 29]));
+        assert_eq!(owned.pixel(1, 1), Some([104, 54, 30]));
         assert_eq!(owned.pixel(4, 3), Some([1, 2, 3]));
     }
 }

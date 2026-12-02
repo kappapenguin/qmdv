@@ -1,6 +1,8 @@
 package dev.qmdv.app
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -8,6 +10,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.documentfile.provider.DocumentFile
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
@@ -479,6 +482,95 @@ class MainActivityTest {
             }
         } finally {
             file.delete()
+        }
+    }
+
+    @Test
+    fun treeAndItsChildDocumentsSurviveThePersistedTreeGrant() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tree = Uri.parse(
+            "content://com.android.externalstorage.documents/tree/primary%3ADocuments"
+        )
+        val child = Uri.parse(
+            "content://com.android.externalstorage.documents" +
+                "/tree/primary%3ADocuments/document/primary%3ADocuments%2Fnote.md"
+        )
+        context.contentResolver.takePersistableUriPermission(
+            tree,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        )
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    // A document inside the granted tree inherits its access.
+                    val hasPersistedRead = MainActivity::class.java
+                        .getDeclaredMethod("hasPersistedRead", Uri::class.java)
+                    hasPersistedRead.isAccessible = true
+                    assertEquals(true, hasPersistedRead.invoke(activity, child))
+
+                    // The DocumentFile's URI is a document URI, not the raw tree
+                    // URI; verifyTreeAccess must still keep it.
+                    val rootField = MainActivity::class.java
+                        .getDeclaredField("treeRoot")
+                    rootField.isAccessible = true
+                    val treeUriField = MainActivity::class.java
+                        .getDeclaredField("treeRootUri")
+                    treeUriField.isAccessible = true
+                    rootField.set(activity, DocumentFile.fromTreeUri(activity, tree))
+                    treeUriField.set(activity, tree)
+
+                    val verify = MainActivity::class.java
+                        .getDeclaredMethod("verifyTreeAccess")
+                    verify.isAccessible = true
+                    verify.invoke(activity)
+
+                    assertNotNull(
+                        "a persisted tree grant must keep the SAF tree",
+                        rootField.get(activity)
+                    )
+                    assertEquals(tree, treeUriField.get(activity))
+                }
+            }
+        } finally {
+            runCatching {
+                context.contentResolver.releasePersistableUriPermission(
+                    tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+    }
+
+    @Test
+    fun cachedHtmlRethemingAndMarkdownDetectionMatchTheRustSide() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val retheme = MainActivity::class.java
+                    .getDeclaredMethod("rethemeCachedHtml", String::class.java)
+                retheme.isAccessible = true
+                val html = "<html lang=\"ja\" data-theme=\"light\" data-wrap=\"0\">" +
+                    "<style>html[data-theme=\"light\"] .x{color:red}</style></html>"
+                val themed = retheme.invoke(activity, html) as String
+                val themeMethod = MainActivity::class.java
+                    .getDeclaredMethod("jsThemeName")
+                themeMethod.isAccessible = true
+                val theme = themeMethod.invoke(activity)
+                assertTrue(
+                    "the root theme must be rewritten: $themed",
+                    themed.contains("data-theme=\"$theme\"")
+                )
+                assertTrue(
+                    "CSS palette selectors must not be rewritten: $themed",
+                    themed.contains("html[data-theme=\"light\"] .x")
+                )
+
+                val isMarkdown = MainActivity::class.java
+                    .getDeclaredMethod("isMarkdownName", String::class.java)
+                isMarkdown.isAccessible = true
+                assertEquals(false, isMarkdown.invoke(activity, ".md"))
+                assertEquals(false, isMarkdown.invoke(activity, "README"))
+                assertEquals(true, isMarkdown.invoke(activity, "README.md"))
+            }
         }
     }
 

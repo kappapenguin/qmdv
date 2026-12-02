@@ -247,29 +247,6 @@ pub fn selection_span(
     }
 }
 
-/// Whether joining `line` onto `out` needs a restored space.
-///
-/// Only used for prose soft wraps: if the wrap split between two ASCII
-/// alphanumerics, the original space was consumed by shaping. CJK text and
-/// code rows must join without an inserted space.
-fn needs_space(out: &str, line: &Line) -> bool {
-    let Some(last) = out.chars().next_back() else {
-        return false;
-    };
-    if !last.is_ascii_alphanumeric() {
-        return false;
-    }
-    let Some(next) = line
-        .fragments
-        .iter()
-        .flat_map(|fragment| fragment.text.chars())
-        .next()
-    else {
-        return false;
-    };
-    next.is_ascii_alphanumeric()
-}
-
 /// Extract the selected text from a layout snapshot.
 pub fn text_for(lines: &[Line], selection: &Selection) -> String {
     let (start, end) = selection.ordered();
@@ -286,13 +263,14 @@ pub fn text_for(lines: &[Line], selection: &Selection) -> String {
         .skip(start.line)
     {
         if let Some(prev) = previous {
-            // Soft-wrapped rows of one logical line join without a line break;
-            // a Latin word broken at the wrap point gets its space back.
+            // Soft-wrapped rows of one logical line join without a line break.
+            // The layout recorded whether the wrap consumed a space, so only
+            // word wraps restore it: `"Hello," + " world"` but `"https://…"`
+            // split mid-word stays contiguous.
             let continuation =
                 prev.block == line.block && prev.logical != 0 && prev.logical == line.logical;
             if continuation {
-                if prev.source_row.is_none() && line.source_row.is_none() && needs_space(&out, line)
-                {
+                if prev.soft_break && !out.chars().next_back().is_some_and(char::is_whitespace) {
                     out.push(' ');
                 }
             } else {
@@ -638,6 +616,14 @@ mod tests {
         Some((fonts, lines))
     }
 
+    fn lines_for_width(text: &str, width: f32) -> Option<(Fonts, Vec<Line>)> {
+        let mut fonts = fonts()?;
+        let theme = Theme::light();
+        let doc = Document::parse(text);
+        let lines = layout_lines(&mut fonts, &doc, 0.0..10000.0, width, &theme);
+        Some((fonts, lines))
+    }
+
     #[test]
     fn hit_test_and_text_for_map_back_to_words() {
         let Some((_fonts, lines)) = lines_for("hello world\n") else {
@@ -757,6 +743,7 @@ mod tests {
             block,
             source_row,
             logical,
+            soft_break: false,
             x_range: None,
             fragments: vec![Fragment {
                 text: text.to_owned(),
@@ -781,14 +768,94 @@ mod tests {
     fn triple_click_groups_soft_wrapped_rows_of_one_paragraph() {
         // One Latin paragraph wrapped over two display rows; the wrap space is
         // restored so the copied text matches the original sentence.
-        let lines = [
+        let mut lines = [
             plain_line(0, 1, None, 0.0, "alpha"),
             plain_line(0, 1, None, 10.0, "beta"),
         ];
+        lines[0].soft_break = true;
         let (start, end) = line_range(&lines, 1).expect("range");
         assert_eq!(start.line, 0);
         assert_eq!(end.line, 1);
         assert_eq!(text_for(&lines, &Selection::new(start, end)), "alpha beta");
+    }
+
+    #[test]
+    fn soft_wrap_restores_space_after_punctuation() {
+        // The wrap consumed the space after `,`; copy has to put it back.
+        let mut lines = [
+            plain_line(0, 1, None, 0.0, "Hello,"),
+            plain_line(0, 1, None, 10.0, "world"),
+        ];
+        lines[0].soft_break = true;
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!(
+            text_for(&lines, &Selection::new(start, end)),
+            "Hello, world"
+        );
+    }
+
+    #[test]
+    fn mid_word_wrap_does_not_invent_a_space() {
+        // A long URL has no whitespace at the wrap point, so the rows must join
+        // without a bogus space even though the last character is a letter.
+        let lines = [
+            plain_line(0, 1, None, 0.0, "https://example.com/very"),
+            plain_line(0, 1, None, 10.0, "long/path"),
+        ];
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!(
+            text_for(&lines, &Selection::new(start, end)),
+            "https://example.com/verylong/path"
+        );
+    }
+
+    #[test]
+    fn soft_wrap_does_not_double_an_existing_space() {
+        let mut lines = [
+            plain_line(0, 1, None, 0.0, "Hello, "),
+            plain_line(0, 1, None, 10.0, "world"),
+        ];
+        lines[0].soft_break = true;
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!(
+            text_for(&lines, &Selection::new(start, end)),
+            "Hello, world"
+        );
+    }
+
+    #[test]
+    fn shaped_prose_wrap_restores_the_space_it_consumed() {
+        let Some((_fonts, lines)) = lines_for_width(
+            "alpha, bravo, charlie, delta, echo, foxtrot, golf, hotel\n",
+            120.0,
+        ) else {
+            return;
+        };
+        assert!(lines.len() > 1, "expected the paragraph to wrap");
+        assert!(
+            lines.iter().any(|line| line.soft_break),
+            "a prose word wrap must record the consumed whitespace"
+        );
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!(
+            text_for(&lines, &Selection::new(start, end)),
+            "alpha, bravo, charlie, delta, echo, foxtrot, golf, hotel"
+        );
+    }
+
+    #[test]
+    fn shaped_url_wrap_stays_contiguous() {
+        let url = "https://example.com/a/very/long/path/that/must/not/gain/spaces";
+        let Some((_fonts, lines)) = lines_for_width(url, 120.0) else {
+            return;
+        };
+        assert!(lines.len() > 1, "expected the URL to wrap");
+        assert!(
+            lines.iter().all(|line| !line.soft_break),
+            "a mid-word URL wrap must not record whitespace"
+        );
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!(text_for(&lines, &Selection::new(start, end)), url);
     }
 
     #[test]

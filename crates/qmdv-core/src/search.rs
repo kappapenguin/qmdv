@@ -163,6 +163,12 @@ impl TextIndex {
             if raw.is_empty() {
                 return Vec::new();
             }
+            // ASCII needles can be scanned case-insensitively in place without
+            // folding the whole (non-ASCII) source. This keeps the results in
+            // sync with the renderer, which always highlights ignoring case.
+            if raw.is_ascii() {
+                return find_ascii_ci(&self.text, raw);
+            }
             return self
                 .text
                 .match_indices(raw)
@@ -339,8 +345,12 @@ pub fn find_matches_in(haystack: &str, query: &SearchQuery) -> Vec<Range<usize>>
 }
 
 /// ASCII-only case-insensitive search over bytes without allocating.
+///
+/// `needle` must be ASCII. `haystack` may be any UTF-8 string: an ASCII byte
+/// never occurs inside a multi-byte sequence, so byte matches always fall on
+/// character boundaries.
 fn find_ascii_ci(haystack: &str, needle: &str) -> Vec<Range<usize>> {
-    debug_assert!(haystack.is_ascii() && needle.is_ascii());
+    debug_assert!(needle.is_ascii());
     let haystack = haystack.as_bytes();
     let needle = needle.as_bytes();
     if needle.is_empty() || needle.len() > haystack.len() {
@@ -539,12 +549,18 @@ mod tests {
 
     #[test]
     fn plain_shared_index_matches_without_folding() {
-        let source: Arc<str> = Arc::from("日本語 alpha テスト");
+        let source: Arc<str> = Arc::from("日本語 Alpha ALPHA テスト");
         let index = TextIndex::from_shared_plain(source.clone());
         assert_eq!(index.text.as_ptr(), source.as_ptr());
         assert_eq!(index.retained_fold_bytes(), 0);
         let query = SearchQuery::new("日本語");
         assert_eq!(index.find_matches(&query), vec![0..9]);
+        // ASCII queries are matched case-insensitively in place even when the
+        // haystack is non-ASCII, matching the renderer's highlighting.
+        assert_eq!(
+            index.find_matches(&SearchQuery::new("alpha")),
+            vec![10..15, 16..21]
+        );
         let ascii = TextIndex::from_shared_plain(Arc::from("Alpha alpha"));
         assert!(ascii.ascii);
         assert_eq!(

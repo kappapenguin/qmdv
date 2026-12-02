@@ -12,7 +12,7 @@ use tiny_skia::Pixmap;
 
 use crate::canvas::{CanvasMut, CanvasSize};
 use crate::fonts::Fonts;
-use crate::icons::{draw_icon, Icon};
+use crate::icons::{draw_icon_clipped, Icon};
 use crate::image_cache::DecodedImage;
 use crate::layout::{Fragment, Glyph, ImagePlacement, Line};
 use crate::selection::{selection_line_span, Highlights};
@@ -215,8 +215,9 @@ fn draw_line(
         let r = copy.rect;
         let inset = (r.width.min(r.height) * 0.24).clamp(1.0, 8.0);
         let size = (r.width.min(r.height) - inset * 2.0).max(1.0);
-        draw_icon(
+        draw_icon_clipped(
             canvas,
+            clip,
             Icon::Copy,
             origin_x + r.x + inset,
             top + (r.y - line.y) + inset,
@@ -457,9 +458,17 @@ pub(crate) fn draw_cached_glyph(
     color: Color,
     clip: &Clip,
 ) {
-    for_each_glyph_pixel(fonts, cache_key, x, y, color, |gx, gy, color, alpha| {
-        blend_pixel(canvas, gx, gy, clip, color, alpha);
-    });
+    for_each_glyph_pixel(
+        fonts,
+        cache_key,
+        x,
+        y,
+        color,
+        clip,
+        |gx, gy, color, alpha| {
+            blend_pixel(canvas, gx, gy, clip, color, alpha);
+        },
+    );
 }
 
 /// Offscreen variant of [`draw_cached_glyph`] for premultiplied RGBA pixmaps.
@@ -472,81 +481,101 @@ pub(crate) fn draw_cached_glyph_rgba(
     color: Color,
     clip: &Clip,
 ) {
-    for_each_glyph_pixel(fonts, cache_key, x, y, color, |gx, gy, color, alpha| {
-        blend_pixel_rgba(pixmap, gx, gy, clip, color, alpha);
-    });
+    for_each_glyph_pixel(
+        fonts,
+        cache_key,
+        x,
+        y,
+        color,
+        clip,
+        |gx, gy, color, alpha| {
+            blend_pixel_rgba(pixmap, gx, gy, clip, color, alpha);
+        },
+    );
 }
 
 /// Walk the rasterized coverage of a glyph, calling `f` per non-zero pixel.
+///
+/// The raster image is fetched once per glyph and reused for the whole walk.
+/// Glyphs whose raster cannot intersect `clip` are skipped before any pixel is
+/// visited, and the visited pixel range is clamped to the clip.
 fn for_each_glyph_pixel(
     fonts: &mut Fonts,
     cache_key: cosmic_text::CacheKey,
     x: i32,
     y: i32,
     color: Color,
+    clip: &Clip,
     mut f: impl FnMut(i32, i32, Color, u8),
 ) {
-    // Account for newly rasterised glyphs once, then borrow the image again
-    // (a cache hit) for drawing. `SwashCache` has no public size accounting.
-    let new_bytes = {
-        let Fonts {
-            font_system,
-            swash_cache,
-            seen_glyphs,
-            ..
-        } = fonts;
-        match swash_cache.get_image(font_system, cache_key) {
-            Some(image) if seen_glyphs.insert(cache_key) => image.data.len() + 64,
-            _ => 0,
-        }
-    };
-    if new_bytes > 0 {
-        fonts.note_glyph_bytes(new_bytes);
-    }
-
+    // Account for newly rasterised glyphs while the cache borrow is live, then
+    // reuse the same image for drawing. `SwashCache` has no public size
+    // accounting.
     let Fonts {
         font_system,
         swash_cache,
+        seen_glyphs,
         ..
     } = fonts;
     let Some(image) = swash_cache.get_image(font_system, cache_key).as_ref() else {
         return;
     };
+    let new_bytes = if seen_glyphs.insert(cache_key) {
+        image.data.len() + 64
+    } else {
+        0
+    };
 
+    let width = image.placement.width as i32;
+    let height = image.placement.height as i32;
     let x0 = x + image.placement.left;
     let y0 = y - image.placement.top;
+    // Cull whole glyphs outside the clip before touching their pixels.
+    let overlaps = width > 0
+        && height > 0
+        && x0 < clip.x1
+        && y0 < clip.y1
+        && x0 + width > clip.x0
+        && y0 + height > clip.y0;
+    if overlaps {
+        let ox_start = (clip.x0 - x0).max(0);
+        let ox_end = (clip.x1 - x0).min(width);
+        let oy_start = (clip.y0 - y0).max(0);
+        let oy_end = (clip.y1 - y0).min(height);
+        let data = image.data.as_slice();
+        match image.content {
+            cosmic_text::SwashContent::Mask => {
+                for oy in oy_start..oy_end {
+                    for ox in ox_start..ox_end {
+                        let alpha = data[(oy * width + ox) as usize];
+                        if alpha == 0 {
+                            continue;
+                        }
+                        f(x0 + ox, y0 + oy, color, alpha);
+                    }
+                }
+            }
+            cosmic_text::SwashContent::Color => {
+                for oy in oy_start..oy_end {
+                    for ox in ox_start..ox_end {
+                        let index = (oy * width + ox) as usize * 4;
+                        let r = data[index];
+                        let g = data[index + 1];
+                        let b = data[index + 2];
+                        let a = data[index + 3];
+                        if a == 0 {
+                            continue;
+                        }
+                        f(x0 + ox, y0 + oy, Color::rgba(r, g, b, a), 255);
+                    }
+                }
+            }
+            cosmic_text::SwashContent::SubpixelMask => {}
+        }
+    }
 
-    match image.content {
-        cosmic_text::SwashContent::Mask => {
-            let mut i = 0;
-            for oy in 0..image.placement.height as i32 {
-                for ox in 0..image.placement.width as i32 {
-                    let alpha = image.data[i];
-                    i += 1;
-                    if alpha == 0 {
-                        continue;
-                    }
-                    f(x0 + ox, y0 + oy, color, alpha);
-                }
-            }
-        }
-        cosmic_text::SwashContent::Color => {
-            let mut i = 0;
-            for oy in 0..image.placement.height as i32 {
-                for ox in 0..image.placement.width as i32 {
-                    let r = image.data[i];
-                    let g = image.data[i + 1];
-                    let b = image.data[i + 2];
-                    let a = image.data[i + 3];
-                    i += 4;
-                    if a == 0 {
-                        continue;
-                    }
-                    f(x0 + ox, y0 + oy, Color::rgba(r, g, b, a), 255);
-                }
-            }
-        }
-        cosmic_text::SwashContent::SubpixelMask => {}
+    if new_bytes > 0 {
+        fonts.note_glyph_bytes(new_bytes);
     }
 }
 
@@ -636,36 +665,32 @@ fn blit_image(
             let u0 = u.floor();
             let u1 = (u0 + 1.0).min(max_u);
             let fu = u - u0;
-            let sample = |su: f32, sv: f32| -> [u8; 4] {
-                let index = (sv as usize * source_width + su as usize) * 4;
+            // Interpolate in premultiplied space so transparent pixels do not
+            // bleed their (undefined) RGB into the fringe of downscaled art.
+            let sample = |su: usize, sv: usize| -> [f32; 4] {
+                let index = (sv * source_width + su) * 4;
+                let alpha = f32::from(pixels[index + 3]);
+                let scale = alpha / 255.0;
                 [
-                    pixels[index],
-                    pixels[index + 1],
-                    pixels[index + 2],
-                    pixels[index + 3],
+                    f32::from(pixels[index]) * scale,
+                    f32::from(pixels[index + 1]) * scale,
+                    f32::from(pixels[index + 2]) * scale,
+                    alpha,
                 ]
             };
-            let (u0i, v0i, u1i, v1i) = (u0 as usize, v0 as usize, u1 as usize, v1 as usize);
-            let p00 = sample(u0i as f32, v0i as f32);
-            let p10 = sample(u1i as f32, v0i as f32);
-            let p01 = sample(u0i as f32, v1i as f32);
-            let p11 = sample(u1i as f32, v1i as f32);
+            let p00 = sample(u0 as usize, v0 as usize);
+            let p10 = sample(u1 as usize, v0 as usize);
+            let p01 = sample(u0 as usize, v1 as usize);
+            let p11 = sample(u1 as usize, v1 as usize);
             let mut color = [0u8; 4];
             for channel in 0..4 {
-                let top_value = p00[channel] as f32 * (1.0 - fu) + p10[channel] as f32 * fu;
-                let bottom_value = p01[channel] as f32 * (1.0 - fu) + p11[channel] as f32 * fu;
+                let top_value = p00[channel] * (1.0 - fu) + p10[channel] * fu;
+                let bottom_value = p01[channel] * (1.0 - fu) + p11[channel] * fu;
                 color[channel] = (top_value * (1.0 - fv) + bottom_value * fv)
                     .round()
                     .clamp(0.0, 255.0) as u8;
             }
-            blend_pixel(
-                canvas,
-                px,
-                py,
-                clip,
-                Color::rgba(color[0], color[1], color[2], color[3]),
-                255,
-            );
+            canvas.blend_premultiplied(px, py, color);
         }
     }
 }
@@ -694,6 +719,11 @@ impl Clip {
             x1: x1.max(x0),
             y1: y1.max(y0),
         }
+    }
+
+    /// Whether `(x, y)` lies inside the half-open clip rectangle.
+    pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x0 && y >= self.y0 && x < self.x1 && y < self.y1
     }
 }
 
@@ -913,6 +943,7 @@ mod tests {
             block: 0,
             source_row: Some(0),
             logical: 1,
+            soft_break: false,
             x_range: None,
             fragments: vec![
                 Fragment {

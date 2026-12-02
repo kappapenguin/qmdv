@@ -6,7 +6,12 @@
     native <methods>;
 }
 
-# Only `QmdvClipboard.copy` is exposed to the WebView via addJavascriptInterface.
--keepclassmembers class dev.qmdv.app.ClipboardBridge {
+# QmdvClipboard.copy and QmdvHost (LightboxBridge) are exposed to the WebView
+# via addJavascriptInterface. R8 removes the annotation (and then the method)
+# unless both the annotation and the bridge classes are kept.
+-keepattributes RuntimeVisibleAnnotations,*Annotation*
+-keep class dev.qmdv.app.ClipboardBridge { *; }
+-keep class dev.qmdv.app.MainActivity$LightboxBridge { *; }
+-keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }

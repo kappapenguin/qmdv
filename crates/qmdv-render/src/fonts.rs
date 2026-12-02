@@ -355,7 +355,10 @@ impl Fonts {
     /// Drop every rasterized glyph. Font IDs and shaping buffers are kept.
     pub fn clear_glyph_cache(&mut self) {
         self.swash_cache = SwashCache::new();
-        self.seen_glyphs.clear();
+        // Replace the set rather than clearing it: `clear()` keeps the old
+        // buckets alive, so the budget reset would not actually release the
+        // memory it is meant to reclaim.
+        self.seen_glyphs = HashSet::new();
         self.glyph_bytes = 0;
         self.glyph_budget_exceeded = false;
         self.frames_since_cache_clear = 0;
@@ -423,6 +426,19 @@ mod tests {
         assert!(fonts.seen_glyphs.is_empty());
         fonts.tick_frame();
         assert_eq!(fonts.frames_since_cache_clear, 1);
+    }
+
+    #[test]
+    fn glyph_cache_clear_releases_the_seen_set_capacity() {
+        let mut fonts = Fonts::new();
+        fonts.seen_glyphs.reserve(128);
+        assert!(fonts.seen_glyphs.capacity() >= 128);
+        fonts.clear_glyph_cache();
+        assert_eq!(
+            fonts.seen_glyphs.capacity(),
+            0,
+            "clearing must release the HashSet buckets, not just its entries"
+        );
     }
 
     #[test]

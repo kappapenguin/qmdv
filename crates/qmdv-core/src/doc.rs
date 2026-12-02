@@ -1797,6 +1797,12 @@ fn finish_document(
 
     // Drop the over-allocation left behind by the incremental builders
     // (`Vec` doubles its capacity; the AST is immutable afterwards).
+    // The footnote definitions stay in `Document::footnotes` *and* are cloned
+    // into the appended section above, so both copies need compacting.
+    for def in footnotes.iter_mut() {
+        compact_blocks(&mut def.blocks);
+    }
+    footnotes.shrink_to_fit();
     compact_blocks(&mut root);
 
     let mut outline = Vec::new();
@@ -2454,6 +2460,26 @@ mod tests {
             }
             other => panic!("expected footnote list, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn footnote_definition_blocks_release_capacity_slack() {
+        // The definition is kept in `Document::footnotes` and cloned into the
+        // appended "脚注" section; both copies must be compacted.
+        let doc = parse("text[^note]\n\n[^note]: the definition\n");
+        assert_eq!(doc.footnotes.len(), 1);
+        let blocks = &doc.footnotes[0].blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks.capacity(),
+            blocks.len(),
+            "footnote definition Vec capacity must be shrunk"
+        );
+        assert_eq!(
+            doc.footnotes.capacity(),
+            doc.footnotes.len(),
+            "footnote collection capacity must be shrunk"
+        );
     }
 
     #[test]
