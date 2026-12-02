@@ -173,6 +173,7 @@ function Wait-ForBoot {
 }
 
 $startedEmulator = $null
+$startedEmulatorSerial = $null
 try {
     if ($Unit) {
         Write-Host "=== Android JVM unit tests (Robolectric) ==="
@@ -198,6 +199,7 @@ try {
                 $serial = Find-EmulatorSerial
             }
             if (-not $serial) { throw "Emulator process started but adb never saw a device." }
+            $startedEmulatorSerial = $serial
         }
         Wait-ForBoot -Serial $serial | Out-Null
         Write-Host "Emulator ready: $serial"
@@ -217,13 +219,14 @@ try {
     }
 }
 finally {
-    if ($Instrumented -and -not $KeepEmulator) {
-        $serial = Find-EmulatorSerial
-        if ($serial) {
-            Write-Host "Shutting down emulator $serial"
-            & $adb -s $serial emu kill 2>&1 | Out-Null
+    # Only shut down an emulator this script actually started. A device the
+    # user had already running must be left untouched.
+    if ($startedEmulator -and -not $KeepEmulator) {
+        if ($startedEmulatorSerial) {
+            Write-Host "Shutting down emulator $startedEmulatorSerial (started by this script)"
+            & $adb -s $startedEmulatorSerial emu kill 2>&1 | Out-Null
         }
-        if ($startedEmulator -and -not $startedEmulator.HasExited) {
+        if (-not $startedEmulator.HasExited) {
             Start-Sleep -Seconds 2
             if (-not $startedEmulator.HasExited) { Stop-Process -Id $startedEmulator.Id -Force }
         }

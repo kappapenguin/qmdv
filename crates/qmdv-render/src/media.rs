@@ -110,6 +110,9 @@ pub fn resolve_source(url: &str, base_dir: &Path) -> ImageSource {
 pub struct ImageRequest {
     pub key: ImageKey,
     pub source: ImageSource,
+    /// Cache generation at request time; a result from an older generation
+    /// (after "clear cache") must be dropped instead of re-inserted.
+    pub generation: u64,
 }
 
 /// Pure round-robin lane assignment for the bounded decode workers.
@@ -234,6 +237,9 @@ struct LocalId {
 struct Bookkeeping {
     cache: ImageCache,
     pending: HashSet<ImageKey>,
+    /// Bumped by [`SharedImages::clear`]. Decode results carry the generation
+    /// they were requested under and are ignored when it is stale.
+    generation: u64,
     /// `(path, mtime, size)` -> natural dimensions.
     dimensions: BoundedMap<(PathBuf, u64, u64), (u32, u32)>,
     failures: BoundedMap<ImageKey, String>,
@@ -270,6 +276,7 @@ impl SharedImages {
             inner: Arc::new(Mutex::new(Bookkeeping {
                 cache: ImageCache::new(limit),
                 pending: HashSet::new(),
+                generation: 0,
                 dimensions: BoundedMap::new(MAX_CACHE_ENTRIES),
                 failures: BoundedMap::new(MAX_CACHE_ENTRIES),
                 identities: BoundedMap::new(MAX_IDENTITY_ENTRIES),
@@ -380,6 +387,7 @@ impl SharedImages {
     /// markers are reset too so Mermaid/KaTeX are retried.
     pub fn clear(&self) {
         if let Ok(mut book) = self.inner.lock() {
+            book.generation = book.generation.wrapping_add(1);
             book.cache.clear();
             book.pending.clear();
             book.dimensions.clear();
@@ -502,14 +510,34 @@ impl SharedImages {
         Some(ImageRequest {
             key,
             source: source.clone(),
+            generation: book.generation,
         })
     }
 
-    /// Record the outcome of a background decode.
+    /// Record the outcome of a background decode (current generation).
     pub fn finish(&self, key: ImageKey, result: Result<Arc<DecodedImage>, String>) {
+        let generation = self.inner.lock().map(|book| book.generation).unwrap_or(0);
+        self.finish_with_generation(generation, key, result);
+    }
+
+    /// Record the outcome of a background decode that was requested under
+    /// `generation`.
+    ///
+    /// If [`SharedImages::clear`] ran while the decode was in flight the result
+    /// is stale: dropping it keeps the cleared LRU empty. The pending marker is
+    /// left alone because it may belong to a newer decode of the same key.
+    pub fn finish_with_generation(
+        &self,
+        generation: u64,
+        key: ImageKey,
+        result: Result<Arc<DecodedImage>, String>,
+    ) {
         let Ok(mut book) = self.inner.lock() else {
             return;
         };
+        if book.generation != generation {
+            return;
+        }
         book.pending.remove(&key);
         match result {
             Ok(image) => {
@@ -979,6 +1007,31 @@ mod tests {
         images.clear();
         assert_eq!(images.cached_media_count(), 0);
         assert!(images.cached_math(&key).is_none());
+    }
+
+    #[test]
+    fn stale_decode_results_do_not_repopulate_a_cleared_cache() {
+        let images = SharedImages::new(4096);
+        let key = ImageKey {
+            path: PathBuf::from("stale.png"),
+            mtime: 1,
+            width: 1,
+            height: 1,
+        };
+        let old_generation = images.inner.lock().map(|book| book.generation).unwrap_or(0);
+        images.clear();
+        let raster = Arc::new(DecodedImage::new(1, 1, vec![255, 255, 255, 255]).expect("image"));
+        // The decode was requested before the clear: its result is stale.
+        images.finish_with_generation(old_generation, key.clone(), Ok(raster));
+        assert_eq!(images.cached_media_count(), 0);
+        assert!(images.cached(&key).is_none());
+
+        // A result from the current generation is accepted normally.
+        let current = images.inner.lock().map(|book| book.generation).unwrap_or(0);
+        let raster = Arc::new(DecodedImage::new(1, 1, vec![0, 0, 0, 255]).expect("image"));
+        images.finish_with_generation(current, key.clone(), Ok(raster));
+        assert!(images.cached(&key).is_some());
+        assert_eq!(images.cached_media_count(), 1);
     }
 
     #[test]

@@ -46,6 +46,15 @@ const COPY_ICON_SVG: &str = concat!(
     "</svg>"
 );
 
+/// Maximum number of AST blocks rendered into one Markdown page.
+///
+/// The byte cap alone is not enough: 4 MiB of very short lines (e.g. `a\n\n`
+/// repeated) becomes hundreds of thousands of `<p>` elements and a DOM that
+/// freezes the WebView. Rendering stops after this many blocks (nested list /
+/// quote / details members count too) and appends the same truncation banner
+/// style used by the byte limit.
+pub const MAX_RENDER_BLOCKS: usize = 20_000;
+
 /// Maximum Markdown source size accepted by [`render_markdown`] (4 MiB).
 ///
 /// The parsed AST, the generated HTML and the WebView's DOM all live in the
@@ -114,6 +123,8 @@ pub fn render_markdown(markdown: &str, dark: bool) -> RenderResult {
         has_math: false,
         has_mermaid: false,
         has_code: false,
+        rendered_blocks: 0,
+        truncated: false,
         styles: StyleRegistry::default(),
         footnote_blocks: document
             .footnote_targets
@@ -132,6 +143,14 @@ pub fn render_markdown(markdown: &str, dark: bool) -> RenderResult {
         .ok();
     }
     renderer.render_blocks(&document.blocks, &mut body, true);
+    if renderer.truncated {
+        writeln!(
+            body,
+            "<p class=\"qmdv-truncated\">ブロック数が多すぎるため先頭 {} ブロックのみ表示します</p>",
+            MAX_RENDER_BLOCKS
+        )
+        .ok();
+    }
 
     let features = renderer.features();
     RenderResult {
@@ -202,7 +221,7 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
     };
     let mut styles = StyleRegistry::default();
 
-    let mut body = String::with_capacity(bytes.min(256 * 1024) + 1024);
+    let mut body = String::with_capacity(bytes + limit.saturating_mul(96) + 1024);
     if truncated {
         writeln!(
             body,
@@ -214,12 +233,9 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
     body.push_str("<div class=\"qmdv-code-file-wrap\">\n");
     body.push_str("<div class=\"qmdv-file-header\">");
     if !filename.is_empty() {
-        write!(
-            body,
-            "<span class=\"qmdv-code-title\">{}</span>",
-            escape_html(filename)
-        )
-        .ok();
+        body.push_str("<span class=\"qmdv-code-title\">");
+        push_escaped(&mut body, filename);
+        body.push_str("</span>");
     }
     body.push_str(
         "<button class=\"qmdv-copy\" type=\"button\" onclick=\"qmdvCopyFile()\" \
@@ -229,8 +245,14 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
     body.push_str("</button>");
     body.push_str("</div>\n");
     // The gutter width follows the total line count so five-digit files do not
-    // push the code to the right on every line.
-    let gutter_digits = total.max(1).to_string().len();
+    // push the code to the right on every line. Count digits without building a
+    // temporary String for the line number.
+    let mut gutter_digits = 1usize;
+    let mut line_number = total.max(1);
+    while line_number >= 10 {
+        gutter_digits += 1;
+        line_number /= 10;
+    }
     write!(
         body,
         "<pre class=\"qmdv-code qmdv-code-file\" style=\"--ln-ch: {gutter_digits}ch\">"
@@ -335,6 +357,11 @@ struct HtmlRenderer {
     has_math: bool,
     has_mermaid: bool,
     has_code: bool,
+    /// Blocks emitted so far (top-level and nested), capped by
+    /// [`MAX_RENDER_BLOCKS`].
+    rendered_blocks: usize,
+    /// Set when the block cap stopped rendering early.
+    truncated: bool,
     /// Interned highlight classes for this page (light + dark palettes).
     styles: StyleRegistry,
     /// Top-level block index -> footnote number (for `<li id="fn-N">`).
@@ -352,6 +379,9 @@ impl HtmlRenderer {
 
     fn render_blocks(&mut self, blocks: &[Block], out: &mut String, top_level: bool) {
         for (index, block) in blocks.iter().enumerate() {
+            if !self.take_block_budget() {
+                return;
+            }
             let footnote = if top_level {
                 self.footnote_blocks.get(&index).copied()
             } else {
@@ -359,6 +389,21 @@ impl HtmlRenderer {
             };
             self.render_block(block, footnote, out);
         }
+    }
+
+    /// Charge one block against [`MAX_RENDER_BLOCKS`]. Returns `false` (and
+    /// marks the page truncated) once the budget is exhausted, so the caller
+    /// can stop at a safe boundary and still close its tags.
+    fn take_block_budget(&mut self) -> bool {
+        if self.truncated {
+            return false;
+        }
+        if self.rendered_blocks >= MAX_RENDER_BLOCKS {
+            self.truncated = true;
+            return false;
+        }
+        self.rendered_blocks += 1;
+        true
     }
 
     fn render_block(&mut self, block: &Block, footnote: Option<usize>, out: &mut String) {
@@ -369,7 +414,9 @@ impl HtmlRenderer {
                 slug,
             } => {
                 let level = (*level).clamp(1, 6);
-                write!(out, "<h{level} id=\"{}\">", escape_html(slug)).ok();
+                write!(out, "<h{level} id=\"").ok();
+                push_escaped(out, slug);
+                write!(out, "\">").ok();
                 self.render_inlines(inlines, out);
                 writeln!(out, "</h{level}>").ok();
             }
@@ -493,6 +540,9 @@ impl HtmlRenderer {
         out.push_str(">\n");
 
         for item in items {
+            if !self.take_block_budget() {
+                break;
+            }
             out.push_str("<li");
             let mut classes = String::new();
             if item.checked.is_some() {
@@ -538,6 +588,9 @@ impl HtmlRenderer {
         if !header.is_empty() {
             out.push_str("<thead>\n");
             for row in header {
+                if !self.take_block_budget() {
+                    break;
+                }
                 out.push_str("<tr>");
                 for (index, cell) in row.iter().enumerate() {
                     let align = alignments.get(index).copied().unwrap_or(Align::None);
@@ -552,6 +605,9 @@ impl HtmlRenderer {
         if !rows.is_empty() {
             out.push_str("<tbody>\n");
             for row in rows {
+                if !self.take_block_budget() {
+                    break;
+                }
                 out.push_str("<tr>");
                 for (index, cell) in row.iter().enumerate() {
                     let align = alignments.get(index).copied().unwrap_or(Align::None);
@@ -582,19 +638,13 @@ impl HtmlRenderer {
         // `<pre>`, never inside it: copying `pre code` must not include it.
         out.push_str("<div class=\"qmdv-code-block\">\n<div class=\"qmdv-code-header\">");
         if let Some(filename) = filename.filter(|name| !name.is_empty()) {
-            write!(
-                out,
-                "<span class=\"qmdv-code-title\">{}</span>",
-                escape_html(filename)
-            )
-            .ok();
+            out.push_str("<span class=\"qmdv-code-title\">");
+            push_escaped(out, filename);
+            out.push_str("</span>");
         }
-        write!(
-            out,
-            "<span class=\"qmdv-code-lang\">{}</span>",
-            escape_html(if lang.is_empty() { "text" } else { lang })
-        )
-        .ok();
+        out.push_str("<span class=\"qmdv-code-lang\">");
+        push_escaped(out, if lang.is_empty() { "text" } else { lang });
+        out.push_str("</span>");
         out.push_str(
             "<button class=\"qmdv-copy\" type=\"button\" onclick=\"qmdvCopyCode(this)\" \
              aria-label=\"コピー\" title=\"コピー\">",
@@ -603,7 +653,9 @@ impl HtmlRenderer {
         out.push_str("</button>");
         out.push_str("</div>\n<pre class=\"qmdv-code\"><code");
         if !lang.is_empty() {
-            write!(out, " class=\"language-{}\"", escape_html(lang)).ok();
+            out.push_str(" class=\"language-");
+            push_escaped(out, lang);
+            out.push('"');
         }
         out.push('>');
 
@@ -691,12 +743,9 @@ impl HtmlRenderer {
                 } else {
                     "qmdv-math-inline"
                 };
-                write!(
-                    out,
-                    "<span class=\"{class}\" data-tex=\"{}\">",
-                    escape_html(&math.tex)
-                )
-                .ok();
+                write!(out, "<span class=\"{class}\" data-tex=\"").ok();
+                push_escaped(out, &math.tex);
+                out.push_str("\">");
                 push_escaped(out, &math.tex);
                 out.push_str("</span>");
             }
@@ -716,12 +765,9 @@ impl HtmlRenderer {
     fn render_link(&mut self, url: &str, children: &[Inline], out: &mut String) {
         match classify_link(url, Path::new("")) {
             LinkTarget::Anchor(fragment) => {
-                write!(
-                    out,
-                    "<a class=\"qmdv-anchor-link\" href=\"#{}\">",
-                    escape_html(&fragment)
-                )
-                .ok();
+                out.push_str("<a class=\"qmdv-anchor-link\" href=\"#");
+                push_escaped(out, &fragment);
+                out.push_str("\">");
                 self.render_inlines(children, out);
                 out.push_str("</a>");
             }
@@ -735,12 +781,9 @@ impl HtmlRenderer {
                     out.push_str("</span>");
                     return;
                 }
-                write!(
-                    out,
-                    "<a href=\"{}\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\">",
-                    escape_html(&external)
-                )
-                .ok();
+                out.push_str("<a href=\"");
+                push_escaped(out, &external);
+                out.push_str("\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\">");
                 self.render_inlines(children, out);
                 out.push_str("</a>");
             }
@@ -748,12 +791,9 @@ impl HtmlRenderer {
                 // SAF documents cannot be navigated to from the WebView, so the
                 // path is only kept as inert metadata for a future in-app open.
                 // A `<span>` (rather than `href="#"`) avoids a jump to the top.
-                write!(
-                    out,
-                    "<span class=\"qmdv-file-link\" data-path=\"{}\">",
-                    escape_html(&path.to_string_lossy())
-                )
-                .ok();
+                out.push_str("<span class=\"qmdv-file-link\" data-path=\"");
+                push_escaped(out, &path.to_string_lossy());
+                out.push_str("\">");
                 self.render_inlines(children, out);
                 out.push_str("</span>");
             }
@@ -771,25 +811,24 @@ impl HtmlRenderer {
             LinkTarget::File(path) => {
                 // Placeholder only: the WebView must not request the file, and
                 // SAF documents are not reachable from the asset origin.
-                write!(
-                    out,
-                    "<span class=\"qmdv-image\" role=\"img\" alt=\"{}\" data-src=\"{}\"",
-                    escape_html(alt),
-                    escape_html(&path.to_string_lossy())
-                )
-                .ok();
+                out.push_str("<span class=\"qmdv-image\" role=\"img\" alt=\"");
+                push_escaped(out, alt);
+                out.push_str("\" data-src=\"");
+                push_escaped(out, &path.to_string_lossy());
+                out.push('"');
                 if let Some(width) = width {
                     write!(out, " data-width=\"{width}\"").ok();
                 }
-                write!(out, ">{}</span>", escape_html(alt)).ok();
+                out.push('>');
+                push_escaped(out, alt);
+                out.push_str("</span>");
             }
             _ => {
-                write!(
-                    out,
-                    "<span class=\"qmdv-image-blocked\" title=\"外部画像は読み込みません\">[画像: {}]</span>",
-                    escape_html(alt)
-                )
-                .ok();
+                out.push_str(
+                    "<span class=\"qmdv-image-blocked\" title=\"外部画像は読み込みません\">[画像: ",
+                );
+                push_escaped(out, alt);
+                out.push_str("]</span>");
             }
         }
     }
@@ -1037,8 +1076,8 @@ impl StyleRegistry {
 
 /// Append `text` with the five HTML-significant characters escaped.
 ///
-/// This is the allocation-free hot path used for element bodies; attributes go
-/// through [`escape_html`] because `write!` needs an owned `String`.
+/// This is the allocation-free path used for both element bodies and quoted
+/// attribute values, so the renderer never builds a temporary escaped String.
 fn push_escaped(out: &mut String, text: &str) {
     let mut last = 0usize;
     for (index, byte) in text.bytes().enumerate() {
@@ -1059,17 +1098,6 @@ fn push_escaped(out: &mut String, text: &str) {
     if last < text.len() {
         out.push_str(&text[last..]);
     }
-}
-
-/// HTML-escape text for both element content and quoted attribute values.
-///
-/// Escaping the five significant characters is enough because every rendered
-/// string ends up inside either an element body or a double-quoted attribute;
-/// no raw HTML from the document is ever emitted.
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    push_escaped(&mut out, text);
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -2351,7 +2379,7 @@ const SCRIPT: &str = r#"
 mod tests {
     use super::{
         is_binary_bytes, is_markdown_filename, render_code, render_markdown, render_markdown_json,
-        MAX_MARKDOWN_BYTES, MAX_RENDER_LINES,
+        MAX_MARKDOWN_BYTES, MAX_RENDER_BLOCKS, MAX_RENDER_LINES,
     };
 
     fn html(markdown: &str) -> String {
@@ -2672,6 +2700,47 @@ mod tests {
             "banner missing"
         );
         assert!(page.contains("先頭 4 MiB"), "banner text missing");
+    }
+
+    #[test]
+    fn excessive_block_count_is_truncated_with_a_banner() {
+        // 4 MiB of very short lines passes the byte cap but would create an
+        // enormous DOM; the block cap must stop early and explain itself.
+        let source = "a\n\n".repeat(MAX_RENDER_BLOCKS + 250);
+        assert!(source.len() < MAX_MARKDOWN_BYTES);
+        let result = render_markdown(&source, false);
+        assert!(
+            result
+                .html
+                .contains("<p class=\"qmdv-truncated\">ブロック数が多すぎる"),
+            "block truncation banner missing"
+        );
+        assert_eq!(
+            result.html.matches("<p>a</p>").count(),
+            MAX_RENDER_BLOCKS,
+            "rendering must stop at the block cap"
+        );
+        assert_eq!(result.toc.len(), 0);
+    }
+
+    #[test]
+    fn oversized_list_is_truncated_at_the_block_cap() {
+        // One top-level list with thousands of items: counting only the list
+        // block would still build an enormous DOM, so items are charged too.
+        let source = "- item\n".repeat(MAX_RENDER_BLOCKS + 250);
+        assert!(source.len() < MAX_MARKDOWN_BYTES);
+        let result = render_markdown(&source, false);
+        assert!(
+            result
+                .html
+                .contains("<p class=\"qmdv-truncated\">ブロック数が多すぎる"),
+            "list truncation banner missing"
+        );
+        let items = result.html.matches("<li>").count();
+        assert!(items > 0, "no list items rendered");
+        assert!(items < MAX_RENDER_BLOCKS, "list was not capped: {items}");
+        // The list markup stays balanced for the truncated page.
+        assert!(result.html.contains("</ul>"));
     }
 
     #[test]

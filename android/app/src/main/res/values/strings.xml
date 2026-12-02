@@ -68,4 +68,9 @@
     <string name="display_hide_bars">スクロールでバーを隠す</string>
     <string name="display_clear_cache">キャッシュを削除</string>
     <string name="cache_cleared">キャッシュを削除しました</string>
+
+    <!-- Clipboard / oversized fallback page. -->
+    <string name="copy_too_large">コピーするテキストが大きすぎます（%1$d 文字 / 上限 %2$d 文字）</string>
+    <string name="copy_failed">コピーできませんでした</string>
+    <string name="plain_page_truncated">入力が大きすぎるため先頭 %1$d 文字のみ表示します</string>
 </resources>

@@ -68,11 +68,13 @@ if ($CleanJni -and (Test-Path $jniLibs)) {
     Remove-Item -Recurse -Force $jniLibs
 }
 $targetJniDir = Join-Path $jniLibs $Target
-if (Test-Path $targetJniDir) {
-    Remove-Item -Recurse -Force $targetJniDir
-}
+$targetSo = Join-Path $targetJniDir "libqmdv_android.so"
 
 if (-not $SkipNative) {
+    # Rebuild the selected ABI from scratch so a stale `.so` cannot be packaged.
+    if (Test-Path $targetJniDir) {
+        Remove-Item -Recurse -Force $targetJniDir
+    }
     $cargoArgs = @("ndk", "-t", $Target, "-o", $jniLibs, "build", "-p", "qmdv-android")
     if ($Release -or -not $DebugNative) { $cargoArgs += "--release" }
     Write-Host "cargo $($cargoArgs -join ' ')"
@@ -91,6 +93,14 @@ if (-not $SkipNative) {
         Pop-Location
     }
     if ($cargoExit -ne 0) { throw "cargo ndk failed with exit code $cargoExit" }
+}
+else {
+    # -SkipNative reuses the native library produced by an earlier build; fail
+    # early instead of packaging an APK that has no `.so` for this ABI.
+    if (-not (Test-Path $targetSo)) {
+        throw "-SkipNative was set, but no native library was found at '$targetSo'. Run build-android.ps1 without -SkipNative for -Target '$Target' first."
+    }
+    Write-Host "Using existing native library $targetSo"
 }
 
 $gradlew = Join-Path $androidDir "gradlew.bat"

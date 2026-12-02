@@ -76,10 +76,32 @@ class SessionStoreTest {
         val tabs = (0 until 25).map {
             SavedTab("content://qmdv/doc/$it.md", "$it.md", it)
         }
-        val decoded = SessionStore.decode(SessionStore.encode(SessionState(tabs = tabs)))
+        val decoded = SessionStore.decode(
+            SessionStore.encode(SessionState(tabs = tabs, activeIndex = 24))
+        )
         assertEquals(SessionStore.MAX_TABS, decoded.tabs.size)
-        assertEquals("content://qmdv/doc/0.md", decoded.tabs.first().uri)
-        assertEquals("content://qmdv/doc/19.md", decoded.tabs.last().uri)
+        // The newest tabs survive; the oldest five are dropped.
+        assertEquals("content://qmdv/doc/5.md", decoded.tabs.first().uri)
+        assertEquals("content://qmdv/doc/24.md", decoded.tabs.last().uri)
+        assertEquals(19, decoded.activeIndex)
+    }
+
+    @Test
+    fun tabsCapAlwaysKeepsTheActiveTab() {
+        val tabs = (0 until 25).map {
+            SavedTab("content://qmdv/doc/$it.md", "$it.md", it)
+        }
+        val decoded = SessionStore.decode(
+            SessionStore.encode(SessionState(tabs = tabs, activeIndex = 2))
+        )
+        assertEquals(SessionStore.MAX_TABS, decoded.tabs.size)
+        assertTrue(
+            "the active tab must survive even when it is older than the window",
+            decoded.tabs.any { it.uri == "content://qmdv/doc/2.md" }
+        )
+        // The oldest kept non-active tab gave way to the active one.
+        assertFalse(decoded.tabs.any { it.uri == "content://qmdv/doc/5.md" })
+        assertEquals("content://qmdv/doc/2.md", decoded.tabs[decoded.activeIndex].uri)
     }
 
     @Test

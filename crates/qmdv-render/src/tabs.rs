@@ -4,6 +4,8 @@
 //! actual text rasterization happens in [`draw_tab_bar`] through the shared
 //! glyph cache. The app owns the mapping from tab indices to its tab ids.
 
+use std::sync::Arc;
+
 use crate::canvas::CanvasMut;
 
 use crate::draw::{fill_rect, Clip};
@@ -15,14 +17,15 @@ use crate::Rect;
 /// Title and status of one tab, as needed by the tab bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabBarItem {
-    pub title: String,
+    /// Shared title; the app caches the string and only clones the handle.
+    pub title: Arc<str>,
     pub active: bool,
     pub updated: bool,
     pub error: bool,
 }
 
 impl TabBarItem {
-    pub fn new(title: impl Into<String>, active: bool) -> Self {
+    pub fn new(title: impl Into<Arc<str>>, active: bool) -> Self {
         Self {
             title: title.into(),
             active,
@@ -143,7 +146,7 @@ impl TabBarLayout {
             if x >= available_width {
                 break;
             }
-            let text_width = estimate_text_width(&item.title, style.font_size);
+            let text_width = estimate_text_width(item.title.as_ref(), style.font_size);
             let width = (style.padding_x * 2.0 + text_width + style.close_size + style.tab_gap)
                 .clamp(style.min_width, style.max_width);
             let visible_width = width.min(available_width - x);
@@ -273,7 +276,7 @@ pub fn draw_tab_bar_at(
             fonts,
             canvas,
             UiText {
-                text: &item.title,
+                text: item.title.as_ref(),
                 x: text_x,
                 y: text_y,
                 font_size: style.font_size,

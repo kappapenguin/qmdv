@@ -28,6 +28,9 @@ data class TocItem(val level: Int, val text: String, val slug: String)
  * [renderedDark] records which theme family the cached HTML was rendered with
  * so `window.qmdvApplyTheme` can switch it in place.
  * [scrollY] restores the reading position and [searchQuery] the search.
+ * [accessSeq] is an activity-wide, monotonically increasing "last used"
+ * counter for the HTML cache: unlike [renderToken] (per-tab) it can order tabs
+ * against each other, so the cache never evicts the tab the user just opened.
  */
 class DocTab(
     val id: Long,
@@ -39,7 +42,8 @@ class DocTab(
     var scrollY: Int,
     var searchQuery: String,
     var renderToken: Int,
-    var renderedDark: Boolean
+    var renderedDark: Boolean,
+    var accessSeq: Long = 0L
 )
 
 /** One row of the SAF-backed folder tree. */

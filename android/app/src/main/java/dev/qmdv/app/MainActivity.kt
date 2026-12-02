@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextWatcher
@@ -23,11 +24,13 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -70,8 +73,9 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -87,10 +91,11 @@ import java.util.concurrent.TimeUnit
 class MainActivity : AppCompatActivity() {
 
     private lateinit var rootLayout: View
-    private lateinit var mainContent: LinearLayout
+    private lateinit var mainContent: ViewGroup
     private lateinit var appBarLayout: AppBarLayout
     private lateinit var toolbar: MaterialToolbar
     private lateinit var appBarDivider: View
+    private lateinit var webViewContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var loadingProgress: ProgressBar
     private lateinit var bottomChrome: View
@@ -134,6 +139,33 @@ class MainActivity : AppCompatActivity() {
 
     private var chromeHidden = false
     private var barScrollAccum = 0
+    /** System/cutout/IME insets the page must keep even when bars are hidden. */
+    private var contentTopInset = 0
+    private var contentBottomInset = 0
+    /**
+     * Programmatic jumps (restore scroll / outline / search) also change
+     * `WebView.scrollY`; without this window the auto-hide chrome would react
+     * to them as if the user had flicked the page.
+     */
+    private var chromeAutoHideSuppressedUntilMs = 0L
+
+    /** True while the active tab only shows the "読み込み中…" placeholder. */
+    private var showingPlaceholder = false
+    /** What the WebView currently shows, to make `showTab` idempotent. */
+    private var displayedTabId = -1L
+    private var displayedHtml: String? = null
+    private var displayedTheme: String? = null
+    private var displayedPlaceholder = false
+    /** Activity-wide LRU clock for [DocTab.accessSeq]. */
+    private var accessSequence = 0L
+    /** Monotonic id for the page currently requested from the WebView. */
+    private var pageLoadSequence = 0L
+    private var requestedPageToken = 0L
+    /** Token whose finish has already been applied (anchors must not repeat it). */
+    private var processedPageToken = 0L
+    private var pageIsPlaceholder = false
+    /** A dead renderer is not reused; the activity is recreated instead. */
+    private var rendererGone = false
 
     private val renderExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -142,6 +174,10 @@ class MainActivity : AppCompatActivity() {
      * can never delay (or be cancelled together with) the `onPause` flush.
      */
     private val sessionExecutor = Executors.newSingleThreadExecutor()
+    /** Guards the single-flight session writer (snapshot from the UI thread). */
+    private val sessionWriteLock = Any()
+    private var sessionWriteInFlight = false
+    private var pendingSessionState: SessionState? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var searchDebounce: Runnable? = null
 
@@ -162,10 +198,16 @@ class MainActivity : AppCompatActivity() {
     /**
      * SAF directory listings keyed by directory URI. Listing one folder costs a
      * Binder round-trip plus one IPC per child; without this every expand /
-     * collapse rebuilt the whole tree from the root. Cleared explicitly on a
-     * folder change or the "更新" button.
+     * collapse rebuilt the whole tree from the root. Bounded LRU so walking a
+     * huge file system cannot grow the heap without limit.
      */
-    private val dirCache = ConcurrentHashMap<String, List<CachedEntry>>()
+    private val dirCache = Collections.synchronizedMap(
+        object : LinkedHashMap<String, List<CachedEntry>>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, List<CachedEntry>>?
+            ): Boolean = size > DIR_CACHE_MAX_ENTRIES
+        }
+    )
 
     /** In-memory mirror of the persisted "最近" list (see [SessionStore]). */
     private var recentEntries: List<SavedRecent> = emptyList()
@@ -235,6 +277,15 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         bindViews()
+        // The WebView lives under the chrome in a FrameLayout: its top/bottom
+        // margins mirror the visible bar heights so hiding the bars really
+        // grows the reading area instead of leaving blank strips.
+        appBarLayout.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            scheduleContentMargins()
+        }
+        bottomChrome.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            scheduleContentMargins()
+        }
         darkTheme = isDarkFor(themeMode)
         textZoomPercent = preferences.getInt("text_zoom", 100).coerceIn(80, 200)
         wordWrap = preferences.getBoolean("word_wrap", false)
@@ -280,6 +331,7 @@ class MainActivity : AppCompatActivity() {
         appBarLayout = findViewById(R.id.appBarLayout)
         toolbar = findViewById(R.id.toolbar)
         appBarDivider = findViewById(R.id.appBarDivider)
+        webViewContainer = findViewById(R.id.webViewContainer)
         webView = findViewById(R.id.webView)
         loadingProgress = findViewById(R.id.loadingProgress)
         bottomChrome = findViewById(R.id.bottomChrome)
@@ -302,6 +354,11 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        // A document opened from another app must be visible immediately; an
+        // open bottom sheet would otherwise stay on top of the new tab.
+        navSheet?.dismiss()
+        displaySheet?.dismiss()
+        tabsSheet?.dismiss()
         handleIntent(intent)
         refreshUi()
     }
@@ -331,15 +388,17 @@ class MainActivity : AppCompatActivity() {
         shutdownGracefully(sessionExecutor, SESSION_SHUTDOWN_TIMEOUT_MS)
         ioExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
-        // Detach before destroying so the WebView's internal views are torn down
-        // while its parent still exists (destroying an attached WebView is
-        // undefined behaviour on some OEM WebView builds).
-        (webView.parent as? ViewGroup)?.removeView(webView)
-        webView.removeJavascriptInterface("QmdvClipboard")
-        webView.removeJavascriptInterface("QmdvHost")
-        webView.stopLoading()
-        webView.webViewClient = WebViewClientCompat()
-        webView.destroy()
+        if (::webView.isInitialized) {
+            // Detach before destroying so the WebView's internal views are torn
+            // down while its parent still exists (destroying an attached
+            // WebView is undefined behaviour on some OEM WebView builds).
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.removeJavascriptInterface("QmdvClipboard")
+            webView.removeJavascriptInterface("QmdvHost")
+            webView.stopLoading()
+            webView.webViewClient = WebViewClientCompat()
+            webView.destroy()
+        }
         super.onDestroy()
     }
 
@@ -429,6 +488,11 @@ class MainActivity : AppCompatActivity() {
             val barInsets = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            // Remember the vertical system insets: with the chrome hidden the
+            // page fills the bars' former space but must still stay out of the
+            // status bar, punch-hole cutout and gesture/navigation area.
+            contentTopInset = maxOf(barInsets.top, cutout.top)
+            contentBottomInset = maxOf(barInsets.bottom, ime.bottom)
             // Keep the chrome clear of the punch-hole in landscape while the
             // window itself still draws edge-to-edge.
             mainContent.setPadding(
@@ -449,6 +513,10 @@ class MainActivity : AppCompatActivity() {
                 0,
                 maxOf(barInsets.bottom, ime.bottom)
             )
+            // The WebView margins depend on these insets while chrome is hidden.
+            // The bar paddings are applied by the same layout pass, so defer the
+            // margin update until the new bar heights are measured.
+            scheduleContentMargins()
             insets
         }
         ViewCompat.requestApplyInsets(rootLayout)
@@ -501,11 +569,13 @@ class MainActivity : AppCompatActivity() {
     private fun setupSearch() {
         searchPrev.setOnClickListener {
             if (pendingSearch.isNotEmpty()) {
+                suppressChromeAutoHide()
                 webView.findNext(false)
             }
         }
         searchNext.setOnClickListener {
             if (pendingSearch.isNotEmpty()) {
+                suppressChromeAutoHide()
                 webView.findNext(true)
             }
         }
@@ -607,7 +677,7 @@ class MainActivity : AppCompatActivity() {
         val tab = DocTab(
             id = nextTabId++,
             uri = null,
-            assetName = "welcome.md",
+            assetName = WELCOME_ASSET,
             name = "ようこそ",
             html = null,
             toc = emptyList(),
@@ -654,8 +724,19 @@ class MainActivity : AppCompatActivity() {
             renderToken = 0,
             renderedDark = darkTheme
         )
-        tabs.add(tab)
-        activeIndex = tabs.lastIndex
+        // The built-in Welcome tab is a placeholder for "nothing opened yet".
+        // Opening the first real document replaces it instead of leaving a
+        // second, useless tab behind.
+        val onlyWelcome = tabs.size == 1 &&
+            tabs[0].uri == null &&
+            tabs[0].assetName == WELCOME_ASSET
+        if (onlyWelcome) {
+            tabs[0] = tab
+            activeIndex = 0
+        } else {
+            tabs.add(tab)
+            activeIndex = tabs.lastIndex
+        }
         supportActionBar?.title = name
         showTab(tab)
         refreshUi()
@@ -817,18 +898,31 @@ class MainActivity : AppCompatActivity() {
         // The previous page's lightbox is gone once another tab is shown.
         lightboxOpen = false
         updateBackCallback()
+        if (isPageAlreadyDisplayed(tab)) {
+            // Same tab, same cached HTML, same theme: reloading would reset
+            // scroll/search and re-parse the whole document for no reason.
+            return
+        }
+        touchTab(tab)
         if (tab.html == null) {
             tab.renderedDark = darkTheme
             val placeholder = placeholderHtml("読み込み中…", tab.name, jsThemeName())
-            tab.html = placeholder
+            // Keep `html` null while the placeholder is displayed: writing the
+            // placeholder into the cache would make a later tab switch believe
+            // the real document is ready and permanently show "読み込み中…".
+            showingPlaceholder = true
             pendingScroll = tab.scrollY
             pendingSearch = tab.searchQuery
             setSearchTextSilently(tab.searchQuery)
-            webView.loadDataWithBaseURL(BASE_URL, placeholder, "text/html", "utf-8", null)
+            loadPage(placeholder, placeholder = true)
+            markPageDisplayed(tab, html = null, placeholder = true)
             renderTab(tab)
             return
         }
         val cached = tab.html ?: return
+        // A load is still in flight until `onPageFinished`; keep scroll saves
+        // from copying the previous page's position into this tab.
+        showingPlaceholder = true
         // A cached page is ready immediately: never leave a stale loading bar.
         finishLoading()
         pendingScroll = tab.scrollY
@@ -837,13 +931,51 @@ class MainActivity : AppCompatActivity() {
         // Cached HTML was rendered with whatever theme was active then. Patch
         // only the root `data-theme` so switching back to the tab does not
         // flash the old palette before `qmdvApplyTheme` runs.
-        webView.loadDataWithBaseURL(
-            BASE_URL,
-            rethemeCachedHtml(cached),
-            "text/html",
-            "utf-8",
-            null
-        )
+        loadPage(rethemeCachedHtml(cached), placeholder = false)
+        markPageDisplayed(tab, html = cached, placeholder = false)
+    }
+
+    /**
+     * True when the WebView already shows [tab] with the same cached HTML and
+     * the same theme, so `showTab` must not call `loadDataWithBaseURL` again.
+     */
+    private fun isPageAlreadyDisplayed(tab: DocTab): Boolean {
+        if (tab.id != displayedTabId || displayedTheme != jsThemeName()) {
+            return false
+        }
+        return if (displayedPlaceholder) {
+            tab.html == null
+        } else {
+            tab.html != null && tab.html === displayedHtml
+        }
+    }
+
+    private fun markPageDisplayed(tab: DocTab, html: String?, placeholder: Boolean) {
+        displayedTabId = tab.id
+        displayedHtml = html
+        displayedTheme = jsThemeName()
+        displayedPlaceholder = placeholder
+    }
+
+    /**
+     * Load [html] with a per-load token in the base URL. `onPageFinished` uses
+     * the token to ignore stale finishes (a slow tab switch) and the loading
+     * placeholder's finish.
+     */
+    private fun loadPage(html: String, placeholder: Boolean) {
+        val token = ++pageLoadSequence
+        requestedPageToken = token
+        pageIsPlaceholder = placeholder
+        // Pass the same tokenized URL as baseUrl and historyUrl. With a null
+        // historyUrl the WebView reports "about:blank" to onPageFinished, so
+        // the token would never match and restored scroll/search would be lost.
+        val pageUrl = "$BASE_URL?$LOAD_TOKEN_PARAM=$token"
+        webView.loadDataWithBaseURL(pageUrl, html, "text/html", "utf-8", pageUrl)
+    }
+
+    /** Bump [DocTab.accessSeq] so the HTML LRU orders tabs activity-wide. */
+    private fun touchTab(tab: DocTab) {
+        tab.accessSeq = ++accessSequence
     }
 
     /**
@@ -852,26 +984,56 @@ class MainActivity : AppCompatActivity() {
      */
     private fun rethemeCachedHtml(html: String): String {
         val match = HTML_THEME_ATTRIBUTE.find(html) ?: return html
+        val valueStart = match.groups[1]!!.range.last + 1
+        val valueEnd = match.groups[2]!!.range.first
+        val theme = jsThemeName()
+        // Most tab switches happen within the same theme; returning the same
+        // String avoids copying a potentially multi-megabyte cached page.
+        if (valueEnd - valueStart == theme.length &&
+            html.regionMatches(valueStart, theme, 0, theme.length)
+        ) {
+            return html
+        }
         return html.substring(0, match.range.first) +
             match.groupValues[1] +
-            jsThemeName() +
+            theme +
             match.groupValues[2] +
             html.substring(match.range.last + 1)
     }
 
     private fun saveActiveScroll() {
+        // The placeholder page is not the document: saving its scrollY would
+        // overwrite the reading position with 0.
+        if (!::webView.isInitialized || showingPlaceholder) {
+            return
+        }
         tabs.getOrNull(activeIndex)?.let { tab ->
             tab.scrollY = webView.scrollY.coerceAtLeast(0)
         }
     }
 
     /**
-     * Keep at most [MAX_CACHED_TAB_HTML] rendered pages resident. The others
-     * re-render when selected, trading a little CPU for a bounded heap.
+     * Keep a bounded HTML cache: at most [MAX_CACHED_TAB_HTML] pages and
+     * [MAX_CACHED_TAB_HTML_CHARS] characters in total. The active tab is never
+     * evicted. Recency is the activity-wide [DocTab.accessSeq], not the
+     * per-tab `renderToken` (which restarts at 1 for every tab and used to
+     * evict a newly opened tab immediately).
      */
     private fun trimTabHtmlCache() {
-        val cached = tabs.filter { it.html != null }.sortedByDescending { it.renderToken }
-        cached.drop(MAX_CACHED_TAB_HTML).forEach { it.html = null }
+        val active = tabs.getOrNull(activeIndex)
+        val evictable = tabs
+            .filter { it.html != null && it !== active }
+            .sortedBy { it.accessSeq }
+        var count = tabs.count { it.html != null }
+        var chars = tabs.sumOf { (it.html?.length ?: 0).toLong() }
+        for (tab in evictable) {
+            if (count <= MAX_CACHED_TAB_HTML && chars <= MAX_CACHED_TAB_HTML_CHARS) {
+                break
+            }
+            chars -= (tab.html?.length ?: 0).toLong()
+            count -= 1
+            tab.html = null
+        }
     }
 
     // ------------------------------------------------------------------
@@ -971,21 +1133,18 @@ class MainActivity : AppCompatActivity() {
                 tab.html = html
                 tab.toc = toc
                 tab.renderedDark = dark
+                touchTab(tab)
                 trimTabHtmlCache()
                 if (tabs.getOrNull(activeIndex)?.id == tab.id) {
                     // Only the visible tab owns the loading bar; a background
                     // render finishing must not hide the active tab's spinner.
                     finishLoading()
+                    showingPlaceholder = true
                     pendingScroll = tab.scrollY
                     pendingSearch = tab.searchQuery
                     setSearchTextSilently(tab.searchQuery)
-                    webView.loadDataWithBaseURL(
-                        BASE_URL,
-                        rethemeCachedHtml(html),
-                        "text/html",
-                        "utf-8",
-                        null
-                    )
+                    loadPage(rethemeCachedHtml(html), placeholder = false)
+                    markPageDisplayed(tab, html = html, placeholder = false)
                 }
                 refreshUi()
             }
@@ -1285,6 +1444,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyThemeToPage() {
+        if (!::webView.isInitialized) {
+            return
+        }
         webView.setBackgroundColor(pageBackground())
         val theme = JSONObject.quote(jsThemeName())
         // `qmdvApplyTheme` is being added to the Rust page; an older page
@@ -1293,6 +1455,11 @@ class MainActivity : AppCompatActivity() {
             "(function(){try{if(window.qmdvApplyTheme){window.qmdvApplyTheme($theme);}}catch(e){}})()",
             null
         )
+        if (displayedTabId != -1L) {
+            // The visible page was recoloured in place; a later showTab() of
+            // the same tab must not reload just because the theme changed.
+            displayedTheme = jsThemeName()
+        }
     }
 
     private fun pageBackground(): Int = currentPalette().page
@@ -1310,6 +1477,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyWordWrap() {
+        if (!::webView.isInitialized) {
+            return
+        }
         val js = if (wordWrap) "true" else "false"
         webView.evaluateJavascript(
             "(function(){try{if(window.qmdvSetWordWrap){window.qmdvSetWordWrap($js);}}catch(e){}})()",
@@ -1334,6 +1504,9 @@ class MainActivity : AppCompatActivity() {
      * `qmdvSetChapterBadge`; older pages simply ignore the call.
      */
     private fun applyChapterBadge() {
+        if (!::webView.isInitialized) {
+            return
+        }
         val js = if (chapterBadge) "true" else "false"
         webView.evaluateJavascript(
             "(function(){try{if(window.qmdvSetChapterBadge){window.qmdvSetChapterBadge($js);}}catch(e){}})()",
@@ -1364,6 +1537,11 @@ class MainActivity : AppCompatActivity() {
         if (!hideBarsOnScroll || searchBar.visibility == View.VISIBLE) {
             return
         }
+        // Ignore the scroll events generated by restoring / jumping to a
+        // position; otherwise opening the outline would hide the toolbar.
+        if (SystemClock.uptimeMillis() < chromeAutoHideSuppressedUntilMs) {
+            return
+        }
         val dy = scrollY - oldScrollY
         if (scrollY <= 0) {
             barScrollAccum = 0
@@ -1384,6 +1562,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         chromeHidden = true
+        // Growing the page height near the bottom clamps scrollY upward, which
+        // would otherwise look like a user scroll and immediately show again.
+        suppressChromeAutoHide()
+        applyContentMargins()
         val appBarHeight = if (appBarLayout.height > 0) {
             appBarLayout.height
         } else {
@@ -1407,7 +1589,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showChrome() {
+        if (!chromeHidden) {
+            return
+        }
         chromeHidden = false
+        suppressChromeAutoHide()
+        applyContentMargins()
         appBarLayout.animate()
             .translationY(0f)
             .setDuration(CHROME_ANIM_MS)
@@ -1418,6 +1605,76 @@ class MainActivity : AppCompatActivity() {
             .setDuration(CHROME_ANIM_MS)
             .setInterpolator(DecelerateInterpolator())
             .start()
+    }
+
+    /**
+     * Reconcile the WebView's top/bottom margins with the chrome that is
+     * currently laid out. With both bars hidden the page fills the whole
+     * window (no blank strips); with them visible the page sits between them.
+     */
+    private fun applyContentMargins() {
+        if (!::webViewContainer.isInitialized ||
+            !::appBarLayout.isInitialized ||
+            !::bottomChrome.isInitialized
+        ) {
+            return
+        }
+        val params = webViewContainer.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+        // When the bars are hidden, keep the system/cutout/IME insets; only the
+        // bars' own height is reclaimed. Zeroing these would draw content under
+        // the status bar and navigation gesture area.
+        val top = if (chromeHidden) {
+            contentTopInset
+        } else {
+            appBarLayout.height.coerceAtLeast(0)
+        }
+        val bottom = if (chromeHidden) {
+            contentBottomInset
+        } else {
+            bottomChrome.height.coerceAtLeast(0)
+        }
+        if (params.topMargin == top && params.bottomMargin == bottom) {
+            return
+        }
+        params.topMargin = top
+        params.bottomMargin = bottom
+        webViewContainer.layoutParams = params
+    }
+
+    /**
+     * Apply the page margins after the current layout pass. Calling
+     * [applyContentMargins] synchronously from an `OnLayoutChangeListener`
+     * requests a layout while the parent is still inside `onLayout()`, which
+     * can be dropped until something else invalidates the hierarchy.
+     */
+    private fun scheduleContentMargins() {
+        if (!::webViewContainer.isInitialized) {
+            return
+        }
+        webViewContainer.post {
+            applyContentMargins()
+            syncHiddenBarTranslations()
+        }
+    }
+
+    /**
+     * Keep translated-away bars fully off-screen when their measured height
+     * changes while hidden (e.g. rotation changes the status/cutout/nav insets).
+     */
+    private fun syncHiddenBarTranslations() {
+        if (!chromeHidden ||
+            !::appBarLayout.isInitialized ||
+            !::bottomChrome.isInitialized
+        ) {
+            return
+        }
+        appBarLayout.translationY = -appBarLayout.height.toFloat()
+        bottomChrome.translationY = bottomChrome.height.toFloat()
+    }
+
+    private fun suppressChromeAutoHide() {
+        chromeAutoHideSuppressedUntilMs =
+            SystemClock.uptimeMillis() + CHROME_AUTOHIDE_SUPPRESS_MS
     }
 
     // ------------------------------------------------------------------
@@ -1477,6 +1734,7 @@ class MainActivity : AppCompatActivity() {
             searchCount.text = ""
             return
         }
+        suppressChromeAutoHide()
         webView.findAllAsync(query)
     }
 
@@ -1733,6 +1991,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun scrollToOutline(item: TocItem) {
         val slug = JSONObject.quote(item.slug)
+        suppressChromeAutoHide()
         webView.evaluateJavascript(
             "(function(){try{return !!(window.qmdvScrollToAnchor && window.qmdvScrollToAnchor($slug));}catch(e){return false;}})()",
             null
@@ -1843,7 +2102,11 @@ class MainActivity : AppCompatActivity() {
         webView.clearCache(true)
         webView.clearHistory()
         WebStorage.getInstance().deleteAllData()
+        dirCache.clear()
         tabs.forEach { it.html = null }
+        displayedTabId = -1L
+        displayedHtml = null
+        displayedPlaceholder = false
         tabs.getOrNull(activeIndex)?.let { renderTab(it) }
         Toast.makeText(this, getString(R.string.cache_cleared), Toast.LENGTH_SHORT).show()
     }
@@ -1930,12 +2193,23 @@ class MainActivity : AppCompatActivity() {
         scheduleSessionSave()
     }
 
-    /** Drop the tree when its persisted SAF grant has been revoked. */
+    /**
+     * Drop the tree when its persisted SAF grant has been revoked, and prune
+     * "最近" entries whose folder/document grant is gone (the recent list is
+     * shown without any other access check).
+     */
     private fun verifyTreeAccess() {
+        val allowed = persistedReadUris()
+        val keptRecent = recentEntries.filter { SessionStore.isGrantedUri(it.uri, allowed) }
+        if (keptRecent.size != recentEntries.size) {
+            recentEntries = keptRecent
+            updateRecent()
+            scheduleSessionSave()
+        }
         val root = treeRoot ?: return
         // SAF persists the tree URI, never the DocumentFile's document URI.
         val treeUri = treeRootUri ?: root.uri
-        if (hasPersistedRead(treeUri)) {
+        if (SessionStore.isGrantedUri(treeUri.toString(), allowed)) {
             return
         }
         treeRoot = null
@@ -1972,6 +2246,9 @@ class MainActivity : AppCompatActivity() {
                 // A revoked SAF permission or an unreadable folder simply ends
                 // the tree at the last level that could be listed.
             }
+            // Touching the root last keeps the directory the tree is rooted at
+            // from being the LRU victim after walking >200 expanded folders.
+            cachedEntries(root)
             runOnUiThread {
                 if (isFinishing || isDestroyed) {
                     return@runOnUiThread
@@ -2158,9 +2435,10 @@ class MainActivity : AppCompatActivity() {
         val activeUri = state.tabs.getOrNull(state.activeIndex)?.uri
         val restored = ArrayList<DocTab>(state.tabs.size)
         for (saved in state.tabs) {
-            if (!uriExists(saved.uri)) {
-                continue
-            }
+            // Do not touch SAF here: `DocumentFile.exists()` is a Binder call,
+            // and up to MAX_TABS of them on the UI thread made cold start janky.
+            // The whole list is restored from the saved grants immediately;
+            // missing documents are pruned on `ioExecutor` below.
             restored.add(
                 DocTab(
                     id = nextTabId++,
@@ -2180,7 +2458,54 @@ class MainActivity : AppCompatActivity() {
         tabs.addAll(restored)
         activeIndex = restored.indexOfFirst { it.uri.toString() == activeUri }
             .coerceAtLeast(0)
+        if (restored.isNotEmpty()) {
+            pruneMissingRestoredTabsAsync()
+        }
         return restored.isNotEmpty()
+    }
+
+    /**
+     * Remove restored tabs whose SAF document was deleted since the session was
+     * saved. Runs off the UI thread and re-selects a neighbour when the active
+     * tab disappeared.
+     */
+    private fun pruneMissingRestoredTabsAsync() {
+        val snapshot = tabs.map { it.id to it.uri?.toString() }
+        if (snapshot.isEmpty()) {
+            return
+        }
+        ioExecutor.execute {
+            val missing = snapshot.mapNotNull { (_, uriText) ->
+                uriText?.takeIf { !uriExists(it) }
+            }.toHashSet()
+            if (missing.isEmpty()) {
+                return@execute
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                val active = tabs.getOrNull(activeIndex)
+                val activeMissing = active?.uri?.toString()?.let { it in missing } == true
+                tabs.removeAll { it.uri?.toString()?.let { uri -> uri in missing } == true }
+                when {
+                    tabs.isEmpty() -> {
+                        activeIndex = -1
+                        ensureWelcomeTab()
+                    }
+                    activeMissing -> {
+                        activeIndex = activeIndex.coerceIn(0, tabs.lastIndex)
+                        showTab(tabs[activeIndex])
+                    }
+                    else -> {
+                        activeIndex = tabs.indexOfFirst { it.id == active?.id }
+                            .coerceAtLeast(0)
+                    }
+                }
+                refreshUi()
+                scheduleSessionSave()
+            }
+        }
     }
 
     private fun snapshotSession(): SessionState {
@@ -2211,8 +2536,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Debounce background writes triggered by tab / tree changes. The actual
-     * JSON serialisation and file write happen on [ioExecutor].
+     * Debounce background writes triggered by tab / tree changes, then
+     * single-flight them on [sessionExecutor]: while one write is running,
+     * newer snapshots replace `pendingSessionState` instead of queueing an
+     * unbounded number of JSON encodes / file writes. The final state always
+     * wins and `SessionStore.save` keeps the atomic tmp → rename.
      */
     private fun scheduleSessionSave() {
         sessionSave?.let { mainHandler.removeCallbacks(it) }
@@ -2230,11 +2558,43 @@ class MainActivity : AppCompatActivity() {
 
     private fun writeSessionAsync() {
         val state = snapshotSession()
-        val file = sessionFile()
-        runCatching {
-            sessionExecutor.execute {
-                runCatching { SessionStore.save(file, state) }
+        val startWorker = synchronized(sessionWriteLock) {
+            pendingSessionState = state
+            if (sessionWriteInFlight) {
+                false
+            } else {
+                sessionWriteInFlight = true
+                true
             }
+        }
+        if (!startWorker) {
+            return
+        }
+        val started = runCatching {
+            sessionExecutor.execute { drainSessionWrites() }
+        }
+        if (started.isFailure) {
+            // Executor already shut down: clear the flag so a later write can
+            // retry instead of being silently considered "in flight".
+            synchronized(sessionWriteLock) {
+                sessionWriteInFlight = false
+            }
+        }
+    }
+
+    /** Encode/write the newest pending snapshot until none is left. */
+    private fun drainSessionWrites() {
+        val file = sessionFile()
+        while (true) {
+            val state = synchronized(sessionWriteLock) {
+                val next = pendingSessionState
+                pendingSessionState = null
+                if (next == null) {
+                    sessionWriteInFlight = false
+                }
+                next
+            } ?: return
+            runCatching { SessionStore.save(file, state) }
         }
     }
 
@@ -2376,9 +2736,13 @@ class MainActivity : AppCompatActivity() {
         theme: String,
         truncated: Boolean
     ): String {
-        val notice = if (truncated) {
-            "<p style=\"color:var(--muted)\">入力が大きすぎるため先頭 " +
-                "${MAX_FILE_BYTES / (1024 * 1024)} MiB のみ表示します</p>"
+        val shown = text.take(PLAIN_PAGE_MAX_CHARS)
+        val notice = if (truncated || shown.length < text.length) {
+            // Report what is actually displayed, not the 4 MiB read limit: a
+            // 4 MiB document is cut to 200,000 characters by this fallback.
+            "<p style=\"color:var(--muted)\">" +
+                escapeHtml(getString(R.string.plain_page_truncated, shown.length)) +
+                "</p>"
         } else {
             ""
         }
@@ -2392,7 +2756,7 @@ class MainActivity : AppCompatActivity() {
             "font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5}" +
             "code{background:var(--code-bg);border-radius:4px}</style>" +
             "</head><body><h1>${escapeHtml(name)}</h1>$notice" +
-            "<pre>${escapeHtml(text.take(200_000))}</pre>" +
+            "<pre>${escapeHtml(shown)}</pre>" +
             "${themeScript()}</body></html>"
     }
 
@@ -2488,38 +2852,96 @@ class MainActivity : AppCompatActivity() {
             handleNavigation(Uri.parse(url))
 
         override fun onPageFinished(view: WebView, url: String?) {
+            // Ignore finishes that belong to another load (a fast tab switch)
+            // or to the "読み込み中…" placeholder page.
+            val finishedToken = parseLoadToken(url) ?: parseLoadToken(view.url)
+            if (finishedToken != requestedPageToken) {
+                return
+            }
+            // Same-document anchors fire onPageFinished again; only the first
+            // finish of a load may restore scroll/search and re-apply settings.
+            if (finishedToken == processedPageToken) {
+                return
+            }
+            processedPageToken = finishedToken
             // A freshly loaded page cannot have its lightbox open.
             lightboxOpen = false
             updateBackCallback()
-            if (pendingScroll > 0) {
-                // Physical pixels, matching `WebView.scrollY` in
-                // `saveActiveScroll` (no CSS/logical conversion).
-                val target = pendingScroll
-                view.post { view.scrollTo(0, target) }
-            }
-            pendingScroll = 0
             // Apply the picker's theme / code-wrap choice again because a
             // freshly loaded page starts with its baked-in defaults.
             applyThemeToPage()
             applyWordWrap()
             applyChapterBadge()
+            if (pageIsPlaceholder) {
+                // The real render is still running; the placeholder has no
+                // reading position or search hits to restore.
+                return
+            }
+            // The real document is now on screen: its scroll position may be
+            // saved from here on.
+            showingPlaceholder = false
+            if (pendingScroll > 0) {
+                // Physical pixels, matching `WebView.scrollY` in
+                // `saveActiveScroll` (no CSS/logical conversion).
+                val target = pendingScroll
+                suppressChromeAutoHide()
+                view.post { view.scrollTo(0, target) }
+            }
+            pendingScroll = 0
             if (pendingSearch.isNotEmpty()) {
+                suppressChromeAutoHide()
                 view.findAllAsync(pendingSearch)
             } else {
                 view.clearMatches()
                 searchCount.text = ""
             }
         }
+
+        /**
+         * The renderer process died (OOM-killed by the system or a WebView
+         * crash). Returning `true` means "handled"; the dead WebView must never
+         * be reused. Recreating the Activity is the least crash-prone recovery:
+         * `onDestroy` tears the renderer down while the view hierarchy is still
+         * valid, and the new Activity restores the session (tabs + scroll).
+         */
+        override fun onRenderProcessGone(
+            view: WebView,
+            detail: RenderProcessGoneDetail
+        ): Boolean {
+            if (rendererGone) {
+                return true
+            }
+            rendererGone = true
+            if (!isFinishing && !isDestroyed) {
+                saveActiveScroll()
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        recreate()
+                    }
+                }
+            }
+            return true
+        }
+    }
+
+    private fun parseLoadToken(url: String?): Long? {
+        if (url.isNullOrEmpty()) {
+            return null
+        }
+        return runCatching { Uri.parse(url).getQueryParameter(LOAD_TOKEN_PARAM) }
+            .getOrNull()
+            ?.toLongOrNull()
     }
 
     private fun handleNavigation(uri: Uri): Boolean {
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return true
         // The only in-WebView navigation allowed is a same-document anchor on
-        // the rendered page (`#slug`); everything else leaves the WebView.
+        // the rendered page (`#slug`); everything else leaves the WebView. The
+        // load token lives in the query string, so a same-document anchor may
+        // legitimately carry it too.
         val sameDocumentAnchor = scheme == "https" &&
             ASSET_HOST.equals(uri.host, ignoreCase = true) &&
             uri.path == "/assets/" &&
-            uri.query == null &&
             !uri.fragment.isNullOrEmpty()
         if (sameDocumentAnchor) {
             return false
@@ -2557,14 +2979,22 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val ASSET_HOST = "appassets.androidplatform.net"
         private const val BASE_URL = "https://$ASSET_HOST/assets/"
+        private const val WELCOME_ASSET = "welcome.md"
+        /** Query key carrying the per-load token in `loadDataWithBaseURL`. */
+        private const val LOAD_TOKEN_PARAM = "qmdv-load"
         private const val MAX_FILE_BYTES = 4 * 1024 * 1024
+        private const val PLAIN_PAGE_MAX_CHARS = 200_000
         private const val MAX_CACHED_TAB_HTML = 3
+        /** Total resident HTML chars across all cached tabs (~8 MiB UTF-16). */
+        private const val MAX_CACHED_TAB_HTML_CHARS = 8_000_000L
+        private const val DIR_CACHE_MAX_ENTRIES = 200
         private const val TREE_MAX_DEPTH = 24
         private const val TREE_MAX_ENTRIES = 4000
         private const val SESSION_SAVE_DEBOUNCE_MS = 300L
         private const val SESSION_SHUTDOWN_TIMEOUT_MS = 500L
         private const val CHROME_ANIM_MS = 180L
         private const val LOADING_BAR_DELAY_MS = 120L
+        private const val CHROME_AUTOHIDE_SUPPRESS_MS = 600L
 
         /** Root `<html … data-theme="…">` only; CSS selectors stay untouched. */
         private val HTML_THEME_ATTRIBUTE =
@@ -2591,6 +3021,15 @@ class ClipboardBridge(private val context: Context) {
 
     companion object {
         /**
+         * Refuse oversized copies: `ClipboardManager.setPrimaryClip` sends the
+         * text through Binder and throws `TransactionTooLargeException` above
+         * the transaction buffer limit, which used to crash the app from the
+         * rendered code page's "copy file" button. 512 KiB of UTF-16 code units
+         * is well below that limit while still allowing normal documents.
+         */
+        const val MAX_CLIPBOARD_CHARS = 512 * 1024
+
+        /**
          * Copy [text] and give the user feedback that matches the platform:
          * a confirm haptic on API 30+, plus a toast only up to API 32 because
          * Android 13's system clipboard overlay already confirms the copy.
@@ -2598,8 +3037,33 @@ class ClipboardBridge(private val context: Context) {
         fun copyToClipboard(context: Context, text: String) {
             val activity = context as? android.app.Activity
             val copyAndFeedback = Runnable {
+                if (text.length > MAX_CLIPBOARD_CHARS) {
+                    // Never truncate silently: the page's copy button must not
+                    // claim success for a partial document.
+                    android.widget.Toast.makeText(
+                        context,
+                        context.getString(
+                            R.string.copy_too_large,
+                            text.length,
+                            MAX_CLIPBOARD_CHARS
+                        ),
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                    return@Runnable
+                }
                 val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                manager.setPrimaryClip(android.content.ClipData.newPlainText("qmdv", text))
+                try {
+                    manager.setPrimaryClip(android.content.ClipData.newPlainText("qmdv", text))
+                } catch (error: Exception) {
+                    // TransactionTooLargeException is a checked RemoteException;
+                    // OEMs also throw RuntimeException variants here.
+                    android.widget.Toast.makeText(
+                        context,
+                        R.string.copy_failed,
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                    return@Runnable
+                }
                 activity?.window?.decorView?.performHapticFeedback(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         HapticFeedbackConstants.CONFIRM

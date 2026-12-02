@@ -20,6 +20,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -76,6 +77,62 @@ class MainActivityTest {
                     "tab count missing from the bottom bar: ${tabsButton.text}",
                     tabsButton.text.contains("1")
                 )
+            }
+        }
+    }
+
+    @Test
+    fun showTabIsIdempotentForTheAlreadyDisplayedTab() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val tab = tabsOf(activity)[0]
+                val showTab = MainActivity::class.java
+                    .getDeclaredMethod("showTab", DocTab::class.java)
+                showTab.isAccessible = true
+                val sequence = MainActivity::class.java
+                    .getDeclaredField("accessSequence")
+                sequence.isAccessible = true
+                val before = sequence.getLong(activity)
+
+                showTab.invoke(activity, tab)
+
+                assertEquals(
+                    "re-showing the visible tab must not load or render it again",
+                    before,
+                    sequence.getLong(activity)
+                )
+            }
+        }
+    }
+
+    @Test
+    fun openingAFileReplacesTheWelcomeTabButLaterFilesAppend() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val tabs = tabsOf(activity)
+                assertEquals(1, tabs.size)
+                assertEquals("welcome.md", tabs[0].assetName)
+
+                val openUri = MainActivity::class.java
+                    .getDeclaredMethod("openUri", Uri::class.java)
+                openUri.isAccessible = true
+                openUri.invoke(activity, Uri.parse("content://qmdv/doc/first.md"))
+
+                assertEquals(
+                    "the welcome tab must be replaced by the first real document",
+                    1,
+                    tabs.size
+                )
+                assertNull("welcome tab is still open", tabs[0].assetName)
+                assertEquals("content://qmdv/doc/first.md", tabs[0].uri.toString())
+
+                openUri.invoke(activity, Uri.parse("content://qmdv/doc/second.md"))
+                assertEquals(
+                    "a second real document must append a new tab",
+                    2,
+                    tabs.size
+                )
+                assertEquals("content://qmdv/doc/second.md", tabs[1].uri.toString())
             }
         }
     }
@@ -562,6 +619,21 @@ class MainActivityTest {
                 assertTrue(
                     "CSS palette selectors must not be rewritten: $themed",
                     themed.contains("html[data-theme=\"light\"] .x")
+                )
+
+                // Same-theme cached HTML is returned by reference (no copy).
+                val alreadyThemed = "<html lang=\"ja\" data-theme=\"$theme\">x</html>"
+                assertSame(
+                    "already-themed cached HTML must not be copied",
+                    alreadyThemed,
+                    retheme.invoke(activity, alreadyThemed)
+                )
+                val otherTheme = if (theme == "light") "dark" else "light"
+                val needsRetheme = "<html data-theme=\"$otherTheme\">x</html>"
+                assertTrue(
+                    "a different theme must still be rewritten",
+                    (retheme.invoke(activity, needsRetheme) as String)
+                        .contains("data-theme=\"$theme\"")
                 )
 
                 val isMarkdown = MainActivity::class.java

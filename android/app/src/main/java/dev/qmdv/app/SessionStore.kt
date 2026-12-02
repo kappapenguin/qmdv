@@ -54,11 +54,19 @@ object SessionStore {
     // ------------------------------------------------------------------
 
     fun encode(state: SessionState): String {
-        val tabs = normalizeTabs(state.tabs)
+        val activeUri = state.tabs.getOrNull(state.activeIndex)?.uri
+        val tabs = normalizeTabs(state.tabs, state.activeIndex)
+        // Re-map the active index after deduplication / capping so it always
+        // points at the same URI (or 0 when that URI is not persisted).
+        val active = if (tabs.isEmpty()) {
+            0
+        } else {
+            tabs.indexOfFirst { it.uri == activeUri }.coerceAtLeast(0)
+        }
         val root = state.treeRootUri?.takeIf { it.startsWith(CONTENT_PREFIX) }
         val obj = JSONObject()
             .put("version", VERSION)
-            .put("activeIndex", clampActive(state.activeIndex, tabs))
+            .put("activeIndex", clampActive(active, tabs))
             .put("tabs", JSONArray().apply {
                 for (tab in tabs) {
                     put(
@@ -113,7 +121,14 @@ object SessionStore {
                 )
             }
         }
-        val normalizedTabs = normalizeTabs(tabs)
+        val rawActiveIndex = obj.optInt("activeIndex", 0)
+        val activeUri = tabs.getOrNull(rawActiveIndex)?.uri
+        val normalizedTabs = normalizeTabs(tabs, rawActiveIndex)
+        val active = if (normalizedTabs.isEmpty()) {
+            0
+        } else {
+            normalizedTabs.indexOfFirst { it.uri == activeUri }.coerceAtLeast(0)
+        }
 
         val expanded = ArrayList<String>()
         obj.optJSONArray("expandedTreeKeys")?.let { array ->
@@ -146,7 +161,7 @@ object SessionStore {
 
         return SessionState(
             tabs = normalizedTabs,
-            activeIndex = clampActive(obj.optInt("activeIndex", 0), normalizedTabs),
+            activeIndex = clampActive(active, normalizedTabs),
             treeRootUri = obj.optString("treeRootUri").takeIf { it.startsWith(CONTENT_PREFIX) },
             expandedTreeKeys = normalizeExpanded(expanded),
             recent = normalizeRecent(recent)
@@ -163,7 +178,7 @@ object SessionStore {
      * because [encode] only stores `content://` URIs.
      */
     fun filter(state: SessionState, isAllowed: (String) -> Boolean): SessionState {
-        val tabs = normalizeTabs(state.tabs).filter { isAllowed(it.uri) }
+        val tabs = normalizeTabs(state.tabs, state.activeIndex).filter { isAllowed(it.uri) }
         val root = state.treeRootUri
             ?.takeIf { it.startsWith(CONTENT_PREFIX) && isAllowed(it) }
         val activeUri = state.tabs.getOrNull(state.activeIndex)?.uri
@@ -201,25 +216,41 @@ object SessionStore {
         return normalizeRecent(merged).take(max)
     }
 
-    fun normalizeTabs(tabs: List<SavedTab>): List<SavedTab> {
+    /**
+     * Deduplicate and cap the saved tabs.
+     *
+     * The tab list is ordered oldest → newest, so the cap keeps the **newest**
+     * [MAX_TABS] entries (the old implementation kept the first/oldest and
+     * silently dropped the tabs the user just opened). The tab at [activeIndex]
+     * is always preserved: if it is older than the kept window, the oldest
+     * non-active tab is dropped instead.
+     */
+    fun normalizeTabs(tabs: List<SavedTab>, activeIndex: Int = 0): List<SavedTab> {
         val seen = HashSet<String>()
-        val out = ArrayList<SavedTab>(minOf(tabs.size, MAX_TABS))
+        val unique = ArrayList<SavedTab>(minOf(tabs.size, MAX_TABS))
         for (tab in tabs) {
             if (!tab.uri.startsWith(CONTENT_PREFIX) || !seen.add(tab.uri)) {
                 continue
             }
-            out.add(
+            unique.add(
                 SavedTab(
                     uri = tab.uri,
                     name = tab.name.ifBlank { tab.uri },
                     scrollY = tab.scrollY.coerceAtLeast(0)
                 )
             )
-            if (out.size >= MAX_TABS) {
-                break
-            }
         }
-        return out
+        if (unique.size <= MAX_TABS) {
+            return unique
+        }
+        val activeUri = tabs.getOrNull(activeIndex)?.uri
+        val kept = unique.takeLast(MAX_TABS).toMutableList()
+        if (activeUri != null && kept.none { it.uri == activeUri }) {
+            unique.firstOrNull { it.uri == activeUri }?.let { kept[0] = it }
+        }
+        val keptUris = kept.mapTo(HashSet()) { it.uri }
+        // Preserve the original (oldest → newest) order of the kept subset.
+        return unique.filter { it.uri in keptUris }
     }
 
     fun normalizeExpanded(keys: List<String>): List<String> {

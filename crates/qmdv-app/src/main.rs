@@ -6,6 +6,7 @@
 mod bench;
 mod web_engine;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -44,15 +45,14 @@ use qmdv_render::scrollbar::{
 use qmdv_render::searchbar::{draw_search_bar, SearchBarAction, SearchBarLayout, SearchBarStyle};
 use qmdv_render::settings_panel::{draw_settings_panel, SettingsAction, SettingsPanel};
 use qmdv_render::sidebar::{
-    draw_outline, draw_sidebar, outline_row_at, sidebar_content_rect, sidebar_tab_hit,
-    sidebar_toggle_hit, sidebar_toggle_rect, OutlineRow, SidebarMode, SidebarStyle,
-    SIDEBAR_TOGGLE_WIDTH,
+    draw_outline, draw_sidebar, outline_row_at, sidebar_content_rect, sidebar_tab_hit, OutlineRow,
+    SidebarMode, SidebarStyle, SIDEBAR_TOGGLE_WIDTH,
 };
 use qmdv_render::tabs::{draw_tab_bar_at, TabBarItem, TabBarLayout, TabBarStyle, TabHit};
 use qmdv_render::toolbar::{draw_toolbar, ToolbarAction, ToolbarLayout, ToolbarStyle};
 use qmdv_render::tooltip::{compute as compute_tooltip, draw_tooltip, TooltipStyle};
 use qmdv_render::{
-    draw_chapter_badge, estimate_block_height, estimate_document_height, fill_area,
+    draw_body_hint, draw_chapter_badge, estimate_block_height, estimate_document_height, fill_area,
     ChapterBadgeStyle, CodeFrame, DecodeScheduler, DecodedImage, FontDatabase, Fonts, Frame,
     Highlights, ImageKey, ImageRequest, LayoutKey, MathRequest, MediaContext, MermaidRequest, Rect,
     Renderer, Selection, SharedImages, Theme, TAB_WIDTH,
@@ -164,6 +164,12 @@ const SETTINGS_SAVE_ECHO_MS: u64 = 400;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 /// How long the "copied" toast stays visible.
 const CODE_NOTICE_MS: u64 = 1500;
+/// Below this vertical wheel/trackpad amount nothing scrolls. Horizontal-only
+/// gestures must not cancel a running vertical motion or mark a scroll.
+const WHEEL_DELTA_EPSILON: f32 = 1e-4;
+/// Window title / body hint while the recent-access view is the whole window.
+const RECENT_VIEW_TITLE: &str = "最近のアクセス";
+const EMPTY_BODY_HINT: &str = "左のツリーからファイルを選択してください";
 
 /// An in-progress overlay-scrollbar drag.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -279,6 +285,144 @@ fn scroll_motion_duration(distance: f32) -> Duration {
     }
     let ms = (distance.abs() / SCROLL_MOTION_PX_PER_MS).clamp(min, max);
     Duration::from_millis(ms.round() as u64)
+}
+
+/// Scroll motion duration for a *physical* travel distance.
+///
+/// A high-DPI window moves twice the physical pixels for the same logical
+/// distance; dividing by the scale keeps the animation timing identical.
+fn scroll_motion_duration_for(physical_distance: f32, scale: f32) -> Duration {
+    let scale = sanitized_scale(scale);
+    scroll_motion_duration(physical_distance / scale)
+}
+
+/// Raw vertical component of a wheel / trackpad event (positive = content up).
+fn wheel_vertical_amount(delta: MouseScrollDelta) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y,
+        MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+    }
+}
+
+/// Left inset reserved for the sidebar toggle in the main tab bar.
+///
+/// The button lives in the tab bar in both drawer states, so only its
+/// availability matters; `sidebar_open` is taken so callers document that the
+/// open/closed state must not change the position.
+fn tab_toggle_inset(sidebar_available: bool, sidebar_open: bool, scale: f32) -> f32 {
+    let _ = sidebar_open;
+    if sidebar_available {
+        SIDEBAR_TOGGLE_WIDTH * sanitized_scale(scale)
+    } else {
+        0.0
+    }
+}
+
+/// Tab-bar toggle rectangle for a given inset (None when the sidebar is
+/// unavailable and nothing is reserved).
+fn tab_toggle_rect_for(inset: f32, tab_bar_top: f32, tab_bar_height: f32) -> Option<Rect> {
+    (inset > 0.0 && inset.is_finite())
+        .then(|| Rect::new(0.0, tab_bar_top, inset, tab_bar_height.max(0.0)))
+}
+
+/// Icon for the tab-bar sidebar button: close while open, open while closed.
+fn tab_toggle_icon(sidebar_open: bool) -> Icon {
+    if sidebar_open {
+        Icon::PanelLeftClose
+    } else {
+        Icon::PanelLeftOpen
+    }
+}
+
+/// Whether a click at `(x, y)` lands on the tab-bar sidebar button.
+fn tab_toggle_click_hits(rect: Option<Rect>, x: f32, y: f32) -> bool {
+    rect.is_some_and(|rect| rect_contains(rect, x, y))
+}
+
+/// State after activating the sidebar toggle.
+fn toggled_sidebar_state(sidebar_open: bool) -> bool {
+    !sidebar_open
+}
+
+/// Whether the launch still needs the built-in Welcome tab.
+///
+/// With no initial tabs and the recent view enabled the window starts with an
+/// empty `TabSet`; the recent list *is* the start view and must not be backed by
+/// a hidden Welcome document.
+fn welcome_tab_needed(initial_tabs_empty: bool, show_recent: bool) -> bool {
+    initial_tabs_empty && !show_recent
+}
+
+/// What "すべてのタブを閉じる" leaves in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAllTarget {
+    /// Recent-access start view (empty tabs, overlay shown).
+    Recent,
+    /// The built-in Welcome document.
+    Welcome,
+}
+
+/// Close-all destination chosen from the configured startup mode.
+fn close_all_target(startup_mode: StartupMode) -> CloseAllTarget {
+    match startup_mode {
+        StartupMode::Recent => CloseAllTarget::Recent,
+        StartupMode::Empty => CloseAllTarget::Welcome,
+    }
+}
+
+/// Keyboard scrolling while the recent-access list is the visible surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RecentScrollAction {
+    /// Relative scroll step in physical pixels.
+    By(f32),
+    Home,
+    End,
+}
+
+/// Map a key to a recent-list scroll action (the document body is not visible).
+fn recent_key_action(key: PhysicalKey, line: f32, page: f32) -> Option<RecentScrollAction> {
+    match key {
+        PhysicalKey::Code(KeyCode::ArrowUp) => Some(RecentScrollAction::By(-line)),
+        PhysicalKey::Code(KeyCode::ArrowDown) => Some(RecentScrollAction::By(line)),
+        PhysicalKey::Code(KeyCode::PageUp) => Some(RecentScrollAction::By(-page)),
+        PhysicalKey::Code(KeyCode::PageDown) => Some(RecentScrollAction::By(page)),
+        PhysicalKey::Code(KeyCode::Home) => Some(RecentScrollAction::Home),
+        PhysicalKey::Code(KeyCode::End) => Some(RecentScrollAction::End),
+        _ => None,
+    }
+}
+
+/// Commands that must not touch the document hidden below the recent view.
+fn shortcut_blocked_by_recent(command: &str) -> bool {
+    matches!(
+        command,
+        "search"
+            | "copy"
+            | "select_all"
+            | "next_tab"
+            | "prev_tab"
+            | "toggle_sidebar"
+            | "toggle_outline"
+    )
+}
+
+/// Whether the active heading has actually scrolled above the viewport.
+///
+/// The floating chapter pill used to appear after a fixed 24px scroll, which
+/// still showed the heading right below it. Using the heading's document top
+/// and height keeps the pill hidden until that heading is gone.
+fn chapter_above_viewport(top: Option<f32>, height: f32, scroll_y: f32) -> bool {
+    match top {
+        Some(top) if top.is_finite() && height.is_finite() && scroll_y.is_finite() => {
+            top + height.max(0.0) <= scroll_y + 0.5
+        }
+        _ => false,
+    }
+}
+
+/// Whether a background result belongs to the current cache generation.
+fn generation_is_current(current: u64, job: u64) -> bool {
+    current == job
 }
 
 /// Scroll offset `elapsed` into an ease-out cubic motion from `from` to `to`.
@@ -415,6 +559,9 @@ struct HighlightReady {
     tab: TabId,
     path: Option<PathBuf>,
     content_hash: u64,
+    /// Cache generation captured when the job was started; a "clear cache"
+    /// bump invalidates results that would otherwise repopulate the cache.
+    epoch: u64,
     job: Arc<HighlightJob>,
 }
 
@@ -449,6 +596,8 @@ enum UserEvent {
     /// A background image decode finished.
     ImageReady {
         key: ImageKey,
+        /// Cache generation the decode was requested under.
+        generation: u64,
         result: Result<Arc<DecodedImage>, String>,
     },
     /// Raw IPC payload from the lazily created shared WebView (Mermaid/KaTeX).
@@ -743,9 +892,10 @@ fn main() {
             }
         }
     }
-    if initial_tabs.is_empty() {
-        // No file: a path-less Markdown tab with built-in help content. The
-        // recent view (when enabled) is drawn over it.
+    if welcome_tab_needed(initial_tabs.is_empty(), launch.show_recent) {
+        // No file and no recent view: a path-less Markdown tab with built-in
+        // help content. A recent-view launch stays on an empty `TabSet` so no
+        // hidden Welcome tab survives the first open.
         let id = initial_tabs.open_text(None, WELCOME_MD);
         initial_tabs.set_title(id, "Welcome");
     }
@@ -1599,6 +1749,8 @@ struct ChunkView {
     parsed: HashMap<usize, Document>,
     order: VecDeque<usize>,
     composite: Option<ChunkComposite>,
+    /// Cached cumulative section tops (invalidated whenever heights change).
+    tops_cache: Option<Arc<[f32]>>,
 }
 
 impl ChunkView {
@@ -1630,6 +1782,7 @@ impl ChunkView {
         if self.key.as_ref() != Some(&key) {
             self.key = Some(key);
             self.heights = Self::initial_heights(chunked, theme);
+            self.tops_cache = None;
             // Split the borrows: parsed sections only need a shared borrow
             // while their measured heights are written back, so the whole
             // cache does not have to be cloned on every resize.
@@ -1642,6 +1795,7 @@ impl ChunkView {
             self.composite = None;
         } else if self.heights.len() != count {
             self.heights = Self::initial_heights(chunked, theme);
+            self.tops_cache = None;
             self.composite = None;
         }
     }
@@ -1669,6 +1823,21 @@ impl ChunkView {
             top += *height;
         }
         tops
+    }
+
+    /// Cached [`ChunkView::cumulative_tops`], rebuilt only after heights change.
+    ///
+    /// The outline / chapter path asks for this every frame while the sidebar is
+    /// open; caching keeps a document with thousands of sections from
+    /// reallocating the offset table on every redraw.
+    fn cumulative_tops_cached(&mut self) -> Arc<[f32]> {
+        if self.tops_cache.is_none() {
+            self.tops_cache = Some(Arc::from(self.cumulative_tops()));
+        }
+        self.tops_cache
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from(Vec::new()))
     }
 
     /// Section containing whole-document Y `y`.
@@ -1709,6 +1878,7 @@ impl ChunkView {
         if let Some(height) = self.heights.get_mut(index) {
             *height = estimate_document_height(&doc, width, theme, None)
                 .max(theme.line_height_for(theme.base_font_size));
+            self.tops_cache = None;
         }
         self.parsed.insert(index, doc);
         self.order.push_back(index);
@@ -1836,6 +2006,7 @@ impl ChunkView {
         };
         let block_heights = renderer.top_block_heights(&composite.doc);
         let mut cursor = 0usize;
+        let mut changed = false;
         for (section, count) in &composite.section_blocks {
             let end = (cursor + count).min(block_heights.len());
             if end > cursor {
@@ -1843,10 +2014,14 @@ impl ChunkView {
                 if sum > 0.0 {
                     if let Some(height) = self.heights.get_mut(*section) {
                         *height = sum;
+                        changed = true;
                     }
                 }
             }
             cursor += count;
+        }
+        if changed {
+            self.tops_cache = None;
         }
     }
 
@@ -1908,6 +2083,22 @@ impl ChunkView {
         theme: &Theme,
         tops: &[f32],
     ) -> Option<f32> {
+        self.heading_span_in(chunked, index, width, theme, tops)
+            .map(|(top, _)| top)
+    }
+
+    /// Whole-document `(top, height)` of heading `index`.
+    ///
+    /// The chapter pill needs the heading's height as well as its top to know
+    /// when the (possibly empty) heading block has scrolled above the viewport.
+    fn heading_span_in(
+        &self,
+        chunked: &ChunkedMarkdown,
+        index: usize,
+        width: f32,
+        theme: &Theme,
+        tops: &[f32],
+    ) -> Option<(f32, f32)> {
         let heading = chunked.headings().get(index)?;
         let section = chunked.sections().get(heading.section)?;
         // `estimate_block_height` expects the text width *inside* the page
@@ -1922,11 +2113,13 @@ impl ChunkView {
                 let first = block.start_line + line_offset;
                 let last = block.end_line + line_offset;
                 if first <= heading.line && heading.line <= last {
-                    return Some(y);
+                    let height = estimate_block_height(block, content_width, theme, None);
+                    return Some((y, height));
                 }
                 y += estimate_block_height(block, content_width, theme, None);
             }
-            return Some(y);
+            let height = theme.line_height_for(theme.base_font_size).max(1.0);
+            return Some((y, height));
         }
         let height = self.heights.get(heading.section).copied().unwrap_or(0.0);
         let fraction = if section.line_count > 1 {
@@ -1935,7 +2128,11 @@ impl ChunkView {
         } else {
             0.0
         };
-        Some(start + (height * fraction.clamp(0.0, 1.0)))
+        // An unparsed section can only be interpolated; assume one text line
+        // for the heading so the pill still appears once it is fully scrolled
+        // away rather than a screen early.
+        let heading_height = theme.line_height_for(theme.base_font_size).max(1.0);
+        Some((start + (height * fraction.clamp(0.0, 1.0)), heading_height))
     }
 }
 
@@ -1976,6 +2173,69 @@ struct ActiveOutline {
     index: Option<usize>,
     /// Heading text for the floating chapter pill.
     text: Option<String>,
+    /// Whole-document top of the active heading.
+    top: Option<f32>,
+    /// Approximate height of the active heading in document pixels.
+    height: f32,
+}
+
+/// Cached outline rows for the active tab.
+///
+/// Heading strings are shared (`Arc<str>`), so a frame clones cheap handles and
+/// only flips the `active` flag instead of allocating one `String` per heading.
+#[derive(Debug, Clone)]
+struct OutlineCache {
+    tab: TabId,
+    content_hash: u64,
+    chunked: bool,
+    rows: Arc<[OutlineRow]>,
+}
+
+impl OutlineCache {
+    fn matches(&self, tab: TabId, content_hash: u64, chunked: bool) -> bool {
+        self.tab == tab && self.content_hash == content_hash && self.chunked == chunked
+    }
+}
+
+/// Cached tab-bar metadata.
+///
+/// Titles are `Arc<str>` copies of `Tab::title`, refreshed only when a tab is
+/// added/removed, renamed, or changes its updated/error flag. Per-frame work is
+/// then a cheap handle clone plus the active flag.
+#[derive(Debug, Default)]
+struct TabItemsCache {
+    rows: Vec<(TabId, Arc<str>, bool, bool)>,
+}
+
+impl TabItemsCache {
+    fn refresh(&mut self, tabs: &TabSet) {
+        let same = self.rows.len() == tabs.len()
+            && self
+                .rows
+                .iter()
+                .zip(tabs.tabs())
+                .all(|((id, title, updated, error), tab)| {
+                    *id == tab.id
+                        && title.as_ref() == tab.title
+                        && *updated == tab.updated
+                        && *error == tab.error.is_some()
+                });
+        if same {
+            return;
+        }
+        self.rows = tabs
+            .tabs()
+            .iter()
+            .map(|tab| {
+                (
+                    tab.id,
+                    Arc::from(tab.title.as_str()),
+                    tab.updated,
+                    tab.error.is_some(),
+                )
+            })
+            .collect();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2016,6 +2276,10 @@ struct WindowState {
     renderers: HashMap<TabId, Renderer>,
     /// Lazily parsed section cache for chunked Markdown tabs.
     chunk_views: HashMap<TabId, ChunkView>,
+    /// Shared outline rows (heading text allocations are reused per document).
+    outline_cache: Option<OutlineCache>,
+    /// Shared tab-bar titles (interior mutability keeps `tab_items(&self)`).
+    tab_items_cache: RefCell<TabItemsCache>,
     /// Prepared syntax highlighting for code tabs (background jobs).
     code_highlights: HashMap<TabId, Arc<HighlightJob>>,
     theme: Theme,
@@ -2077,6 +2341,10 @@ struct WindowState {
     recent_max_scroll: f32,
     recent_row_rects: Vec<Rect>,
     recent_hover: Option<usize>,
+
+    // Floating chapter pill. The drawn rect consumes presses / hover so the
+    // document links underneath the pill cannot be activated.
+    chapter_badge_rect: Option<Rect>,
 
     // Code-block copy feedback.
     code_notice: Option<(String, Instant)>,
@@ -2181,6 +2449,8 @@ impl WindowState {
             tabs,
             renderers,
             chunk_views: HashMap::new(),
+            outline_cache: None,
+            tab_items_cache: RefCell::new(TabItemsCache::default()),
             code_highlights: HashMap::new(),
             theme,
             dark,
@@ -2222,6 +2492,7 @@ impl WindowState {
             recent_max_scroll: 0.0,
             recent_row_rects: Vec::new(),
             recent_hover: None,
+            chapter_badge_rect: None,
             code_notice: None,
             scrollbar_hover: false,
             scrollbar_drag: None,
@@ -2274,6 +2545,7 @@ impl WindowState {
         let (min, max) = self.sidebar_limits();
         self.sidebar_width = width.clamp(min, max);
         // Body width changed: selection offsets and scroll extent are stale.
+        self.cancel_scroll_motion();
         self.clear_selection();
         self.clamp_scroll();
     }
@@ -2315,19 +2587,21 @@ impl WindowState {
         self.body_top() - self.tab_bar_height()
     }
 
-    /// Width reserved at the left of the tab bar for the "open sidebar" button.
+    /// Width reserved at the left of the tab bar for the sidebar toggle.
+    ///
+    /// Unified in both drawer states: the button always sits at the left end of
+    /// the main tab bar (the sidebar strip no longer owns a toggle).
     fn tab_bar_inset(&self) -> f32 {
-        if self.sidebar_available() && !self.sidebar_open {
-            SIDEBAR_TOGGLE_WIDTH * self.scale
-        } else {
-            0.0
-        }
+        tab_toggle_inset(self.sidebar_available(), self.sidebar_open, self.scale)
     }
 
-    /// The tab-bar "open sidebar" square while the sidebar is closed.
+    /// The tab-bar sidebar toggle square (open and closed states alike).
     fn tab_toggle_rect(&self) -> Option<Rect> {
-        let inset = self.tab_bar_inset();
-        (inset > 0.0).then(|| Rect::new(0.0, self.tab_bar_top(), inset, self.tab_bar_height()))
+        tab_toggle_rect_for(
+            self.tab_bar_inset(),
+            self.tab_bar_top(),
+            self.tab_bar_height(),
+        )
     }
 
     /// Tab-bar layout including the sidebar-open inset.
@@ -2370,17 +2644,7 @@ impl WindowState {
                 }
             }
         }
-        // Sidebar close toggle (only while the drawer is visible).
-        if self.sidebar_visible_width() > 0.0 {
-            let rect = self.sidebar_rect();
-            if sidebar_toggle_hit(x, y, rect, self.sidebar_style) {
-                return Some(HoverTarget {
-                    key: HoverKey::SidebarToggle,
-                    rect: sidebar_toggle_rect(rect, self.sidebar_style),
-                });
-            }
-        }
-        // Tab-bar open toggle (only while the drawer is hidden).
+        // Sidebar toggle at the left of the tab bar (both drawer states).
         if let Some(rect) = self.tab_toggle_rect() {
             if rect_contains(rect, x, y) {
                 return Some(HoverTarget {
@@ -2545,7 +2809,10 @@ impl WindowState {
         if !self.sidebar_available() {
             return;
         }
-        self.sidebar_open = !self.sidebar_open;
+        // Toggling changes the body width (and therefore line wrapping); a
+        // motion anchored in the old layout would jump when it resumes.
+        self.cancel_scroll_motion();
+        self.sidebar_open = toggled_sidebar_state(self.sidebar_open);
         // Opening without a folder root can only show the outline.
         if self.sidebar_open && self.tree_root.is_none() {
             self.sidebar_mode = SidebarMode::Outline;
@@ -2632,24 +2899,27 @@ impl WindowState {
     }
 
     fn update_title(&self) {
-        let title = self
-            .tabs
-            .active()
-            .map(|tab| format!("{} \u{2014} qmdv", tab.display_title()))
-            .unwrap_or_else(|| "qmdv".to_owned());
+        let title = match self.tabs.active() {
+            Some(tab) => format!("{} \u{2014} qmdv", tab.display_title()),
+            // The recent list itself is the window content at startup.
+            None if self.show_recent => format!("{RECENT_VIEW_TITLE} \u{2014} qmdv"),
+            None => "qmdv".to_owned(),
+        };
         self.window.set_title(&title);
     }
 
     fn tab_items(&self) -> Vec<TabBarItem> {
+        let mut cache = self.tab_items_cache.borrow_mut();
+        cache.refresh(&self.tabs);
         let active = self.tabs.active_id();
-        self.tabs
-            .tabs()
+        cache
+            .rows
             .iter()
-            .map(|tab| TabBarItem {
-                title: tab.title.clone(),
-                active: Some(tab.id) == active,
-                updated: tab.updated,
-                error: tab.error.is_some(),
+            .map(|(id, title, updated, error)| TabBarItem {
+                title: Arc::clone(title),
+                active: Some(*id) == active,
+                updated: *updated,
+                error: *error,
             })
             .collect()
     }
@@ -2699,6 +2969,23 @@ impl WindowState {
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = tab.scroll_y.clamp(0.0, max);
         }
+        // Layout changes (resize, search bar, sidebar) shrink or grow the
+        // scroll range under a running motion. Re-anchor its endpoints instead
+        // of letting the next tick snap back to a stale coordinate space.
+        if let Some(motion) = self.scroll_motion.as_mut() {
+            if motion.from.is_finite() {
+                motion.from = motion.from.clamp(0.0, max);
+            }
+            if motion.to.is_finite() {
+                motion.to = motion.to.clamp(0.0, max);
+            }
+        }
+    }
+
+    /// Drop any in-flight eased scroll (a direct manipulation or layout change
+    /// owns the viewport now).
+    fn cancel_scroll_motion(&mut self) {
+        self.scroll_motion = None;
     }
 
     fn scroll_by(&mut self, dy: f32) {
@@ -2728,19 +3015,19 @@ impl WindowState {
                 return;
             }
             let now = Instant::now();
-            let last_tick = self
-                .scroll_motion
-                .as_ref()
-                .map(|motion| motion.last_tick)
-                .unwrap_or(now);
+            // Pretend the motion started one frame ago and run the first step
+            // immediately: otherwise the frame that received the wheel event
+            // still draws at 0px and the next tick waits a full 16ms.
+            let started = now.checked_sub(SCROLL_MOTION_TICK).unwrap_or(now);
             self.scroll_motion = Some(ScrollMotion {
                 from: current,
                 to,
-                started: now,
-                duration: scroll_motion_duration(to - current),
-                last_tick,
+                started,
+                duration: scroll_motion_duration_for(to - current, self.scale),
+                last_tick: started,
             });
             self.mark_scrolled();
+            self.advance_scroll_motion(now);
             self.request_redraw();
             return;
         }
@@ -3049,8 +3336,12 @@ impl WindowState {
             return;
         }
         if !self.sidebar_open {
+            // The body width changes when the drawer opens.
+            self.cancel_scroll_motion();
+            self.clear_selection();
             self.sidebar_open = true;
             self.sidebar_mode = SidebarMode::Outline;
+            self.clamp_scroll();
         } else {
             self.sidebar_mode = match self.sidebar_mode {
                 SidebarMode::Tree => SidebarMode::Outline,
@@ -3087,7 +3378,7 @@ impl WindowState {
             view.ensure(&chunked, hash, width, &theme);
             // Compute the section offsets once (O(headings), not O(headings ×
             // sections) as the previous per-row summation was).
-            let tops = view.cumulative_tops();
+            let tops = view.cumulative_tops_cached();
             // Only headings in or before the visible section can be active.
             // Walking backwards means the usual case inspects one or two
             // headings instead of O(headings × blocks in every cached section).
@@ -3098,7 +3389,7 @@ impl WindowState {
             let mut active = None;
             for index in (0..end).rev() {
                 let top = view
-                    .heading_top_in(&chunked, index, width, &theme, &tops)
+                    .heading_top_in(&chunked, index, width, &theme, tops.as_ref())
                     .unwrap_or(0.0);
                 if top <= target {
                     active = Some(index);
@@ -3106,9 +3397,17 @@ impl WindowState {
                 }
             }
             let text = active.map(|index| chunked.headings()[index].text.clone());
+            let (top, height) = active
+                .and_then(|index| {
+                    view.heading_span_in(&chunked, index, width, &theme, tops.as_ref())
+                })
+                .map(|(top, height)| (Some(top), height))
+                .unwrap_or((None, 0.0));
             return ActiveOutline {
                 index: active,
                 text,
+                top,
+                height,
             };
         }
 
@@ -3121,11 +3420,17 @@ impl WindowState {
         let Some(renderer) = self.renderers.get_mut(&id) else {
             return ActiveOutline::default();
         };
-        let active = renderer.outline_index_at(&tab.document, width, &theme, target);
+        let (active, top, height) =
+            match renderer.outline_span_at(&tab.document, width, &theme, target) {
+                Some((index, top, height)) => (Some(index), Some(top), height),
+                None => (None, None, 0.0),
+            };
         let text = active.map(|index| tab.document.outline()[index].text.clone());
         ActiveOutline {
             index: active,
             text,
+            top,
+            height,
         }
     }
 
@@ -3133,7 +3438,11 @@ impl WindowState {
     ///
     /// `active` is the already-computed index from [`WindowState::active_outline`],
     /// so the badge and the sidebar share one scan per frame.
-    fn outline_rows(&self, active: Option<usize>) -> Vec<OutlineRow> {
+    ///
+    /// Heading text lives in a per-document [`OutlineCache`]; every frame only
+    /// clones the cached `Arc<str>` handles and sets the active flag. A document
+    /// with thousands of headings therefore performs no string allocations.
+    fn outline_rows(&mut self, active: Option<usize>) -> Vec<OutlineRow> {
         let Some(id) = self.tabs.active_id() else {
             return Vec::new();
         };
@@ -3143,28 +3452,52 @@ impl WindowState {
         if tab.kind != TabKind::Markdown {
             return Vec::new();
         }
-        if let Some(chunked) = tab.chunked.clone() {
-            return chunked
-                .headings()
-                .iter()
-                .enumerate()
-                .map(|(index, heading)| OutlineRow {
-                    text: heading.text.clone(),
-                    depth: heading.level.saturating_sub(1),
-                    active: active == Some(index),
-                })
-                .collect();
+        let content_hash = tab.content_hash;
+        let chunked = tab.chunked.is_some();
+        let cache_hit = self
+            .outline_cache
+            .as_ref()
+            .is_some_and(|cache| cache.matches(id, content_hash, chunked));
+        if !cache_hit {
+            let rows: Vec<OutlineRow> = if let Some(chunked) = &tab.chunked {
+                chunked
+                    .headings()
+                    .iter()
+                    .map(|heading| OutlineRow {
+                        text: Arc::from(heading.text.as_str()),
+                        depth: heading.level.saturating_sub(1),
+                        active: false,
+                    })
+                    .collect()
+            } else {
+                tab.document
+                    .outline()
+                    .iter()
+                    .map(|item| OutlineRow {
+                        text: Arc::from(item.text.as_str()),
+                        depth: item.level.saturating_sub(1),
+                        active: false,
+                    })
+                    .collect()
+            };
+            self.outline_cache = Some(OutlineCache {
+                tab: id,
+                content_hash,
+                chunked,
+                rows: rows.into(),
+            });
         }
-        tab.document
-            .outline()
-            .iter()
-            .enumerate()
-            .map(|(index, item)| OutlineRow {
-                text: item.text.clone(),
-                depth: item.level.saturating_sub(1),
-                active: active == Some(index),
-            })
-            .collect()
+        let mut rows = self
+            .outline_cache
+            .as_ref()
+            .map(|cache| cache.rows.to_vec())
+            .unwrap_or_default();
+        if let Some(index) = active {
+            if let Some(row) = rows.get_mut(index) {
+                row.active = true;
+            }
+        }
+        rows
     }
 
     /// Outline target at window-space `y` (block or chunk heading index).
@@ -3350,6 +3683,7 @@ impl WindowState {
             // do not depend on the disclosure state).
             renderer.clear_layout();
         }
+        self.cancel_scroll_motion();
         self.clear_selection();
         self.clamp_scroll();
         true
@@ -3409,6 +3743,8 @@ impl WindowState {
     /// lives inside the new tree (focusing an outside path would switch the
     /// root straight back).
     fn set_tree_root(&mut self, root: PathBuf) {
+        // The drawer opens and the body width changes.
+        self.cancel_scroll_motion();
         self.tree_root = Some(root.clone());
         self.sidebar.set_root(root);
         self.sidebar_open = true;
@@ -3421,6 +3757,8 @@ impl WindowState {
             }
         }
         self.clamp_tree_scroll();
+        // Leaving the recent view with no tab changes the "qmdv" fallback title.
+        self.update_title();
     }
 
     /// Called after the active tab changes (activate/select/close/open).
@@ -3510,6 +3848,9 @@ impl WindowState {
         if dark_changed {
             self.code_highlights.clear();
         }
+        // Theme / font / zoom metrics changed: a running eased motion is in the
+        // old coordinate space.
+        self.cancel_scroll_motion();
         self.clear_selection();
         self.clamp_scroll();
         self.clamp_tree_scroll();
@@ -3604,9 +3945,10 @@ impl WindowState {
 
     /// Open/close the settings overlay.
     fn toggle_settings_panel(&mut self) {
-        // The overlay is modal: an active autoscroll would keep scrolling the
-        // body behind it.
+        // The overlay is modal: an active autoscroll / eased scroll would keep
+        // moving the body behind it.
         self.stop_autoscroll();
+        self.cancel_scroll_motion();
         self.settings_open = !self.settings_open;
         self.settings_capture = None;
         self.context_menu = None;
@@ -3731,6 +4073,7 @@ impl WindowState {
         if let Some(renderer) = self.renderers.get_mut(&id) {
             renderer.set_code_wrap(wrap);
         }
+        self.cancel_scroll_motion();
         self.clear_selection();
         self.clamp_scroll();
         true
@@ -3896,6 +4239,9 @@ impl WindowState {
             self.update_ime_cursor_area();
             return;
         }
+        // The search bar shrinks the body: a motion anchored in the old
+        // viewport would jump upward when it resumes.
+        self.cancel_scroll_motion();
         self.window.set_ime_allowed(true);
         self.refresh_search();
         self.update_ime_cursor_area();
@@ -3904,6 +4250,7 @@ impl WindowState {
 
     fn close_search(&mut self) {
         self.search.close();
+        self.cancel_scroll_motion();
         self.window.set_ime_allowed(false);
     }
 
@@ -4229,6 +4576,8 @@ impl WindowState {
         self.sidebar_width = self.clamped_sidebar_width();
         self.clamp_scroll();
         self.clamp_tree_scroll();
+        // Rebuilt below only when the pill is actually painted this frame.
+        self.chapter_badge_rect = None;
 
         // The outline scan is shared by the sidebar highlight and the floating
         // chapter pill, and runs at most once per frame.
@@ -4240,13 +4589,11 @@ impl WindowState {
             .unwrap_or(0.0);
         let sidebar_outline = self.sidebar_open && sidebar_mode == SidebarMode::Outline;
         // Floating current-chapter pill (desktop parity with Android). Hidden
-        // at the top of the document where the heading is already visible, and
-        // under overlays that cover the body.
-        let want_badge = settings.chapter_badge
-            && !self.show_recent
-            && !self.settings_open
-            && scroll_y > 24.0 * self.scale;
-        let active_outline = if sidebar_outline || want_badge {
+        // while the active heading is still visible, and under overlays that
+        // cover the body.
+        let badge_candidate =
+            settings.chapter_badge && !self.show_recent && !self.settings_open && active.is_some();
+        let active_outline = if sidebar_outline || badge_candidate {
             Some(self.active_outline())
         } else {
             None
@@ -4256,8 +4603,13 @@ impl WindowState {
         } else {
             Vec::new()
         };
-        let chapter = if want_badge {
-            active_outline.and_then(|outline| outline.text)
+        let chapter = if badge_candidate
+            && active_outline.as_ref().is_some_and(|outline| {
+                chapter_above_viewport(outline.top, outline.height, scroll_y)
+            }) {
+            active_outline
+                .as_ref()
+                .and_then(|outline| outline.text.clone())
         } else {
             None
         };
@@ -4311,16 +4663,6 @@ impl WindowState {
         let search_rect = self.search_rect();
         let sidebar_selected = self.sidebar.selected().map(Path::to_path_buf);
         let tree_scroll = self.tree_scroll;
-        let search_status = self.search.status();
-        let search_text = self.search.query();
-        let preedit = self.search.preedit.as_str();
-        let has_search_matches = !self.search.state.matches().is_empty();
-        let search_layout = SearchBarLayout::compute(
-            search_rect,
-            self.search_style,
-            &search_status,
-            has_search_matches,
-        );
 
         // Recent view: layout and cache the hit-test rectangles for the frame.
         let recent_view = if self.show_recent {
@@ -4532,15 +4874,10 @@ impl WindowState {
             } else {
                 canvas.fill(self.theme.background);
             }
-            if let Some(text) = chapter.as_deref() {
-                draw_chapter_badge(
-                    fonts,
-                    canvas,
-                    content_rect,
-                    text,
-                    &self.theme,
-                    ChapterBadgeStyle::from_theme(&self.theme),
-                );
+            // A folder without a README (or any other empty window that is not
+            // on the recent view) still needs a visible next step.
+            if self.tabs.is_empty() && !self.show_recent {
+                let _ = draw_body_hint(fonts, canvas, content_rect, EMPTY_BODY_HINT, &self.theme);
             }
             if scroll_correction.abs() > 0.01 {
                 if let Some(tab) = active.and_then(|id| self.tabs.tab_mut(id)) {
@@ -4553,11 +4890,22 @@ impl WindowState {
                     motion.from = (motion.from + scroll_correction).max(0.0);
                     motion.to = (motion.to + scroll_correction).max(0.0);
                 }
+                // The heading decision above used the pre-correction scroll;
+                // never paint the pill in that stale coordinate space.
                 need_redraw = true;
+            } else if let Some(text) = chapter.as_deref() {
+                self.chapter_badge_rect = draw_chapter_badge(
+                    fonts,
+                    canvas,
+                    content_rect,
+                    text,
+                    &self.theme,
+                    ChapterBadgeStyle::from_theme(&self.theme),
+                );
             }
 
             draw_tab_bar_at(fonts, canvas, &items, &layout, &self.theme, tab_bar_top);
-            // Sidebar-open button at the left of the tab bar (drawer closed).
+            // Sidebar button at the left of the tab bar (open and closed alike).
             if let Some(rect) = tab_toggle_rect {
                 let hovered = self
                     .hover
@@ -4575,7 +4923,7 @@ impl WindowState {
                 let icon_size = (rect.width.min(rect.height) * 0.6).max(1.0);
                 draw_icon(
                     canvas,
-                    Icon::PanelLeftOpen,
+                    tab_toggle_icon(self.sidebar_open),
                     rect.x + (rect.width - icon_size) * 0.5,
                     rect.y + (rect.height - icon_size) * 0.5,
                     icon_size,
@@ -4603,7 +4951,9 @@ impl WindowState {
                     splitter_rect.height,
                     self.theme.splitter,
                 );
-                let show_toggle = true;
+                // The toggle lives in the main tab bar now; the sidebar strip
+                // keeps its full-width "ファイル / 目次" split.
+                let show_toggle = false;
                 match sidebar_mode {
                     SidebarMode::Tree if self.tree_root.is_some() => draw_sidebar(
                         fonts,
@@ -4645,13 +4995,23 @@ impl WindowState {
                 }
             }
             if self.search.open {
+                // The status string and button layout are only needed while the
+                // bar is visible; building them every frame was wasted work.
+                let search_status = self.search.status();
+                let has_search_matches = !self.search.state.matches().is_empty();
+                let search_layout = SearchBarLayout::compute(
+                    search_rect,
+                    self.search_style,
+                    &search_status,
+                    has_search_matches,
+                );
                 draw_search_bar(
                     fonts,
                     canvas,
                     &search_layout,
                     &self.theme,
-                    search_text,
-                    preedit,
+                    self.search.query(),
+                    self.search.preedit.as_str(),
                     search_hover,
                     has_search_matches,
                 );
@@ -4816,6 +5176,9 @@ struct App {
     /// Highlight jobs currently computing, so redraws do not spawn duplicates.
     /// The trailing flag is the theme polarity the job was prepared for.
     pending_highlights: HashSet<(WindowId, TabId, u64, bool)>,
+    /// Bumped by "clear cache"; results from earlier generations are dropped
+    /// instead of being re-inserted into the cleared caches.
+    cache_epoch: u64,
     /// Process-wide decoded-image cache (10 MB LRU) shared by all windows.
     images: SharedImages,
     /// One queue per image-decode worker (bounded concurrency).
@@ -4945,6 +5308,7 @@ impl App {
             highlight_started: false,
             highlight_ready: false,
             pending_highlights: HashSet::new(),
+            cache_epoch: 0,
             images: SharedImages::default(),
             image_senders,
             image_scheduler: DecodeScheduler::default(),
@@ -4981,26 +5345,30 @@ impl App {
 
     /// Open a row from the "最近のアクセス" view.
     fn open_recent_entry(&mut self, window_id: WindowId, entry: RecentEntry) {
-        self.record_recent(&entry.path);
         if entry.is_dir {
             let root = canonical_path(&entry.path);
             let readme = find_readme(&root);
+            // One record is enough; opening the README records it separately
+            // through `open_path_in_window`.
+            self.record_recent(&entry.path);
             if let Some(state) = self.windows.get_mut(&window_id) {
-                state.show_recent = false;
+                // `set_tree_root` also hides the recent view.
                 state.set_tree_root(root);
                 state.request_redraw();
             }
-            // The folder itself is a recent entry too (and `open_path_in_window`
-            // records the README when it is opened).
-            self.record_recent(&entry.path);
             if let Some(readme) = readme {
                 self.open_path_in_window(window_id, readme);
             } else if let Some(state) = self.windows.get_mut(&window_id) {
+                // No README: keep the (possibly empty) tabs and show the
+                // "select a file" hint instead of the recent overlay.
+                state.cancel_scroll_motion();
                 state.request_redraw();
             }
         } else {
+            self.record_recent(&entry.path);
             if let Some(state) = self.windows.get_mut(&window_id) {
                 state.show_recent = false;
+                state.cancel_scroll_motion();
                 state.request_redraw();
             }
             self.open_path_in_window(window_id, entry.path);
@@ -5278,6 +5646,9 @@ impl App {
 
     /// Drop every rebuildable cache and show a short confirmation notice.
     fn clear_caches(&mut self, window_id: WindowId) {
+        // Invalidate in-flight background results *before* clearing: a decode
+        // or highlight that finishes later must not repopulate the caches.
+        self.cache_epoch = self.cache_epoch.wrapping_add(1);
         self.images.clear();
         self.fonts.clear_glyph_cache();
         // Drop queued/in-flight engine jobs and highlight tasks so nothing
@@ -5290,6 +5661,7 @@ impl App {
                 renderer.clear_layout();
                 renderer.clear_code_block_styles();
             }
+            state.cancel_scroll_motion();
             state.chunk_views.clear();
             state.code_highlights.clear();
             state.search.invalidate();
@@ -5404,6 +5776,15 @@ impl App {
         window_id: WindowId,
         command: &str,
     ) -> bool {
+        // The document under the recent overlay is hidden. Search / selection /
+        // clipboard / tab / outline commands must not act on it.
+        if self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| state.show_recent && shortcut_blocked_by_recent(command))
+        {
+            return true;
+        }
         match command {
             "open_file" => self.open_dialog(window_id),
             "open_folder" => self.open_folder_dialog(window_id),
@@ -5503,6 +5884,7 @@ impl App {
         let path = tab.path.clone();
         let content_hash = tab.content_hash;
         let tab_id = tab.id;
+        let epoch = self.cache_epoch;
         let proxy = self.proxy.clone();
         self.pending_highlights.insert(key);
         std::thread::spawn(move || {
@@ -5518,6 +5900,7 @@ impl App {
                 tab: tab_id,
                 path,
                 content_hash,
+                epoch,
                 job: Arc::new(job),
             }));
         });
@@ -5539,6 +5922,7 @@ impl App {
                     let result = qmdv_render::decode_image(&request);
                     let _ = proxy.send_event(UserEvent::ImageReady {
                         key: request.key,
+                        generation: request.generation,
                         result,
                     });
                 }
@@ -5757,6 +6141,12 @@ impl App {
     }
 
     fn on_highlight_ready(&mut self, ready: HighlightReady) {
+        // A "clear cache" (or a newer job) invalidates this result. Do not
+        // remove the pending marker: it may belong to a fresh job with the same
+        // key that was scheduled after the clear.
+        if !generation_is_current(self.cache_epoch, ready.epoch) {
+            return;
+        }
         let dark = ready.job.dark();
         self.pending_highlights
             .remove(&(ready.window, ready.tab, ready.content_hash, dark));
@@ -6112,9 +6502,9 @@ impl App {
                 }
             }
         }
-        if tabs.is_empty() {
-            tabs.open_placeholder();
-        }
+        // An empty source window stays empty on purpose: the recent view (or
+        // the "select a file" hint) is the duplicate's content. Synthesizing a
+        // Welcome tab here would reintroduce the hidden page the user closed.
         if let Some(index) = active_index {
             tabs.select_index(index);
         }
@@ -6136,8 +6526,10 @@ impl App {
     }
 
     fn open_dialog(&mut self, window_id: WindowId) {
-        // A modal native dialog must not fight with a running autoscroll.
+        // A modal native dialog must not fight with a running autoscroll (or a
+        // resumed eased motion after it closes).
         if let Some(state) = self.windows.get_mut(&window_id) {
+            state.cancel_scroll_motion();
             if state.stop_autoscroll() {
                 state.request_redraw();
             }
@@ -6174,8 +6566,10 @@ impl App {
     ///
     /// Open tabs and their file watchers are kept; only the tree changes.
     fn open_folder_dialog(&mut self, window_id: WindowId) {
-        // A modal native dialog must not fight with a running autoscroll.
+        // A modal native dialog must not fight with a running autoscroll (or a
+        // resumed eased motion after it closes).
         if let Some(state) = self.windows.get_mut(&window_id) {
+            state.cancel_scroll_motion();
             if state.stop_autoscroll() {
                 state.request_redraw();
             }
@@ -6192,11 +6586,23 @@ impl App {
             return;
         };
         let root = canonical_path(&folder);
+        let readme = self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| state.tabs.is_empty())
+            .then(|| find_readme(&root))
+            .flatten();
         if let Some(state) = self.windows.get_mut(&window_id) {
+            state.cancel_scroll_motion();
             state.set_tree_root(root.clone());
             state.request_redraw();
         }
         self.record_recent(&root);
+        // An empty window would otherwise show a blank body: open the folder's
+        // README when one exists (the "select a file" hint stays otherwise).
+        if let Some(readme) = readme {
+            self.open_path_in_window(window_id, readme);
+        }
     }
 
     /// Read `path` on a worker thread and deliver [`UserEvent::DocumentReady`].
@@ -6482,6 +6888,15 @@ impl App {
         {
             return;
         }
+        // The floating chapter pill consumes presses, including right-clicks.
+        if self
+            .windows
+            .get(&window_id)
+            .and_then(|state| state.chapter_badge_rect)
+            .is_some_and(|rect| rect_contains(rect, x, y))
+        {
+            return;
+        }
         let target = {
             let Some(state) = self.windows.get(&window_id) else {
                 return;
@@ -6523,6 +6938,17 @@ impl App {
         let Some(target) = target else {
             return;
         };
+        // A right-press in the document body (not on the tab bar / drawer) is a
+        // direct manipulation like a left press: stop any eased scroll first.
+        let in_body = self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| !state.show_recent && rect_contains(state.content_rect(), x, y));
+        if in_body {
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                state.cancel_scroll_motion();
+            }
+        }
         // Right-clicking a background tab activates it first (the menu acts on
         // that tab). Re-activating the current tab would drop the selection.
         let already_active = self
@@ -6603,22 +7029,42 @@ impl App {
         self.sync_watches();
     }
 
-    /// Close every tab and reopen the welcome tab (the window stays open).
+    /// Close every tab. The window stays open on the start view selected by
+    /// the user's explicit startup mode.
     fn close_all_tabs(&mut self, window_id: WindowId) {
+        let target = close_all_target(self.settings.startup_mode);
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
         state.context_menu = None;
+        state.cancel_scroll_motion();
+        // The search bar and IME must not stay active over the recent view.
+        state.close_search();
+        state.stop_autoscroll();
         state.tabs.close_all();
         state.renderers.clear();
         state.code_highlights.clear();
         state.chunk_views.clear();
         state.clear_selection();
         state.search.invalidate();
-        let id = state.tabs.open_text(None, WELCOME_MD);
-        state.tabs.set_title(id, "Welcome");
-        state.renderers.insert(id, Renderer::new());
-        state.on_active_changed();
+        match target {
+            CloseAllTarget::Recent => {
+                // Return to the recent list (empty TabSet, no Welcome page).
+                state.show_recent = true;
+                state.recent_scroll = 0.0;
+                state.recent_max_scroll = 0.0;
+                state.recent_row_rects.clear();
+                state.recent_hover = None;
+            }
+            CloseAllTarget::Welcome => {
+                let id = state.tabs.open_text(None, WELCOME_MD);
+                state.tabs.set_title(id, "Welcome");
+                state.renderers.insert(id, Renderer::new());
+                // `on_active_changed` dismisses the recent overlay; the Welcome
+                // tab is the intended content.
+                state.on_active_changed();
+            }
+        }
         state.update_title();
         state.request_redraw();
         self.pending_highlights
@@ -6804,18 +7250,13 @@ impl App {
             return;
         }
 
-        // 4. Drawer switcher ("ファイル / 目次") and its close toggle.
+        // 4. Drawer switcher ("ファイル / 目次").
         {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return;
             };
             if state.sidebar_visible_width() > 0.0 {
                 let rect = state.sidebar_rect();
-                if sidebar_toggle_hit(x, y, rect, state.sidebar_style) {
-                    state.toggle_sidebar();
-                    state.request_redraw();
-                    return;
-                }
                 if let Some(mode) = sidebar_tab_hit(x, y, rect, state.sidebar_style) {
                     if state.sidebar_mode != mode {
                         state.sidebar_mode = mode;
@@ -6866,6 +7307,17 @@ impl App {
             return;
         }
 
+        // 4.5 Floating chapter pill: it covers document text / links, so it
+        // consumes presses instead of letting them reach the body.
+        let over_chapter = self
+            .windows
+            .get(&window_id)
+            .and_then(|state| state.chapter_badge_rect)
+            .is_some_and(|rect| rect_contains(rect, x, y));
+        if over_chapter {
+            return;
+        }
+
         // 5. Overlay scrollbar: thumb grab or track jump (then keep dragging).
         {
             let Some(state) = self.windows.get_mut(&window_id) else {
@@ -6880,6 +7332,8 @@ impl App {
                 if let Some(geometry) = state.scrollbar_geometry() {
                     match geometry.hit_test(x, y) {
                         Some(ScrollbarHit::Thumb) => {
+                            // Direct manipulation wins over an eased motion.
+                            state.cancel_scroll_motion();
                             state.scrollbar_drag = Some(ScrollbarDrag {
                                 grab_offset: y - geometry.thumb.y,
                             });
@@ -6902,11 +7356,10 @@ impl App {
         }
 
         // 6. Tab bar (below the toolbar).
-        let toggle_clicked = self.windows.get(&window_id).is_some_and(|state| {
-            state
-                .tab_toggle_rect()
-                .is_some_and(|rect| rect_contains(rect, x, y))
-        });
+        let toggle_clicked = self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| tab_toggle_click_hits(state.tab_toggle_rect(), x, y));
         if toggle_clicked {
             if let Some(state) = self.windows.get_mut(&window_id) {
                 state.toggle_sidebar();
@@ -6976,10 +7429,14 @@ impl App {
                 // The search bar consumes clicks inside its strip.
             } else if state.modifiers.shift_key() && state.selection_anchor.is_some() {
                 // Shift+click extends the existing selection from its anchor.
+                state.cancel_scroll_motion();
                 state.pending_body_action = None;
                 state.extend_selection_to(x, y);
                 state.request_redraw();
             } else {
+                // A body press starts a new selection: an animation tick must
+                // not move the focus and turn the click into a drag.
+                state.cancel_scroll_motion();
                 let clicks = state.register_click(x, y);
                 if clicks == 2 {
                     // Double-click: select the word (or whitespace run).
@@ -7075,7 +7532,14 @@ impl App {
             return;
         }
         // The recent-access overlay covers the body; no autoscroll on top of it.
-        if state.show_recent {
+        if state.show_recent || state.tabs.is_empty() {
+            return;
+        }
+        // The floating chapter pill is an overlay, not a scroll surface.
+        if state
+            .chapter_badge_rect
+            .is_some_and(|rect| rect_contains(rect, x, y))
+        {
             return;
         }
         // Document body: start autoscrolling from the press point.
@@ -7337,6 +7801,21 @@ impl App {
         let (_, content_h) = state.content_size();
         let line = state.theme.line_height_for(state.theme.base_font_size);
         let h_step = state.theme.base_font_size * 3.0;
+        if state.show_recent {
+            // The recent list is the visible surface: navigation keys scroll it
+            // instead of the hidden document. Escape keeps the view (handled
+            // above), so there is no empty-body trap.
+            if let Some(action) = recent_key_action(event.physical_key, line, content_h) {
+                let max = state.recent_max_scroll.max(0.0);
+                state.recent_scroll = match action {
+                    RecentScrollAction::By(dy) => (state.recent_scroll + dy).clamp(0.0, max),
+                    RecentScrollAction::Home => 0.0,
+                    RecentScrollAction::End => max,
+                };
+                state.request_redraw();
+            }
+            return;
+        }
         match event.physical_key {
             PhysicalKey::Code(KeyCode::ArrowLeft) if modifiers.shift_key() => {
                 state.scroll_code_horizontal(-h_step)
@@ -7703,6 +8182,7 @@ impl ApplicationHandler<UserEvent> for App {
                     state.physical_h = size.height.max(1);
                     // The anchor is in physical pixels and the viewport changed.
                     state.stop_autoscroll();
+                    state.cancel_scroll_motion();
                     // Clamp the drawer against the *new* physical width (a DPI
                     // event may have rescaled it before this resize arrived).
                     state.sidebar_width = state.clamped_sidebar_width();
@@ -7754,6 +8234,7 @@ impl ApplicationHandler<UserEvent> for App {
                     state.scrollbar_hover = false;
                     state.context_menu = None;
                     state.autoscroll = None;
+                    state.cancel_scroll_motion();
                     state.modifiers = ModifiersState::default();
                     state.hover = None;
                     state.tooltip_visible = false;
@@ -7868,8 +8349,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
 
                 let mut changed = false;
+                // The floating pill covers document content: it consumes hover
+                // entirely instead of highlighting a link / copy button below.
+                let over_chapter = state
+                    .chapter_badge_rect
+                    .is_some_and(|rect| rect_contains(rect, state.cursor.0, state.cursor.1));
                 // Hover target (toolbar / toggles / tabs / search / code copy).
-                let target = state.hover_target_at(state.cursor.0, state.cursor.1);
+                let target = if over_chapter {
+                    None
+                } else {
+                    state.hover_target_at(state.cursor.0, state.cursor.1)
+                };
                 let key = target.map(|target| target.key);
                 if state.hover.map(|target| target.key) != key {
                     state.hover_since = Instant::now();
@@ -7944,6 +8434,7 @@ impl ApplicationHandler<UserEvent> for App {
                         && state.cursor.1 >= rect.y
                         && state.cursor.1 <= rect.y + rect.height;
                     !state.show_recent
+                        && !over_chapter
                         && inside
                         && (state.link_at(state.cursor.0, state.cursor.1).is_some()
                             || state.details_at(state.cursor.0, state.cursor.1).is_some())
@@ -8129,6 +8620,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                // Horizontal-only trackpad gestures must be inert: they used to
+                // clear the eased motion, mark a scroll and force a redraw even
+                // though nothing moved.
+                if wheel_vertical_amount(delta).abs() < WHEEL_DELTA_EPSILON {
+                    return;
+                }
                 // Wheeling ends autoscroll (browser style); the wheel then
                 // scrolls normally.
                 if let Some(state) = self.windows.get_mut(&id) {
@@ -8254,6 +8751,8 @@ impl ApplicationHandler<UserEvent> for App {
                         renderer.reset();
                     }
                     state.chunk_views.clear();
+                    // Font metrics changed under any eased motion.
+                    state.cancel_scroll_motion();
                 }
                 self.request_redraw_all();
             }
@@ -8310,8 +8809,12 @@ impl ApplicationHandler<UserEvent> for App {
                 // Re-enter the redraw path so `bench_should_exit` is observed.
                 self.request_redraw_all();
             }
-            UserEvent::ImageReady { key, result } => {
-                self.images.finish(key, result);
+            UserEvent::ImageReady {
+                key,
+                generation,
+                result,
+            } => {
+                self.images.finish_with_generation(generation, key, result);
                 self.request_redraw_all();
             }
             UserEvent::WebIpc { body } => self.on_web_ipc(&body),
@@ -8514,6 +9017,18 @@ mod tests {
         assert!(empty.files.is_empty());
         assert_eq!(empty.root, None);
         assert!(!empty.show_recent);
+    }
+
+    #[test]
+    fn recent_launch_plan_skips_the_welcome_tab() {
+        let temp = TempDir::new("launch-recent-welcome");
+        let launch = plan_launch(&Cli::default(), temp.path(), StartupMode::Recent);
+        assert!(launch.files.is_empty());
+        assert!(launch.show_recent);
+        assert!(!welcome_tab_needed(
+            launch.files.is_empty(),
+            launch.show_recent
+        ));
     }
 
     #[test]
@@ -8727,6 +9242,29 @@ mod tests {
         let composite = view.composite.as_ref().expect("composite");
         assert!(composite.first > 0);
         assert!(composite.start_y > 0.0);
+    }
+
+    #[test]
+    fn cumulative_section_tops_are_cached_until_heights_change() {
+        let source = synthetic_markdown(600 * 1024);
+        let chunked = ChunkedMarkdown::build(Arc::from(source));
+        let theme = Theme::light();
+        let mut view = ChunkView::default();
+        view.total(&chunked, 1, 800.0, &theme);
+
+        let first = view.cumulative_tops_cached();
+        let second = view.cumulative_tops_cached();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged heights reuse the cache"
+        );
+
+        // Parsing a section updates its measured height and invalidates the
+        // cached offsets.
+        view.parse_section(&chunked, 0, 800.0, &theme, (0, 1));
+        let third = view.cumulative_tops_cached();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.len(), view.heights.len());
     }
 
     #[test]
@@ -8995,6 +9533,212 @@ mod tests {
         // The settings panel uses the same helper with one line per notch.
         let panel = wheel_scroll_delta(MouseScrollDelta::LineDelta(0.0, 1.0), line, 1.0);
         assert_eq!(panel, -24.0);
+    }
+
+    #[test]
+    fn horizontal_only_wheel_events_have_no_vertical_amount() {
+        assert_eq!(
+            wheel_vertical_amount(MouseScrollDelta::LineDelta(2.0, 0.0)),
+            0.0
+        );
+        assert_eq!(
+            wheel_vertical_amount(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                40.0, 0.0
+            ))),
+            0.0
+        );
+        assert!(wheel_vertical_amount(MouseScrollDelta::LineDelta(0.0, 1.0)).abs() > 0.5);
+        // Guard: no redraw / mark_scrolled is triggered below this threshold.
+        assert!(
+            wheel_vertical_amount(MouseScrollDelta::LineDelta(9.0, 0.0)).abs()
+                < WHEEL_DELTA_EPSILON
+        );
+    }
+
+    #[test]
+    fn outline_cache_reuses_heading_handles_until_the_document_changes() {
+        let rows: Arc<[OutlineRow]> = vec![
+            OutlineRow {
+                text: Arc::from("A"),
+                depth: 0,
+                active: false,
+            },
+            OutlineRow {
+                text: Arc::from("B"),
+                depth: 1,
+                active: false,
+            },
+        ]
+        .into();
+        let cache = OutlineCache {
+            tab: 7,
+            content_hash: 99,
+            chunked: false,
+            rows,
+        };
+        assert!(cache.matches(7, 99, false));
+        assert!(!cache.matches(8, 99, false));
+        assert!(!cache.matches(7, 100, false));
+        assert!(!cache.matches(7, 99, true));
+        // Cloning cached rows only bumps the Arc handles (no string copy).
+        let cloned = cache.rows.to_vec();
+        assert!(Arc::ptr_eq(&cache.rows[0].text, &cloned[0].text));
+        assert_eq!(cloned[0].text.as_ref(), "A");
+    }
+
+    #[test]
+    fn tab_items_cache_reuses_title_handles_until_metadata_changes() {
+        let mut tabs = TabSet::new();
+        let id = tabs.open_text(None, "# title\n");
+        let mut cache = TabItemsCache::default();
+
+        cache.refresh(&tabs);
+        let first = Arc::clone(&cache.rows[0].1);
+        cache.refresh(&tabs);
+        assert!(
+            Arc::ptr_eq(&first, &cache.rows[0].1),
+            "an unchanged tab must keep its cached title"
+        );
+
+        tabs.set_title(id, "renamed");
+        cache.refresh(&tabs);
+        assert!(!Arc::ptr_eq(&first, &cache.rows[0].1));
+        assert_eq!(cache.rows[0].1.as_ref(), "renamed");
+    }
+
+    #[test]
+    fn tab_toggle_is_unified_for_open_and_closed_sidebars() {
+        let closed_inset = tab_toggle_inset(true, false, 2.0);
+        let open_inset = tab_toggle_inset(true, true, 2.0);
+        assert!(closed_inset > 0.0);
+        assert_eq!(closed_inset, open_inset);
+        assert_eq!(tab_toggle_inset(false, false, 2.0), 0.0);
+        assert_eq!(tab_toggle_inset(false, true, 2.0), 0.0);
+
+        let closed_rect = tab_toggle_rect_for(closed_inset, 50.0, 34.0).expect("closed toggle");
+        let open_rect = tab_toggle_rect_for(open_inset, 50.0, 34.0).expect("open toggle");
+        assert_eq!(closed_rect, open_rect);
+        assert_eq!(closed_rect.x, 0.0);
+        assert_eq!(closed_rect.y, 50.0);
+
+        // Open shows the close icon, closed shows the open icon.
+        assert_eq!(tab_toggle_icon(true), Icon::PanelLeftClose);
+        assert_eq!(tab_toggle_icon(false), Icon::PanelLeftOpen);
+
+        // Clicking the square toggles; outside it does nothing.
+        let center_x = closed_rect.x + closed_rect.width * 0.5;
+        let center_y = closed_rect.y + closed_rect.height * 0.5;
+        assert!(tab_toggle_click_hits(Some(closed_rect), center_x, center_y));
+        assert!(!tab_toggle_click_hits(
+            Some(closed_rect),
+            closed_rect.x + closed_rect.width + 1.0,
+            center_y
+        ));
+        assert!(!tab_toggle_click_hits(None, center_x, center_y));
+        assert!(toggled_sidebar_state(false));
+        assert!(!toggled_sidebar_state(true));
+    }
+
+    #[test]
+    fn recent_start_does_not_need_a_welcome_tab() {
+        assert!(welcome_tab_needed(true, false));
+        assert!(!welcome_tab_needed(true, true));
+        assert!(!welcome_tab_needed(false, false));
+        assert!(!welcome_tab_needed(false, true));
+    }
+
+    #[test]
+    fn close_all_returns_to_the_configured_start_view() {
+        assert_eq!(
+            close_all_target(StartupMode::Recent),
+            CloseAllTarget::Recent
+        );
+        assert_eq!(
+            close_all_target(StartupMode::Empty),
+            CloseAllTarget::Welcome
+        );
+    }
+
+    #[test]
+    fn recent_view_keys_scroll_the_recent_list() {
+        assert_eq!(
+            recent_key_action(PhysicalKey::Code(KeyCode::ArrowDown), 20.0, 400.0),
+            Some(RecentScrollAction::By(20.0))
+        );
+        assert_eq!(
+            recent_key_action(PhysicalKey::Code(KeyCode::ArrowUp), 20.0, 400.0),
+            Some(RecentScrollAction::By(-20.0))
+        );
+        assert_eq!(
+            recent_key_action(PhysicalKey::Code(KeyCode::PageDown), 20.0, 400.0),
+            Some(RecentScrollAction::By(400.0))
+        );
+        assert_eq!(
+            recent_key_action(PhysicalKey::Code(KeyCode::Home), 20.0, 400.0),
+            Some(RecentScrollAction::Home)
+        );
+        assert_eq!(
+            recent_key_action(PhysicalKey::Code(KeyCode::End), 20.0, 400.0),
+            Some(RecentScrollAction::End)
+        );
+        // A letter key is not a recent-list scroll action.
+        assert_eq!(
+            recent_key_action(PhysicalKey::Code(KeyCode::KeyJ), 20.0, 400.0),
+            None
+        );
+    }
+
+    #[test]
+    fn recent_view_blocks_document_commands_only() {
+        for command in [
+            "search",
+            "copy",
+            "select_all",
+            "next_tab",
+            "prev_tab",
+            "toggle_sidebar",
+            "toggle_outline",
+        ] {
+            assert!(shortcut_blocked_by_recent(command), "{command}");
+        }
+        for command in ["open_file", "open_folder", "new_window", "settings"] {
+            assert!(!shortcut_blocked_by_recent(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn chapter_badge_waits_until_the_heading_is_above_the_viewport() {
+        // Heading occupies 0..30; while any part is visible no pill.
+        assert!(!chapter_above_viewport(Some(0.0), 30.0, 0.0));
+        assert!(!chapter_above_viewport(Some(0.0), 30.0, 29.0));
+        assert!(chapter_above_viewport(Some(0.0), 30.0, 30.0));
+        assert!(chapter_above_viewport(Some(100.0), 20.0, 500.0));
+        // Unknown / non-finite headings never show a pill.
+        assert!(!chapter_above_viewport(None, 30.0, 500.0));
+        assert!(!chapter_above_viewport(Some(f32::NAN), 30.0, 500.0));
+    }
+
+    #[test]
+    fn scroll_motion_duration_is_scale_independent() {
+        // The same logical distance takes the same time at 100% and 200% DPI.
+        let at_1x = scroll_motion_duration_for(1000.0, 1.0);
+        let at_2x = scroll_motion_duration_for(2000.0, 2.0);
+        assert_eq!(at_1x, at_2x);
+        // A tiny logical distance stays at the minimum, a huge one at the cap.
+        assert_eq!(
+            scroll_motion_duration_for(1.0, 2.0),
+            SCROLL_MOTION_MIN_DURATION
+        );
+        assert_eq!(
+            scroll_motion_duration_for(1_000_000.0, 1.0),
+            SCROLL_MOTION_MAX_DURATION
+        );
+    }
+
+    #[test]
+    fn stale_background_results_are_rejected_by_generation() {
+        assert!(generation_is_current(7, 7));
+        assert!(!generation_is_current(7, 6));
     }
 
     #[test]

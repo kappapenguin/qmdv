@@ -6,17 +6,46 @@
     android:layout_height="match_parent"
     android:background="@color/qmdv_surface">
 
-    <LinearLayout
+    <!-- FrameLayout overlays the chrome on top of the page container. The
+         container's top/bottom margins are kept equal to the visible bar
+         heights in `MainActivity.applyContentMargins`, so hiding the bars
+         really lets the document fill the window (no blank strips) and showing
+         them never covers the text. -->
+    <FrameLayout
         android:id="@+id/mainContent"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="@color/qmdv_surface"
-        android:orientation="vertical">
+        android:background="@color/qmdv_surface">
+
+        <!-- The page plus its thin indeterminate loading indicator. The 3dp
+             bar stays GONE until a render takes longer than 120ms, so small
+             documents never flash it. -->
+        <FrameLayout
+            android:id="@+id/webViewContainer"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent">
+
+            <WebView
+                android:id="@+id/webView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+            <ProgressBar
+                android:id="@+id/loadingProgress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="3dp"
+                android:layout_gravity="top"
+                android:indeterminate="true"
+                android:indeterminateTint="?attr/colorPrimary"
+                android:visibility="gone" />
+        </FrameLayout>
 
         <com.google.android.material.appbar.AppBarLayout
             android:id="@+id/appBarLayout"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_gravity="top"
             android:background="@color/qmdv_surface"
             app:elevation="0dp">
 
@@ -37,31 +66,6 @@
                 android:background="@color/qmdv_border" />
         </com.google.android.material.appbar.AppBarLayout>
 
-        <!-- The page plus its thin indeterminate loading indicator. The 3dp
-             bar stays GONE until a render takes longer than 120ms, so small
-             documents never flash it. -->
-        <FrameLayout
-            android:id="@+id/webViewContainer"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1">
-
-            <WebView
-                android:id="@+id/webView"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent" />
-
-            <ProgressBar
-                android:id="@+id/loadingProgress"
-                style="?android:attr/progressBarStyleHorizontal"
-                android:layout_width="match_parent"
-                android:layout_height="3dp"
-                android:layout_gravity="top"
-                android:indeterminate="true"
-                android:indeterminateTint="?attr/colorPrimary"
-                android:visibility="gone" />
-        </FrameLayout>
-
         <!-- Bottom chrome: either the five-button bar or the search field.
              The bottom inset / IME padding is applied to this container in
              `MainActivity.setupInsets`. -->
@@ -69,6 +73,7 @@
             android:id="@+id/bottomChrome"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_gravity="bottom"
             android:background="@color/qmdv_surface">
 
             <View
@@ -265,6 +270,6 @@
                     app:tint="?attr/colorControlNormal" />
             </LinearLayout>
         </FrameLayout>
-    </LinearLayout>
+    </FrameLayout>
 
 </androidx.coordinatorlayout.widget.CoordinatorLayout>

@@ -574,6 +574,22 @@ impl Renderer {
         theme: &Theme,
         target: f32,
     ) -> Option<usize> {
+        self.outline_span_at(doc, width, theme, target)
+            .map(|(index, _, _)| index)
+    }
+
+    /// Index, document top and height of the heading at or above `target`.
+    ///
+    /// One block scan returns the outline row *and* the geometry the floating
+    /// chapter pill needs, so showing the pill does not add a second full-block
+    /// pass per frame.
+    pub fn outline_span_at(
+        &mut self,
+        doc: &Document,
+        width: f32,
+        theme: &Theme,
+        target: f32,
+    ) -> Option<(usize, f32, f32)> {
         self.heights.prepare(doc, width, theme, self.media.as_ref());
         let outline = doc.outline();
         if outline.is_empty() {
@@ -587,7 +603,7 @@ impl Renderer {
             // while `block.id` is a dense id that also counts nested blocks.
             while outline_index < outline.len() && outline[outline_index].block == block_index {
                 if y <= target {
-                    active = Some(outline_index);
+                    active = Some((outline_index, y, self.heights.height(block.id)));
                 }
                 outline_index += 1;
             }
@@ -860,6 +876,43 @@ pub fn fill_area(canvas: &mut CanvasMut<'_>, x: f32, y: f32, w: f32, h: f32, col
     let bounds = Rect::new(0.0, 0.0, canvas.width() as f32, canvas.height() as f32);
     let clip = draw::Clip::from_rect(bounds, canvas);
     draw::fill_rect(canvas, x, y, w, h, color, &clip);
+}
+
+/// Draw a subtle centered hint in the empty document body.
+///
+/// Used when a folder without a README leaves no tab open (and the recent view
+/// is not showing). Returns the drawn text rectangle, or `None` when the area
+/// or text is empty.
+pub fn draw_body_hint(
+    fonts: &mut Fonts,
+    canvas: &mut CanvasMut<'_>,
+    area: Rect,
+    text: &str,
+    theme: &Theme,
+) -> Option<Rect> {
+    let text = text.trim();
+    if text.is_empty() || area.width <= 0.0 || area.height <= 0.0 {
+        return None;
+    }
+    let font_size = (theme.base_font_size * 0.95).max(11.0);
+    let width = crate::ui::estimate_text_width(text, font_size);
+    let x = (area.x + (area.width - width) * 0.5).max(area.x);
+    let height = font_size * 1.3;
+    let y = (area.y + (area.height - height) * 0.5).max(area.y);
+    let clip = Rect::new(x, y, width.min(area.width), height.min(area.height));
+    crate::ui::draw_text(
+        fonts,
+        canvas,
+        crate::ui::UiText {
+            text,
+            x,
+            y,
+            font_size,
+            color: theme.sidebar_text,
+            clip,
+        },
+    );
+    Some(clip)
 }
 
 #[cfg(test)]
@@ -1156,6 +1209,32 @@ mod tests {
             renderer.outline_index_at(&doc, 300.0, &theme, total - 1.0),
             Some(1)
         );
+    }
+
+    #[test]
+    fn outline_span_at_returns_the_same_index_and_heading_geometry() {
+        let theme = Theme::light();
+        let doc = Document::parse("# A\n\nfirst\n\n## B\n\nsecond\n");
+        let mut renderer = Renderer::new();
+        let outline = doc.outline();
+        let heading = outline[0].block;
+        let top = renderer
+            .block_top(&doc, heading, 300.0, &theme)
+            .expect("heading top");
+        let (index, span_top, span_height) = renderer
+            .outline_span_at(&doc, 300.0, &theme, 0.0)
+            .expect("heading span");
+        assert_eq!(index, 0);
+        assert!((span_top - top).abs() < 0.01);
+        assert!(span_height > 0.0);
+        // The geometry-free wrapper reports the same outline index.
+        assert_eq!(
+            renderer.outline_index_at(&doc, 300.0, &theme, 0.0),
+            Some(index)
+        );
+        assert!(renderer
+            .outline_span_at(&doc, 300.0, &theme, -1.0)
+            .is_none());
     }
 
     #[test]
