@@ -2095,8 +2095,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Drop the WebView HTTP/cache + rendered page caches and show a fresh page.
-     * Settings, tabs and the session file are kept.
+     * Drop the WebView HTTP/cache + rendered page caches, the recent-access
+     * history, and show a fresh page. Settings and open tabs are kept.
      */
     private fun clearCaches() {
         webView.clearCache(true)
@@ -2107,6 +2107,10 @@ class MainActivity : AppCompatActivity() {
         displayedTabId = -1L
         displayedHtml = null
         displayedPlaceholder = false
+        // The clear action also resets the user-visible recent history.
+        recentEntries = emptyList()
+        updateRecent()
+        writeSessionAsync()
         tabs.getOrNull(activeIndex)?.let { renderTab(it) }
         Toast.makeText(this, getString(R.string.cache_cleared), Toast.LENGTH_SHORT).show()
     }

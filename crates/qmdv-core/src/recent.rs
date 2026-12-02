@@ -32,6 +32,12 @@ impl RecentHistory {
         &self.entries
     }
 
+    /// Drop every entry (used by the "clear cache" action, which also clears
+    /// the recent-access history).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     /// Record an access to `path`.
     ///
     /// Paths that do not exist are ignored. The path is canonicalized when
@@ -204,6 +210,26 @@ mod tests {
         // Recording the same path again does not change the list.
         assert!(!history.record(&a));
         assert_eq!(history.entries().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_drops_every_entry() {
+        let dir = temp_dir("clear");
+        let a = make_file(&dir, "a.md");
+        let b = make_file(&dir, "b.md");
+        let mut history = RecentHistory::default();
+        history.record(&a);
+        history.record(&b);
+        assert_eq!(history.entries().len(), 2);
+
+        history.clear();
+        assert!(history.entries().is_empty());
+        // Clearing is persistent: saving and loading keeps it empty.
+        let path = dir.join("recent.json");
+        history.save(&path).unwrap();
+        let loaded = RecentHistory::load(&path);
+        assert!(loaded.entries().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

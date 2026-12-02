@@ -5694,9 +5694,15 @@ impl App {
                 let _ = proxy.send_event(UserEvent::WebCacheCleared);
             });
         }
+        // The recent-access history is user-visible state, not a rebuildable
+        // cache, but the clear action is explicitly expected to reset it too.
+        self.recent.clear();
+        if let Some(path) = self.recent_path.as_deref() {
+            let _ = self.recent.save(path);
+        }
         if let Some(state) = self.windows.get_mut(&window_id) {
             state.code_notice = Some((
-                "キャッシュを削除しました".to_owned(),
+                "キャッシュと履歴を削除しました".to_owned(),
                 Instant::now() + Duration::from_millis(CODE_NOTICE_MS),
             ));
         }

@@ -66,8 +66,8 @@
     <string name="display_keep_screen_on">画面スリープを防止</string>
     <string name="display_chapter_badge">現在の章を上部に表示</string>
     <string name="display_hide_bars">スクロールでバーを隠す</string>
-    <string name="display_clear_cache">キャッシュを削除</string>
-    <string name="cache_cleared">キャッシュを削除しました</string>
+    <string name="display_clear_cache">キャッシュと履歴を削除</string>
+    <string name="cache_cleared">キャッシュと履歴を削除しました</string>
 
     <!-- Clipboard / oversized fallback page. -->
     <string name="copy_too_large">コピーするテキストが大きすぎます（%1$d 文字 / 上限 %2$d 文字）</string>

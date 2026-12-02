@@ -785,7 +785,7 @@ pub fn draw_settings_panel(
                 theme.menu_text,
             ),
             SettingsAction::OpenConfig => ("settings.json を開く".to_owned(), theme.menu_text),
-            SettingsAction::ClearCache => ("キャッシュを削除".to_owned(), theme.menu_text),
+            SettingsAction::ClearCache => ("キャッシュと履歴を削除".to_owned(), theme.menu_text),
             SettingsAction::Close => ("閉じる".to_owned(), theme.menu_text),
             _ => continue,
         };
