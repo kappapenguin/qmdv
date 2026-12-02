@@ -226,7 +226,10 @@ Windows 11 / Ryzen 環境での実測例（`--bench-startup`、リリースビ�
 | Mermaid 入り Markdown | 約 51〜58 ms | 約 27 MB |
 | ハイライト/WebView 利用時（親プロセス） | — | 約 35〜40 MB |
 | 1MB の Markdown（AST 描画） | 約 110〜125 ms | 約 37〜43 MB |
-| 1MiB 超の Markdown / 巨大コード（仮想化コードビュー） | 約 75〜140 ms | 約 30〜46 MB（8MB で 46MB） |
+| 2MB の Markdown（チャンク描画） | 約 98〜112 ms | 約 31.5〜31.9 MB |
+| 8MB の Markdown（チャンク描画） | 約 213〜227 ms | 約 44.5〜44.6 MB |
+
+16MiB を超える Markdown と巨大コードファイルは、仮想化コードビュー（約 30〜46 MB）で表示します。
 
 リリースバイナリは約 **10.9 MiB**（Mermaid 12.4.0 と KaTeX 0.19.1 のアセットを含む。`--profile release-dist`）。
 

@@ -6,7 +6,7 @@
 mod bench;
 mod web_engine;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use qmdv_core::chunks::ChunkedMarkdown;
+use qmdv_core::doc::{Block, BlockKind, Document};
 use qmdv_core::links::{classify_link, LinkTarget};
 use qmdv_core::recent::{RecentEntry, RecentHistory};
 use qmdv_core::search::{text_index, SearchState, TextIndex};
@@ -49,9 +51,10 @@ use qmdv_render::tabs::{draw_tab_bar_at, TabBarItem, TabBarLayout, TabBarStyle, 
 use qmdv_render::toolbar::{draw_toolbar, ToolbarAction, ToolbarLayout, ToolbarStyle};
 use qmdv_render::tooltip::{compute as compute_tooltip, draw_tooltip, TooltipStyle};
 use qmdv_render::{
-    fill_area, CodeFrame, DecodeScheduler, DecodedImage, FontDatabase, Fonts, Frame, Highlights,
-    ImageKey, ImageRequest, MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection,
-    SharedImages, Theme, TAB_WIDTH,
+    estimate_block_height, estimate_document_height, fill_area, CodeFrame, DecodeScheduler,
+    DecodedImage, FontDatabase, Fonts, Frame, Highlights, ImageKey, ImageRequest, LayoutKey,
+    MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection, SharedImages, Theme,
+    TAB_WIDTH,
 };
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
@@ -1489,8 +1492,326 @@ impl SearchUi {
     }
 }
 
-/// One open window: its platform surface and all per-window tab state.
-/// Identity of a hoverable UI target (used for tooltips / hover state).
+/// How many parsed sections the chunk view keeps between composite rebuilds.
+const CHUNK_CACHE_SECTIONS: usize = 8;
+
+/// The visible slice of a chunked Markdown document as one temporary AST.
+///
+/// Block ids are renumbered densely for the slice; the renderer's height cache
+/// is cleared whenever the range changes so ids never alias an older slice.
+#[derive(Debug)]
+struct ChunkComposite {
+    /// First section index included.
+    first: usize,
+    /// One past the last section index included.
+    end: usize,
+    /// Whole-document Y where this slice starts.
+    start_y: f32,
+    doc: Document,
+    /// `(section index, number of top-level blocks contributed)` in order.
+    section_blocks: Vec<(usize, usize)>,
+}
+
+/// Per-tab lazy AST + measured heights for chunked Markdown.
+#[derive(Debug, Default)]
+struct ChunkView {
+    /// Content hash and layout metrics these caches were built for.
+    key: Option<(u64, LayoutKey)>,
+    /// Best-known height of every section (whole-document scroll space).
+    heights: Vec<f32>,
+    /// Parsed sections, bounded by [`CHUNK_CACHE_SECTIONS`] (LRU).
+    parsed: HashMap<usize, Document>,
+    order: VecDeque<usize>,
+    composite: Option<ChunkComposite>,
+}
+
+impl ChunkView {
+    fn initial_heights(chunked: &ChunkedMarkdown, theme: &Theme) -> Vec<f32> {
+        let line_height = theme.line_height_for(theme.base_font_size).max(1.0);
+        chunked
+            .sections()
+            .iter()
+            .map(|section| {
+                (section.estimated_lines as f32 * line_height + theme.block_gap).max(line_height)
+            })
+            .collect()
+    }
+
+    /// Drop cached layout for a new width / theme / document, keeping parsed
+    /// section ASTs (they are width independent).
+    fn ensure(&mut self, chunked: &ChunkedMarkdown, content_hash: u64, width: f32, theme: &Theme) {
+        let key = (content_hash, LayoutKey::new(width, theme));
+        let count = chunked.sections().len();
+        let hash_changed = match self.key.as_ref() {
+            Some((hash, _)) => *hash != content_hash,
+            None => true,
+        };
+        if hash_changed {
+            self.parsed.clear();
+            self.order.clear();
+            self.composite = None;
+        }
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            self.heights = Self::initial_heights(chunked, theme);
+            let parsed: Vec<(usize, Document)> = self
+                .parsed
+                .iter()
+                .map(|(index, doc)| (*index, doc.clone()))
+                .collect();
+            for (index, doc) in parsed {
+                if let Some(height) = self.heights.get_mut(index) {
+                    *height = estimate_document_height(&doc, width, theme, None)
+                        .max(theme.line_height_for(theme.base_font_size));
+                }
+            }
+            self.composite = None;
+        } else if self.heights.len() != count {
+            self.heights = Self::initial_heights(chunked, theme);
+            self.composite = None;
+        }
+    }
+
+    fn total(&mut self, chunked: &ChunkedMarkdown, hash: u64, width: f32, theme: &Theme) -> f32 {
+        self.ensure(chunked, hash, width, theme);
+        self.heights.iter().sum()
+    }
+
+    /// Whole-document Y where section `index` starts.
+    fn section_top(&self, index: usize) -> f32 {
+        self.heights.iter().take(index).sum()
+    }
+
+    /// Section containing whole-document Y `y`.
+    fn section_at_y(&self, y: f32) -> usize {
+        let mut top = 0.0;
+        for (index, height) in self.heights.iter().enumerate() {
+            if top + height > y {
+                return index;
+            }
+            top += height;
+        }
+        self.heights.len().saturating_sub(1)
+    }
+
+    fn touch(&mut self, index: usize) {
+        if let Some(position) = self.order.iter().position(|item| *item == index) {
+            self.order.remove(position);
+        }
+        self.order.push_back(index);
+    }
+
+    fn parse_section(
+        &mut self,
+        chunked: &ChunkedMarkdown,
+        index: usize,
+        width: f32,
+        theme: &Theme,
+    ) {
+        if self.parsed.contains_key(&index) {
+            self.touch(index);
+            return;
+        }
+        let Some(section) = chunked.sections().get(index) else {
+            return;
+        };
+        let doc = Document::parse(section.slice(chunked.source()));
+        if let Some(height) = self.heights.get_mut(index) {
+            *height = estimate_document_height(&doc, width, theme, None)
+                .max(theme.line_height_for(theme.base_font_size));
+        }
+        self.parsed.insert(index, doc);
+        self.order.push_back(index);
+        while self.order.len() > CHUNK_CACHE_SECTIONS {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            let in_composite = self
+                .composite
+                .as_ref()
+                .is_some_and(|composite| old >= composite.first && old < composite.end);
+            if !in_composite {
+                self.parsed.remove(&old);
+            }
+        }
+    }
+
+    /// Ensure a composite covering the viewport (± prefetch) exists.
+    ///
+    /// Returns `true` when the slice was (re)built, so the caller must clear
+    /// the renderer's block-id keyed caches before drawing it.
+    fn ensure_composite(
+        &mut self,
+        chunked: &ChunkedMarkdown,
+        scroll_y: f32,
+        viewport_h: f32,
+        width: f32,
+        theme: &Theme,
+    ) -> bool {
+        if self.heights.is_empty() {
+            return false;
+        }
+        let viewport_h = viewport_h.max(1.0);
+        let top = (scroll_y - viewport_h * 0.5).max(0.0);
+        let bottom = scroll_y + viewport_h * 2.0;
+        let desired_first = self.section_at_y(top);
+        let mut desired_end = desired_first + 1;
+        let mut y = self.section_top(desired_first) + self.heights[desired_first];
+        while desired_end < self.heights.len() && y < bottom {
+            y += self.heights[desired_end];
+            desired_end += 1;
+        }
+        if let Some(composite) = self.composite.as_ref() {
+            let start_ok = (composite.start_y - self.section_top(composite.first)).abs() < 0.1;
+            if start_ok && composite.first <= desired_first && composite.end >= desired_end {
+                return false;
+            }
+        }
+
+        for index in desired_first..desired_end {
+            self.parse_section(chunked, index, width, theme);
+        }
+
+        let mut doc = Document::default();
+        let mut section_blocks = Vec::with_capacity(desired_end - desired_first);
+        let mut next_id = 0usize;
+        for index in desired_first..desired_end {
+            let Some(section_doc) = self.parsed.get(&index) else {
+                continue;
+            };
+            let before = doc.blocks.len();
+            for block in &section_doc.blocks {
+                let mut block = block.clone();
+                renumber_block(&mut block, &mut next_id);
+                doc.blocks.push(block);
+            }
+            doc.has_code |= section_doc.has_code;
+            section_blocks.push((index, doc.blocks.len() - before));
+        }
+        doc.block_count = next_id;
+        let start_y = self.section_top(desired_first);
+        self.composite = Some(ChunkComposite {
+            first: desired_first,
+            end: desired_end,
+            start_y,
+            doc,
+            section_blocks,
+        });
+        true
+    }
+
+    /// Replace section height estimates with the heights shaped this frame.
+    fn apply_measured(&mut self, renderer: &Renderer) {
+        let Some(composite) = self.composite.as_ref() else {
+            return;
+        };
+        let block_heights = renderer.top_block_heights(&composite.doc);
+        let mut cursor = 0usize;
+        for (section, count) in &composite.section_blocks {
+            let end = (cursor + count).min(block_heights.len());
+            if end > cursor {
+                let sum: f32 = block_heights[cursor..end].iter().sum();
+                if sum > 0.0 {
+                    if let Some(height) = self.heights.get_mut(*section) {
+                        *height = sum;
+                    }
+                }
+            }
+            cursor += count;
+        }
+    }
+
+    /// Prepare a jump to heading `index` and return its whole-document top.
+    ///
+    /// The destination section and the one above it are parsed first: the
+    /// previous section is likely part of the composite's prefetch and its
+    /// coarse line estimate would otherwise shift the jump by a screen or two.
+    fn prepare_heading(
+        &mut self,
+        chunked: &ChunkedMarkdown,
+        index: usize,
+        width: f32,
+        theme: &Theme,
+    ) -> Option<f32> {
+        let section = chunked.headings().get(index)?.section;
+        self.parse_section(chunked, section, width, theme);
+        if section > 0 {
+            self.parse_section(chunked, section - 1, width, theme);
+        }
+        self.heading_top(chunked, index, width, theme)
+    }
+
+    /// Whole-document top of heading `index`.
+    ///
+    /// Parsed sections use the estimated heights of the top-level blocks before
+    /// the heading's block (the same estimates the renderer lays out with), so
+    /// outline jumps land on the heading instead of a screen or two away. An
+    /// unparsed section falls back to interpolating inside its line span.
+    fn heading_top(
+        &self,
+        chunked: &ChunkedMarkdown,
+        index: usize,
+        width: f32,
+        theme: &Theme,
+    ) -> Option<f32> {
+        let heading = chunked.headings().get(index)?;
+        let section = chunked.sections().get(heading.section)?;
+        let start = self.section_top(heading.section);
+        if let Some(doc) = self.parsed.get(&heading.section) {
+            // Parsed section block line numbers are 1-based *inside the slice*.
+            let line_offset = section.start_line.saturating_sub(1);
+            let mut y = start;
+            for block in &doc.blocks {
+                let first = block.start_line + line_offset;
+                let last = block.end_line + line_offset;
+                if first <= heading.line && heading.line <= last {
+                    return Some(y);
+                }
+                y += estimate_block_height(block, width, theme, None);
+            }
+            return Some(y);
+        }
+        let height = self.heights.get(heading.section).copied().unwrap_or(0.0);
+        let fraction = if section.line_count > 1 {
+            (heading.line.saturating_sub(section.start_line)) as f32
+                / (section.line_count - 1) as f32
+        } else {
+            0.0
+        };
+        Some(start + (height * fraction.clamp(0.0, 1.0)))
+    }
+}
+
+/// Renumber every block id in `block` (including nested containers) densely.
+fn renumber_block(block: &mut Block, next: &mut usize) {
+    block.id = *next;
+    *next += 1;
+    match &mut block.kind {
+        BlockKind::List { items, .. } => {
+            for item in items {
+                for child in &mut item.blocks {
+                    renumber_block(child, next);
+                }
+            }
+        }
+        BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+            for child in blocks {
+                renumber_block(child, next);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Heading position returned by an outline click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutlineTarget {
+    /// Top-level block index of a fully parsed document.
+    Block(usize),
+    /// Heading index of a chunked document.
+    Chunk(usize),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoverKey {
     Toolbar(ToolbarAction),
@@ -1527,6 +1848,8 @@ struct WindowState {
     tabs: TabSet,
     /// Layout caches keyed by stable tab id (removed when a tab closes).
     renderers: HashMap<TabId, Renderer>,
+    /// Lazily parsed section cache for chunked Markdown tabs.
+    chunk_views: HashMap<TabId, ChunkView>,
     /// Prepared syntax highlighting for code tabs (background jobs).
     code_highlights: HashMap<TabId, Arc<HighlightJob>>,
     theme: Theme,
@@ -1687,6 +2010,7 @@ impl WindowState {
             surface,
             tabs,
             renderers,
+            chunk_views: HashMap::new(),
             code_highlights: HashMap::new(),
             theme,
             dark,
@@ -2164,6 +2488,10 @@ impl WindowState {
         let Some(id) = self.tabs.active_id() else {
             return 0.0;
         };
+        if self.tabs.tab(id).is_some_and(|tab| tab.chunked.is_some()) {
+            let height = self.chunk_total_height(id).unwrap_or(0.0);
+            return (height - self.content_size().1).max(0.0);
+        }
         let Some(tab) = self.tabs.tab(id) else {
             return 0.0;
         };
@@ -2181,6 +2509,18 @@ impl WindowState {
             }
         };
         (height - self.content_size().1).max(0.0)
+    }
+
+    /// Total scroll height of a chunked tab (lazily initializing estimates).
+    fn chunk_total_height(&mut self, id: TabId) -> Option<f32> {
+        let width = self.content_size().0;
+        let (chunked, hash) = {
+            let tab = self.tabs.tab(id)?;
+            (tab.chunked.clone()?, tab.content_hash)
+        };
+        let theme = self.theme;
+        let view = self.chunk_views.entry(id).or_default();
+        Some(view.total(&chunked, hash, width, &theme))
     }
 
     fn clamp_scroll(&mut self) {
@@ -2408,7 +2748,10 @@ impl WindowState {
                     .tabs
                     .active()
                     .filter(|tab| tab.kind == TabKind::Markdown)
-                    .map(|tab| tab.document.heading_count())
+                    .map(|tab| match &tab.chunked {
+                        Some(chunked) => chunked.headings().len(),
+                        None => tab.document.heading_count(),
+                    })
                     .unwrap_or(0);
                 rows as f32 * self.sidebar_style.row_height
             }
@@ -2445,17 +2788,50 @@ impl WindowState {
             return Vec::new();
         };
         let width = self.content_size().0;
+        let theme = self.theme;
+        let (chunked, hash) = match self.tabs.tab(id) {
+            Some(tab) if tab.kind == TabKind::Markdown => (tab.chunked.clone(), tab.content_hash),
+            _ => return Vec::new(),
+        };
+        let target =
+            self.tabs.tab(id).map(|tab| tab.scroll_y).unwrap_or(0.0) + SCROLL_MARGIN * self.scale;
+
+        if let Some(chunked) = chunked {
+            if chunked.headings().is_empty() {
+                return Vec::new();
+            }
+            let view = self.chunk_views.entry(id).or_default();
+            view.ensure(&chunked, hash, width, &theme);
+            let mut active = None;
+            let mut rows = Vec::with_capacity(chunked.headings().len());
+            for (index, heading) in chunked.headings().iter().enumerate() {
+                let top = view
+                    .heading_top(&chunked, index, width, &theme)
+                    .unwrap_or(0.0);
+                if top <= target {
+                    active = Some(index);
+                }
+                rows.push(OutlineRow {
+                    text: heading.text.clone(),
+                    depth: heading.level.saturating_sub(1),
+                    active: false,
+                });
+            }
+            if let Some(active) = active {
+                if let Some(row) = rows.get_mut(active) {
+                    row.active = true;
+                }
+            }
+            return rows;
+        }
+
         let Some(tab) = self.tabs.tab(id) else {
             return Vec::new();
         };
-        if tab.kind != TabKind::Markdown {
-            return Vec::new();
-        }
         let outline = tab.document.outline();
         if outline.is_empty() {
             return Vec::new();
         }
-        let target = tab.scroll_y + SCROLL_MARGIN * self.scale;
         let offsets = match self.renderers.get_mut(&id) {
             Some(renderer) => renderer.block_offsets(&tab.document, width, &self.theme),
             None => Vec::new(),
@@ -2480,21 +2856,65 @@ impl WindowState {
             .collect()
     }
 
-    /// Top-level block of the outline row at window-space `y`.
-    fn outline_block_at(&self, y: f32) -> Option<usize> {
+    /// Outline target at window-space `y` (block or chunk heading index).
+    fn outline_target_at(&self, y: f32) -> Option<OutlineTarget> {
         let tab = self.tabs.active()?;
         if tab.kind != TabKind::Markdown {
             return None;
         }
-        let outline = tab.document.outline();
+        let (count, chunked) = match &tab.chunked {
+            Some(chunked) => (chunked.headings().len(), true),
+            None => (tab.document.outline().len(), false),
+        };
         let index = outline_row_at(
             y,
             self.sidebar_content_rect().y,
             self.tree_scroll,
             self.sidebar_style.row_height,
-            outline.len(),
+            count,
         )?;
-        outline.get(index).map(|item| item.block)
+        if chunked {
+            Some(OutlineTarget::Chunk(index))
+        } else {
+            tab.document
+                .outline()
+                .get(index)
+                .map(|item| OutlineTarget::Block(item.block))
+        }
+    }
+
+    /// Jump to an outline row (parsed document block or chunked heading).
+    fn scroll_to_outline(&mut self, target: OutlineTarget) {
+        match target {
+            OutlineTarget::Block(index) => self.scroll_to_block(index),
+            OutlineTarget::Chunk(index) => self.scroll_to_chunk_heading(index),
+        }
+    }
+
+    /// Scroll to a heading of the active chunked tab.
+    fn scroll_to_chunk_heading(&mut self, index: usize) {
+        let Some(id) = self.tabs.active_id() else {
+            return;
+        };
+        let width = self.content_size().0;
+        let theme = self.theme;
+        let (chunked, hash) = match self.tabs.tab(id) {
+            Some(tab) => match &tab.chunked {
+                Some(chunked) => (chunked.clone(), tab.content_hash),
+                None => return,
+            },
+            None => return,
+        };
+        let view = self.chunk_views.entry(id).or_default();
+        view.ensure(&chunked, hash, width, &theme);
+        let Some(top) = view.prepare_heading(&chunked, index, width, &theme) else {
+            return;
+        };
+        self.clear_selection();
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.scroll_y = (top - SCROLL_MARGIN * self.scale).max(0.0);
+        }
+        self.clamp_scroll();
     }
 
     /// Scroll so that the top-level block `index` is visible near the top.
@@ -2524,6 +2944,18 @@ impl WindowState {
         let Some(tab) = self.tabs.active() else {
             return;
         };
+        if let Some(chunked) = tab.chunked.clone() {
+            if !fragment.starts_with("fn-") {
+                if let Some(index) = chunked
+                    .headings()
+                    .iter()
+                    .position(|heading| heading.matches(fragment))
+                {
+                    self.scroll_to_chunk_heading(index);
+                }
+            }
+            return;
+        }
         let target = if let Some(number) = fragment.strip_prefix("fn-") {
             number
                 .parse::<usize>()
@@ -2549,6 +2981,28 @@ impl WindowState {
         self.renderers.get(&id)?.details_at(x, y)
     }
 
+    /// Source text of the Markdown code block whose stable id is `block`.
+    ///
+    /// Chunked documents look the id up in the currently rendered slice; full
+    /// documents use the parsed AST directly.
+    fn code_block_text(&self, block: usize) -> Option<String> {
+        let id = self.tabs.active_id()?;
+        if let Some(composite) = self
+            .chunk_views
+            .get(&id)
+            .and_then(|view| view.composite.as_ref())
+        {
+            if let Some(text) = composite.doc.code_block_text(block) {
+                return Some(text.to_owned());
+            }
+        }
+        self.tabs
+            .active()?
+            .document
+            .code_block_text(block)
+            .map(str::to_owned)
+    }
+
     /// Markdown code-block copy target under a window-space point (block id).
     fn code_copy_at(&self, x: f32, y: f32) -> Option<usize> {
         let id = self.tabs.active_id()?;
@@ -2563,6 +3017,12 @@ impl WindowState {
         let Some(tab) = self.tabs.tab_mut(id) else {
             return false;
         };
+        if tab.chunked.is_some() {
+            // `<details>` blocks in a chunked document live in the temporary
+            // visible-section AST; keep the read-only behaviour rather than
+            // rebuilding and losing the open state on scroll.
+            return false;
+        }
         if tab.document.toggle_details(block_id).is_none() {
             return false;
         }
@@ -2683,6 +3143,9 @@ impl WindowState {
         let Some(id) = self.tabs.active_id() else {
             return 0.0;
         };
+        if self.tabs.tab(id).is_some_and(|tab| tab.chunked.is_some()) {
+            return self.chunk_total_height(id).unwrap_or(0.0);
+        }
         let Some(tab) = self.tabs.tab(id) else {
             return 0.0;
         };
@@ -2883,6 +3346,14 @@ impl WindowState {
     /// line text so the code viewer is searchable too.
     fn search_index(&self) -> Option<TextIndex> {
         let tab = self.tabs.active()?;
+        if let Some(chunked) = &tab.chunked {
+            // Reuse the Arc; giant CJK documents skip the folded copy (which
+            // can be several times the source) and match case-sensitively.
+            if chunked.len() > 1024 * 1024 && !chunked.source().is_ascii() {
+                return Some(TextIndex::from_shared_plain(chunked.shared_source()));
+            }
+            return Some(TextIndex::from_shared(chunked.shared_source()));
+        }
         match tab.kind {
             TabKind::Code => tab
                 .code
@@ -2903,11 +3374,11 @@ impl WindowState {
         if self.search.index.is_some() {
             return;
         }
-        let is_code = self
+        let needs_source_index = self
             .tabs
             .active()
-            .is_some_and(|tab| tab.kind == TabKind::Code);
-        if is_code {
+            .is_some_and(|tab| tab.kind == TabKind::Code || tab.chunked.is_some());
+        if needs_source_index {
             let index = self.search_index();
             self.search.refresh_index(index);
         } else {
@@ -2985,6 +3456,41 @@ impl WindowState {
         let Some(tab_id) = self.tabs.active_id() else {
             return;
         };
+        if let Some(chunked) = self.tabs.tab(tab_id).and_then(|tab| tab.chunked.clone()) {
+            let Some(section_index) = chunked.section_at_byte(range.start) else {
+                return;
+            };
+            let width = self.content_size().0;
+            let theme = self.theme;
+            let hash = self
+                .tabs
+                .tab(tab_id)
+                .map(|tab| tab.content_hash)
+                .unwrap_or(0);
+            let view = self.chunk_views.entry(tab_id).or_default();
+            view.ensure(&chunked, hash, width, &theme);
+            let Some(section) = chunked.sections().get(section_index) else {
+                return;
+            };
+            // Use the parsed block height when the target section has not been
+            // displayed yet (the coarse line estimate is inaccurate enough to
+            // land a screen or two away in long sections).
+            view.parse_section(&chunked, section_index, width, &theme);
+            if section_index > 0 {
+                view.parse_section(&chunked, section_index - 1, width, &theme);
+            }
+            let bytes = section.byte_range.len().max(1) as f32;
+            let fraction = (range.start.saturating_sub(section.byte_range.start) as f32 / bytes)
+                .clamp(0.0, 1.0);
+            let height = view.heights.get(section_index).copied().unwrap_or(0.0);
+            let top = view.section_top(section_index) + height * fraction;
+            self.clear_selection();
+            if let Some(tab) = self.tabs.active_mut() {
+                tab.scroll_y = (top - SCROLL_MARGIN * self.scale).max(0.0);
+            }
+            self.clamp_scroll();
+            return;
+        }
         let is_code = self
             .tabs
             .tab(tab_id)
@@ -3258,13 +3764,17 @@ impl WindowState {
     fn copy_selection(&self) -> Option<String> {
         let tab = self.tabs.active()?;
         let text = if self.whole_document_selected {
-            match tab.kind {
-                TabKind::Code => tab
-                    .code
-                    .as_ref()
-                    .map(|code| code.text().to_owned())
-                    .unwrap_or_default(),
-                _ => text_index(&tab.document).text,
+            if let Some(chunked) = &tab.chunked {
+                chunked.source().to_owned()
+            } else {
+                match tab.kind {
+                    TabKind::Code => tab
+                        .code
+                        .as_ref()
+                        .map(|code| code.text().to_owned())
+                        .unwrap_or_default(),
+                    _ => text_index(&tab.document).text.to_string(),
+                }
             }
         } else {
             let selection = self
@@ -3290,6 +3800,14 @@ impl WindowState {
         let id = self.tabs.active_id()?;
         let tab = self.tabs.tab(id)?;
         let renderer = self.renderers.get_mut(&id)?;
+        if tab.chunked.is_some() {
+            // Chunked documents only have the visible sections in memory;
+            // resolve against the current snapshot (whole-document copy uses
+            // the source directly via `copy_selection`).
+            let selection = renderer.selection_at_document(anchor, focus)?;
+            let text = renderer.selection_text(&selection);
+            return (!text.is_empty()).then_some(text);
+        }
         let full = match tab.kind {
             TabKind::Code => tab.code.as_ref().and_then(|source| {
                 renderer
@@ -3416,8 +3934,19 @@ impl WindowState {
         // Borrow the already folded query from the search state; no per-frame
         // query lowering or whole-document search.
         let query = self.search.open.then(|| self.search.state.query_ref());
-        let current_match = self.search.open.then(|| self.search.current_highlight());
-        let current_match = current_match.flatten();
+        let chunked_active = active
+            .and_then(|id| self.tabs.tab(id))
+            .is_some_and(|tab| tab.chunked.is_some());
+        let current_match = if chunked_active {
+            // Chunked search matches live in source offsets, not the visible
+            // chunk's block ids; plain query highlighting still applies.
+            None
+        } else {
+            self.search
+                .open
+                .then(|| self.search.current_highlight())
+                .flatten()
+        };
         let sidebar_rect = self.sidebar_rect();
         let splitter_rect = self.splitter_rect();
         let search_rect = self.search_rect();
@@ -3555,6 +4084,42 @@ impl WindowState {
                                 Some(content_rect),
                                 &highlights,
                             );
+                        }
+                    } else if let Some(chunked) = tab.chunked.clone() {
+                        let theme = self.theme;
+                        let view = self.chunk_views.entry(id).or_default();
+                        let rebuilt =
+                            view.ensure_composite(&chunked, scroll_y, content_h, content_w, &theme);
+                        if rebuilt {
+                            // Block ids are dense per slice; never let the
+                            // renderer carry measurements from the old range.
+                            renderer.clear_layout();
+                        }
+                        if let Some(composite) = view.composite.as_ref() {
+                            let local_scroll = (scroll_y - composite.start_y).max(0.0);
+                            renderer.render_in_marked_offset(
+                                fonts,
+                                Frame {
+                                    doc: &composite.doc,
+                                    scroll_y: local_scroll,
+                                    width: content_w,
+                                    height: content_h,
+                                    pixmap,
+                                    theme: &theme,
+                                },
+                                (content_rect.x, content_rect.y),
+                                Some(content_rect),
+                                &highlights,
+                                composite.start_y,
+                            );
+                            view.apply_measured(renderer);
+                        } else {
+                            pixmap.fill(tiny_skia::Color::from_rgba8(
+                                theme.background.r,
+                                theme.background.g,
+                                theme.background.b,
+                                theme.background.a,
+                            ));
                         }
                     } else {
                         renderer.render_in_marked(
@@ -4994,6 +5559,7 @@ impl App {
                 state.context_menu = None;
                 let result = state.tabs.close(tab_id);
                 state.renderers.remove(&tab_id);
+                state.chunk_views.remove(&tab_id);
                 state.code_highlights.remove(&tab_id);
                 if result.closed && !result.empty {
                     // Closing a background tab must not reset the active tab's
@@ -5850,8 +6416,8 @@ impl App {
                         state.request_redraw();
                     }
                     SidebarMode::Outline => {
-                        if let Some(block) = state.outline_block_at(y) {
-                            state.scroll_to_block(block);
+                        if let Some(target) = state.outline_target_at(y) {
+                            state.scroll_to_outline(target);
                             state.request_redraw();
                         }
                     }
@@ -6921,9 +7487,7 @@ impl ApplicationHandler<UserEvent> for App {
                         let text = self
                             .windows
                             .get(&id)
-                            .and_then(|state| state.tabs.active())
-                            .and_then(|tab| tab.document.code_block_text(block))
-                            .map(str::to_owned);
+                            .and_then(|state| state.code_block_text(block));
                         if let Some(text) = text {
                             if self.set_clipboard_text(text) {
                                 if let Some(state) = self.windows.get_mut(&id) {
@@ -7490,6 +8054,151 @@ mod tests {
         // The viewport may grow because the search bar scales with the zoom.
         assert!((zoom_anchor(100.0, 200.0, 1000.0, 250.0, 2000.0) - 275.0).abs() < 0.01);
         assert_eq!(zoom_anchor(0.0, 200.0, 0.0, 200.0, 0.0), 0.0);
+    }
+
+    // --- P2-2: chunked Markdown rendering ------------------------------
+
+    fn synthetic_markdown(target: usize) -> String {
+        let mut source = String::with_capacity(target + 512);
+        let mut index = 0usize;
+        while source.len() < target {
+            source.push_str(&format!(
+                "# Section {index}\n\nparagraph alpha {index} {} more words here.\n\n\
+                 - item one\n- item two\n\n\
+                 | column a | column b |\n| --- | --- |\n| {index} | value |\n\n\
+                 ```rust\nfn f{index}() {{}}\n```\n\n",
+                "lorem ipsum dolor sit amet consectetur ".repeat(4)
+            ));
+            index += 1;
+        }
+        source
+    }
+
+    fn test_fonts() -> Option<Fonts> {
+        let mut fonts = Fonts::new();
+        fonts.load_system_fonts();
+        (!fonts.db().is_empty()).then_some(fonts)
+    }
+
+    #[test]
+    fn chunk_view_parses_only_the_visible_sections() {
+        let source = synthetic_markdown(600 * 1024);
+        let chunked = ChunkedMarkdown::build(Arc::from(source));
+        assert!(chunked.sections().len() > 8);
+        let theme = Theme::light();
+        let mut view = ChunkView::default();
+        let total = view.total(&chunked, 1, 800.0, &theme);
+        assert!(total > 800.0);
+
+        assert!(view.ensure_composite(&chunked, 0.0, 800.0, 800.0, &theme));
+        let composite = view.composite.as_ref().expect("composite");
+        assert_eq!(composite.first, 0);
+        assert!(
+            composite.end < chunked.sections().len(),
+            "only the first screens should be parsed"
+        );
+        assert!(!composite.doc.blocks.is_empty());
+        assert!(composite
+            .doc
+            .blocks
+            .iter()
+            .all(|block| block.id < composite.doc.block_count));
+        assert!(view.parsed.len() < chunked.sections().len());
+
+        // A small scroll keeps the same composite (no unnecessary reparse).
+        assert!(!view.ensure_composite(&chunked, 10.0, 800.0, 800.0, &theme));
+
+        // A jump near the end builds a later slice and shifts the origin.
+        let total = view.total(&chunked, 1, 800.0, &theme);
+        assert!(view.ensure_composite(&chunked, (total - 800.0).max(0.0), 800.0, 800.0, &theme));
+        let composite = view.composite.as_ref().expect("composite");
+        assert!(composite.first > 0);
+        assert!(composite.start_y > 0.0);
+    }
+
+    #[test]
+    fn chunked_first_screen_lays_out_visible_blocks() {
+        let Some(mut fonts) = test_fonts() else {
+            return;
+        };
+        let source = synthetic_markdown(600 * 1024);
+        let chunked = ChunkedMarkdown::build(Arc::from(source));
+        let theme = Theme::light();
+        let mut view = ChunkView::default();
+        view.total(&chunked, 1, 800.0, &theme);
+        assert!(view.ensure_composite(&chunked, 0.0, 800.0, 800.0, &theme));
+        let composite = view.composite.as_ref().expect("composite");
+        let lines =
+            qmdv_render::layout_lines(&mut fonts, &composite.doc, 0.0..800.0, 800.0, &theme);
+        assert!(!lines.is_empty(), "the first screen must draw text");
+        let text: String = lines
+            .iter()
+            .flat_map(|line| line.fragments.iter())
+            .map(|fragment| fragment.text.as_str())
+            .collect();
+        assert!(
+            text.contains("Section 0"),
+            "missing first heading: {text:?}"
+        );
+        assert!(text.contains("paragraph alpha 0"));
+    }
+
+    #[test]
+    fn chunked_scrolling_across_sections_renders_later_headings() {
+        let Some(mut fonts) = test_fonts() else {
+            return;
+        };
+        let source = synthetic_markdown(600 * 1024);
+        let chunked = ChunkedMarkdown::build(Arc::from(source));
+        let theme = Theme::light();
+        let mut view = ChunkView::default();
+        view.total(&chunked, 1, 800.0, &theme);
+
+        // Pick a heading well past the first screen.
+        let target = chunked
+            .headings()
+            .iter()
+            .position(|heading| heading.section >= 10)
+            .expect("tenth section heading");
+        let heading = chunked.headings()[target].clone();
+        let top = view
+            .prepare_heading(&chunked, target, 800.0, &theme)
+            .expect("heading top");
+        assert!(top > 800.0);
+
+        // The app scrolls with a small top margin; the composite may then start
+        // at the heading's own section.
+        let scroll = (top - 24.0).max(0.0);
+        assert!(view.ensure_composite(&chunked, scroll, 800.0, 800.0, &theme));
+        let composite = view.composite.as_ref().expect("composite");
+        assert!(composite.first > 0);
+        assert!(composite.first <= heading.section && heading.section < composite.end);
+        let local = scroll - composite.start_y;
+        let lines = qmdv_render::layout_lines(
+            &mut fonts,
+            &composite.doc,
+            local..(local + 800.0),
+            800.0,
+            &theme,
+        );
+        let text: String = lines
+            .iter()
+            .flat_map(|line| line.fragments.iter())
+            .map(|fragment| fragment.text.as_str())
+            .collect();
+        assert!(
+            text.contains(&heading.text),
+            "heading {:?} was not laid out after scrolling: {text:?}",
+            heading.text
+        );
+    }
+
+    #[test]
+    fn chunked_search_index_shares_the_source_allocation() {
+        let chunked = ChunkedMarkdown::build(Arc::from("alpha alpha\n"));
+        let index = TextIndex::from_shared(chunked.shared_source());
+        assert_eq!(index.text.as_ptr(), chunked.source().as_ptr());
+        assert_eq!(index.text.len(), chunked.len());
     }
 
     #[cfg(windows)]

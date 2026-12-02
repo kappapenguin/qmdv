@@ -696,6 +696,22 @@ fn estimate_all(
     estimates
 }
 
+/// Total estimated height of the document at the given viewport width
+/// (cheap, no shaping). Used by the chunked Markdown view to size sections
+/// before they are displayed.
+pub fn estimate_document_height(
+    doc: &Document,
+    width: f32,
+    theme: &Theme,
+    media: Option<&MediaContext>,
+) -> f32 {
+    let estimates = estimate_all(doc, content_width(width, theme), theme, media);
+    doc.blocks
+        .iter()
+        .map(|block| estimates.get(block.id).copied().unwrap_or(0.0))
+        .sum()
+}
+
 fn content_width(width: f32, theme: &Theme) -> f32 {
     (width - theme.margin * 2.0).max(1.0)
 }
@@ -2920,7 +2936,7 @@ fn layout_blocks(ctx: &mut Ctx, blocks: &[Block], area: Area, out: &mut Vec<Line
 }
 
 /// Estimate a block's height without shaping (includes the block gap).
-fn estimate_block_height(
+pub fn estimate_block_height(
     block: &Block,
     width: f32,
     theme: &Theme,

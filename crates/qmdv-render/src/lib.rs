@@ -38,9 +38,9 @@ pub use crate::image_cache::{
     DecodedImage, ImageCache, ImageKey, MathKey, MediaKey, MermaidKey, DEFAULT_IMAGE_CACHE_BYTES,
 };
 pub use crate::layout::{
-    content_height, layout_lines, table_column_widths, CodeBlockStyles, CodeCopy, Decoration,
-    Fragment, Glyph, HeightCache, ImagePlacement, ImageState, LayoutKey, LeftBar, Line, Marker,
-    MathPlacement, TextStyle,
+    content_height, estimate_block_height, estimate_document_height, layout_lines,
+    table_column_widths, CodeBlockStyles, CodeCopy, Decoration, Fragment, Glyph, HeightCache,
+    ImagePlacement, ImageState, LayoutKey, LeftBar, Line, Marker, MathPlacement, TextStyle,
 };
 pub use crate::math::{
     check_katex_raster, decode_base64, decode_katex_png, layout_math_box, render_math,
@@ -120,6 +120,12 @@ pub struct LayoutSnapshot {
     /// For code views, device X of the gutter's right edge. Points left of it
     /// are line numbers and cannot start a selection.
     pub gutter_right: Option<f32>,
+    /// Global Y offset of the laid-out slice for chunked Markdown.
+    ///
+    /// The lines themselves live in the visible chunk's local coordinates; the
+    /// hit-testing helpers add this offset so selections stay in whole-document
+    /// space. `0.0` for normal documents and code tabs.
+    pub doc_offset: f32,
 }
 
 /// A stateful renderer that caches measured block heights across frames so
@@ -324,11 +330,20 @@ impl Renderer {
     /// resolved again after the visible line range changes.
     pub fn document_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         let snapshot = self.snapshot.as_ref()?;
-        self.document_point_at_scroll(x, y, snapshot.scroll_y)
+        if snapshot.gutter_right.is_some_and(|right| x < right) {
+            return None;
+        }
+        Some((
+            x - snapshot.origin.0,
+            y - snapshot.origin.1 + snapshot.scroll_y + snapshot.doc_offset,
+        ))
     }
 
     /// Like [`Renderer::document_point`] but for a scroll offset that has just
     /// been applied (before the next frame re-lays out the document).
+    ///
+    /// `scroll_y` is in whole-document coordinates, so the chunk offset cancels
+    /// out: `(local scroll - offset) + offset`.
     pub fn document_point_at_scroll(&self, x: f32, y: f32, scroll_y: f32) -> Option<(f32, f32)> {
         let snapshot = self.snapshot.as_ref()?;
         if snapshot.gutter_right.is_some_and(|right| x < right) {
@@ -341,10 +356,15 @@ impl Renderer {
     /// gutter to the start of the code text (drag selections keep updating).
     pub fn document_point_clamped(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         let snapshot = self.snapshot.as_ref()?;
-        self.document_point_clamped_at_scroll(x, y, snapshot.scroll_y)
+        let x = snapshot.gutter_right.map_or(x, |right| x.max(right));
+        Some((
+            x - snapshot.origin.0,
+            y - snapshot.origin.1 + snapshot.scroll_y + snapshot.doc_offset,
+        ))
     }
 
-    /// Clamped document point for a scroll offset just applied.
+    /// Clamped document point for a scroll offset just applied (whole-document
+    /// coordinates).
     pub fn document_point_clamped_at_scroll(
         &self,
         x: f32,
@@ -359,7 +379,7 @@ impl Renderer {
     /// Caret position at document-space `(x, y)` in the current snapshot.
     pub fn position_at_document(&self, x: f32, y: f32) -> Option<TextPos> {
         let snapshot = self.snapshot.as_ref()?;
-        selection::hit_test(&snapshot.lines, x, y)
+        selection::hit_test(&snapshot.lines, x, y - snapshot.doc_offset)
     }
 
     /// Resolve a document-space selection against the current snapshot.
@@ -369,7 +389,11 @@ impl Renderer {
         focus: (f32, f32),
     ) -> Option<Selection> {
         let snapshot = self.snapshot.as_ref()?;
-        selection::resolve_doc_selection(&snapshot.lines, anchor, focus)
+        selection::resolve_doc_selection(
+            &snapshot.lines,
+            (anchor.0, anchor.1 - snapshot.doc_offset),
+            (focus.0, focus.1 - snapshot.doc_offset),
+        )
     }
 
     /// Extract a document-space selection across the whole Markdown document.
@@ -439,20 +463,20 @@ impl Renderer {
     /// Document-space caret point of a snapshot-local [`TextPos`].
     pub fn caret_point_at(&self, pos: TextPos) -> Option<(f32, f32)> {
         let snapshot = self.snapshot.as_ref()?;
-        selection::caret_point(&snapshot.lines, pos)
+        selection::caret_point(&snapshot.lines, pos).map(|(x, y)| (x, y + snapshot.doc_offset))
     }
 
     /// Word under a document-space point (double-click selection).
     pub fn word_at_document(&self, x: f32, y: f32) -> Option<(TextPos, TextPos)> {
         let snapshot = self.snapshot.as_ref()?;
-        let pos = selection::hit_test(&snapshot.lines, x, y)?;
+        let pos = selection::hit_test(&snapshot.lines, x, y - snapshot.doc_offset)?;
         selection::word_at(&snapshot.lines, pos)
     }
 
     /// Whole visual line under a document-space point (triple-click selection).
     pub fn line_range_at_document(&self, x: f32, y: f32) -> Option<(TextPos, TextPos)> {
         let snapshot = self.snapshot.as_ref()?;
-        let pos = selection::hit_test(&snapshot.lines, x, y)?;
+        let pos = selection::hit_test(&snapshot.lines, x, y - snapshot.doc_offset)?;
         selection::line_range(&snapshot.lines, pos.line)
     }
 
@@ -563,6 +587,25 @@ impl Renderer {
         clip: Option<Rect>,
         highlights: &Highlights<'_>,
     ) -> f32 {
+        self.render_in_marked_offset(fonts, frame, origin, clip, highlights, 0.0)
+    }
+
+    /// Like [`Renderer::render_in_marked`], for the visible slice of a chunked
+    /// Markdown document.
+    ///
+    /// `frame.scroll_y` is the offset inside the displayed chunk while
+    /// `doc_offset` is the chunk's start in whole-document coordinates. Drawing
+    /// uses the local range; hit testing and selection mapping add `doc_offset`
+    /// so the app can keep storing document-space selections.
+    pub fn render_in_marked_offset(
+        &mut self,
+        fonts: &mut Fonts,
+        frame: Frame<'_>,
+        origin: (f32, f32),
+        clip: Option<Rect>,
+        highlights: &Highlights<'_>,
+        doc_offset: f32,
+    ) -> f32 {
         let Frame {
             doc,
             scroll_y,
@@ -602,10 +645,22 @@ impl Renderer {
             origin,
             scroll_y,
             gutter_right: None,
+            doc_offset,
         });
         self.heights
             .total_height(doc, width, theme, self.media.as_ref())
             .max(output.total)
+    }
+
+    /// Best-known heights of the top-level blocks in `doc`.
+    ///
+    /// After a render pass the visible blocks carry measured heights; the
+    /// chunk view uses this to replace its scroll-height estimates.
+    pub fn top_block_heights(&self, doc: &Document) -> Vec<f32> {
+        doc.blocks
+            .iter()
+            .map(|block| self.heights.height(block.id))
+            .collect()
     }
 
     /// Lay out and draw a code file.
@@ -689,6 +744,7 @@ impl Renderer {
             ),
             scroll_y,
             gutter_right: Some(origin.0 + output.gutter_width),
+            doc_offset: 0.0,
         });
 
         CodeRenderResult {
@@ -1626,6 +1682,43 @@ mod tests {
             },
         );
         assert_eq!(renderer.selection_text(&selection), "world");
+    }
+
+    #[test]
+    fn chunk_offset_maps_snapshot_points_to_whole_document_space() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        let theme = Theme::light();
+        let doc = Document::parse("# chunk head\n\nbody text\n");
+        let mut renderer = Renderer::new();
+        let mut pixmap = Pixmap::new(400, 200).expect("pixmap");
+        renderer.render_in_marked_offset(
+            &mut fonts,
+            Frame {
+                doc: &doc,
+                scroll_y: 0.0,
+                width: 400.0,
+                height: 200.0,
+                pixmap: &mut pixmap,
+                theme: &theme,
+            },
+            (0.0, 100.0),
+            None,
+            &Highlights::default(),
+            5_000.0,
+        );
+        // A point at the top of the body maps to 5,000 (not 0) in document
+        // space, while the drawn lines still start at the origin.
+        let point = renderer
+            .document_point(10.0, 100.0)
+            .expect("document point");
+        assert!((point.1 - 5_000.0).abs() < 0.01, "got {}", point.1);
+        // Resolving the same document-space point finds the first line again.
+        let pos = renderer
+            .position_at_document(point.0, point.1 + 2.0)
+            .expect("hit position");
+        assert_eq!(pos.line, 0);
     }
 
     #[test]

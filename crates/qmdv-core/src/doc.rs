@@ -2007,7 +2007,7 @@ fn alert_kind(kind: Option<BlockQuoteKind>) -> AlertKind {
 }
 
 /// GitHub-style heading anchor slug.
-fn slugify(text: &str) -> String {
+pub(crate) fn slugify(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_alphanumeric() || ch == '-' || ch == '_' {

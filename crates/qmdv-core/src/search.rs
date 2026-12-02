@@ -12,6 +12,7 @@
 //! mapping. Per-fragment highlighting therefore never folds a whole document.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::doc::{Block, BlockKind, Document, Inline};
 
@@ -65,12 +66,16 @@ impl SearchQuery {
 /// each top-level block (parallel to `Document::blocks`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextIndex {
-    pub text: String,
+    /// Searchable text. Shared with the tab's source for chunked Markdown so
+    /// opening search never copies an 8 MiB document.
+    pub text: Arc<str>,
     /// Byte span of every top-level block inside [`TextIndex::text`].
     pub block_spans: Vec<Range<usize>>,
     /// True when [`TextIndex::text`] is pure ASCII (case-insensitive matching
     /// happens in place, with no folded copy or offset table).
     ascii: bool,
+    /// Match byte-for-byte without a folded copy (very large shared sources).
+    plain: bool,
     /// Folded copy, present only when it differs from [`TextIndex::text`].
     folded: Option<String>,
     /// Source byte offset for every byte of the folded text. Present only when
@@ -82,14 +87,44 @@ impl TextIndex {
     /// Build an index from plain text (no block spans). Useful for tests and
     /// for callers that only need search over a string.
     pub fn from_text(text: &str) -> Self {
+        Self::from_shared(Arc::from(text))
+    }
+
+    /// Build an index that reuses an existing shared source string.
+    ///
+    /// Chunked Markdown passes its `Arc<str>` here, so the search index holds
+    /// the same allocation instead of duplicating a multi-megabyte document.
+    pub fn from_shared(text: Arc<str>) -> Self {
         let mut index = TextIndex {
-            text: text.to_owned(),
+            text,
             ..TextIndex::default()
         };
-        if !text.is_empty() {
-            index.block_spans.push(0..text.len());
+        if !index.text.is_empty() {
+            index.block_spans.push(0..index.text.len());
         }
         index.rebuild_fold();
+        index
+    }
+
+    /// Like [`TextIndex::from_shared`], but never allocates a folded copy or
+    /// offset table.
+    ///
+    /// Used for multi-megabyte chunked sources: the folded copy can cost more
+    /// than the source itself for CJK text. Matching is case-sensitive then
+    /// (ASCII sources keep the usual case-insensitive path).
+    pub fn from_shared_plain(text: Arc<str>) -> Self {
+        let mut index = TextIndex {
+            text,
+            plain: true,
+            ..TextIndex::default()
+        };
+        index.ascii = index.text.is_ascii();
+        // ASCII text already matches in place (case-insensitively); `plain` is
+        // only the low-memory fallback for non-ASCII sources.
+        index.plain = !index.ascii;
+        if !index.text.is_empty() {
+            index.block_spans.push(0..index.text.len());
+        }
         index
     }
 
@@ -122,6 +157,17 @@ impl TextIndex {
         let needle = query.folded();
         if needle.is_empty() {
             return Vec::new();
+        }
+        if self.plain {
+            let raw = query.as_str();
+            if raw.is_empty() {
+                return Vec::new();
+            }
+            return self
+                .text
+                .match_indices(raw)
+                .map(|(start, found)| start..start + found.len())
+                .collect();
         }
         if self.ascii {
             if !needle.is_ascii() {
@@ -163,14 +209,16 @@ impl TextIndex {
 /// `cell | cell` rows. A trailing newline separates top-level blocks.
 pub fn text_index(doc: &Document) -> TextIndex {
     let mut index = TextIndex::default();
+    let mut text = String::new();
     for block in &doc.blocks {
-        let start = index.text.len();
-        append_block_text(block, &mut index.text);
-        if !index.text.ends_with('\n') {
-            index.text.push('\n');
+        let start = text.len();
+        append_block_text(block, &mut text);
+        if !text.ends_with('\n') {
+            text.push('\n');
         }
-        index.block_spans.push(start..index.text.len());
+        index.block_spans.push(start..text.len());
     }
+    index.text = Arc::from(text);
     index.rebuild_fold();
     index
 }
@@ -487,6 +535,22 @@ mod tests {
 
     fn index_of(text: &str) -> TextIndex {
         TextIndex::from_text(text)
+    }
+
+    #[test]
+    fn plain_shared_index_matches_without_folding() {
+        let source: Arc<str> = Arc::from("日本語 alpha テスト");
+        let index = TextIndex::from_shared_plain(source.clone());
+        assert_eq!(index.text.as_ptr(), source.as_ptr());
+        assert_eq!(index.retained_fold_bytes(), 0);
+        let query = SearchQuery::new("日本語");
+        assert_eq!(index.find_matches(&query), vec![0..9]);
+        let ascii = TextIndex::from_shared_plain(Arc::from("Alpha alpha"));
+        assert!(ascii.ascii);
+        assert_eq!(
+            ascii.find_matches(&SearchQuery::new("alpha")),
+            vec![0..5, 6..11]
+        );
     }
 
     #[test]

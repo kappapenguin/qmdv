@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::chunks::{ChunkedMarkdown, FULL_PARSE_BYTES, MAX_MARKDOWN_BYTES};
 use crate::doc::Document;
 use crate::lines::LineSource;
 
@@ -38,6 +39,11 @@ pub struct Tab {
     pub title: String,
     pub kind: TabKind,
     pub document: Document,
+    /// Chunked source for Markdown files above [`FULL_PARSE_BYTES`].
+    ///
+    /// When set, [`Tab::document`] is empty and sections are parsed lazily by
+    /// the app as they scroll into view.
+    pub chunked: Option<Arc<ChunkedMarkdown>>,
     /// Line-indexed source text for [`TabKind::Code`] tabs.
     ///
     /// `Arc` so background highlight jobs can borrow the text without copying
@@ -81,15 +87,21 @@ impl Tab {
 
     /// Whether rendering this tab can benefit from the syntax highlighter.
     ///
-    /// Code tabs always do (subject to the caller's size limit); Markdown tabs
-    /// only when they contain a fenced code block. The flag is cached at parse
-    /// time, so this is cheap enough to consult while drawing.
+    /// Code tabs always do (subject to the caller's size limit); full Markdown
+    /// tabs only when they contain a fenced code block. Chunked Markdown tabs
+    /// deliberately report `false`: keeping the syntect dumps resident while
+    /// an 8 MiB document is open would eat into the 50 MB budget.
     pub fn wants_highlighting(&self) -> bool {
         match self.kind {
             TabKind::Code => self.code.is_some(),
-            TabKind::Markdown => self.document.has_code,
+            TabKind::Markdown => self.chunked.is_none() && self.document.has_code,
             TabKind::Error => false,
         }
+    }
+
+    /// Whether the document body is rendered through the chunked path.
+    pub fn is_chunked(&self) -> bool {
+        self.chunked.is_some()
     }
 }
 
@@ -136,16 +148,12 @@ pub struct CloseResult {
     pub empty: bool,
 }
 
-/// Maximum Markdown source size parsed into the full AST (4 MiB).
+/// Clamp a classified tab to the code viewer above the absolute Markdown cap.
 ///
-/// Larger Markdown files fall back to the virtualised code viewer, which keeps
-/// memory bounded. Remove this guard once chunked Markdown parsing lands.
-pub const MAX_MARKDOWN_PARSE_BYTES: usize = 1024 * 1024;
-
-/// Clamp a classified tab to the code viewer when the Markdown AST would be
-/// too large to keep resident.
+/// Up to [`MAX_MARKDOWN_BYTES`] Markdown is rendered as Markdown (fully or
+/// chunked); beyond that the virtualised code viewer keeps the tab responsive.
 fn bounded_kind(kind: TabKind, text: &str) -> TabKind {
-    if kind == TabKind::Markdown && text.len() > MAX_MARKDOWN_PARSE_BYTES {
+    if kind == TabKind::Markdown && text.len() > MAX_MARKDOWN_BYTES {
         TabKind::Code
     } else {
         kind
@@ -228,13 +236,14 @@ impl TabSet {
         }
         let id = self.alloc_id();
         let title = title_for(path.as_deref());
-        let (document, code) = content_for(kind, text);
+        let (document, code, chunked) = content_for(kind, text);
         let tab = Tab {
             id,
             path,
             title,
             kind,
             document,
+            chunked,
             code,
             wrap: true,
             scroll_y: 0.0,
@@ -260,6 +269,7 @@ impl TabSet {
             title,
             kind: TabKind::Error,
             document: Document::parse(&body),
+            chunked: None,
             code: None,
             wrap: true,
             scroll_y: 0.0,
@@ -282,6 +292,7 @@ impl TabSet {
             title: UNTITLED.to_owned(),
             kind: TabKind::Markdown,
             document: Document::default(),
+            chunked: None,
             code: None,
             wrap: true,
             scroll_y: 0.0,
@@ -322,13 +333,14 @@ impl TabSet {
         let id = self.alloc_id();
         let title = title_for(path.as_deref());
         let hash = content_hash(&text);
-        let (document, code) = content_for_owned(kind, text);
+        let (document, code, chunked) = content_for_owned(kind, text);
         let tab = Tab {
             id,
             path,
             title,
             kind,
             document,
+            chunked,
             code,
             wrap: true,
             scroll_y: 0.0,
@@ -357,6 +369,7 @@ impl TabSet {
             title,
             kind: TabKind::Markdown,
             document: Document::parse(LOADING_PLACEHOLDER),
+            chunked: None,
             code: None,
             wrap: true,
             scroll_y: 0.0,
@@ -390,6 +403,7 @@ impl TabSet {
             let body = error_document(path.as_deref(), message);
             tab.kind = TabKind::Error;
             tab.document = Document::parse(&body);
+            tab.chunked = None;
             tab.code = None;
             tab.error = Some(message.to_owned());
             tab.content_hash = content_hash(&body);
@@ -397,9 +411,10 @@ impl TabSet {
             return true;
         }
         let hash = content_hash(&text);
-        let (document, code) = content_for_owned(kind, text);
+        let (document, code, chunked) = content_for_owned(kind, text);
         tab.kind = kind;
         tab.document = document;
+        tab.chunked = chunked;
         tab.code = code;
         tab.content_hash = hash;
         tab.error = None;
@@ -421,6 +436,7 @@ impl TabSet {
         let body = error_document(tab.path.as_deref(), &message);
         tab.kind = TabKind::Error;
         tab.document = Document::parse(&body);
+        tab.chunked = None;
         tab.code = None;
         tab.error = Some(message);
         tab.content_hash = content_hash(&body);
@@ -438,6 +454,7 @@ impl TabSet {
         };
         tab.kind = TabKind::Markdown;
         tab.document = Document::parse(LOADING_PLACEHOLDER);
+        tab.chunked = None;
         tab.code = None;
         tab.error = None;
         tab.content_hash = content_hash(LOADING_PLACEHOLDER);
@@ -550,7 +567,7 @@ impl TabSet {
             return false;
         }
         let kind = bounded_kind(classify(tab.path.as_deref(), text), text);
-        let (mut document, code) = content_for(kind, text);
+        let (mut document, code, chunked) = content_for(kind, text);
         if kind == TabKind::Error {
             let message = "バイナリファイルのため表示できません（NUL バイトを検出）";
             document = Document::parse(&error_document(tab.path.as_deref(), message));
@@ -560,6 +577,7 @@ impl TabSet {
         }
         tab.kind = kind;
         tab.document = document;
+        tab.chunked = chunked;
         tab.code = code;
         tab.content_hash = hash;
         tab.updated = active != Some(id);
@@ -585,28 +603,55 @@ impl TabSet {
     }
 }
 
-/// Build the document / code source pair for a classified tab.
-fn content_for(kind: TabKind, text: &str) -> (Document, Option<Arc<LineSource>>) {
+/// Build the document / chunked source / code source triple for a tab.
+fn content_for(
+    kind: TabKind,
+    text: &str,
+) -> (
+    Document,
+    Option<Arc<LineSource>>,
+    Option<Arc<ChunkedMarkdown>>,
+) {
     match kind {
-        TabKind::Markdown => (Document::parse(text), None),
+        TabKind::Markdown if text.len() > FULL_PARSE_BYTES => (
+            Document::default(),
+            None,
+            Some(Arc::new(ChunkedMarkdown::build(Arc::from(text)))),
+        ),
+        TabKind::Markdown => (Document::parse(text), None, None),
         TabKind::Code => (
             Document::default(),
             Some(Arc::new(LineSource::from_text(text))),
+            None,
         ),
         // Error tabs show their generated Markdown body, never code.
-        TabKind::Error => (Document::default(), None),
+        TabKind::Error => (Document::default(), None, None),
     }
 }
 
-/// Owned-text variant of [`content_for`] that never copies for the code viewer.
-fn content_for_owned(kind: TabKind, text: String) -> (Document, Option<Arc<LineSource>>) {
+/// Owned-text variant of [`content_for`] that never copies for the code viewer
+/// or for a chunked Markdown source.
+fn content_for_owned(
+    kind: TabKind,
+    text: String,
+) -> (
+    Document,
+    Option<Arc<LineSource>>,
+    Option<Arc<ChunkedMarkdown>>,
+) {
     match kind {
-        TabKind::Markdown => (Document::parse(&text), None),
+        TabKind::Markdown if text.len() > FULL_PARSE_BYTES => (
+            Document::default(),
+            None,
+            Some(Arc::new(ChunkedMarkdown::build(Arc::from(text)))),
+        ),
+        TabKind::Markdown => (Document::parse(&text), None, None),
         TabKind::Code => (
             Document::default(),
             Some(Arc::new(LineSource::from_owned_string(text))),
+            None,
         ),
-        TabKind::Error => (Document::default(), None),
+        TabKind::Error => (Document::default(), None, None),
     }
 }
 
@@ -1047,5 +1092,83 @@ mod tests {
         assert!(set.finish_loading(id, "# recovered\n".to_owned()));
         assert!(!set.tab(id).unwrap().loading);
         assert!(!set.tab(id).unwrap().document.blocks.is_empty());
+    }
+
+    // --- P2-2: chunked Markdown ----------------------------------------
+
+    #[test]
+    fn large_markdown_opens_as_a_chunked_markdown_tab() {
+        let mut source = String::new();
+        for index in 0..20_000 {
+            source.push_str(&format!("# heading {index}\n\nparagraph {index}\n\n"));
+        }
+        assert!(source.len() > crate::chunks::FULL_PARSE_BYTES);
+        let mut set = TabSet::new();
+        let id = set.open_owned_text(Some(PathBuf::from("huge.md")), source);
+        let tab = set.tab(id).unwrap();
+        assert_eq!(tab.kind, TabKind::Markdown);
+        assert!(tab.is_chunked());
+        assert!(tab.document.blocks.is_empty());
+        assert!(tab.chunked.is_some());
+        assert!(tab.code.is_none());
+        let chunked = tab.chunked.as_ref().unwrap();
+        assert!(!chunked.sections().is_empty());
+        assert!(!chunked.headings().is_empty());
+        assert!(!tab.wants_highlighting());
+    }
+
+    #[test]
+    fn full_parse_threshold_keeps_small_documents_unchunked() {
+        let mut source = String::new();
+        while source.len() <= crate::chunks::FULL_PARSE_BYTES {
+            source.push_str("small paragraph with a few words\n\n");
+        }
+        let chunked = ChunkedMarkdown::build(Arc::from(source.clone()));
+        assert!(chunked.sections().len() > 1, "split still works");
+
+        // Exactly at (not above) the threshold stays on the full AST path.
+        let boundary = "a".repeat(crate::chunks::FULL_PARSE_BYTES);
+        let mut set = TabSet::new();
+        let id = set.open_owned_text(Some(PathBuf::from("boundary.md")), boundary);
+        let tab = set.tab(id).unwrap();
+        assert!(!tab.is_chunked());
+        assert!(tab.chunked.is_none());
+        assert!(!tab.document.blocks.is_empty());
+    }
+
+    #[test]
+    fn two_and_eight_megabyte_markdown_open_as_chunked_markdown_tabs() {
+        for target in [2 * 1024 * 1024usize, 8 * 1024 * 1024usize] {
+            let mut source = String::with_capacity(target + 128);
+            let mut index = 0usize;
+            while source.len() < target {
+                source.push_str(&format!(
+                    "# heading {index}\n\nparagraph {index} with several words\n\n"
+                ));
+                index += 1;
+            }
+            let mut set = TabSet::new();
+            let id = set.open_owned_text(Some(PathBuf::from("huge.md")), source);
+            let tab = set.tab(id).unwrap();
+            assert_eq!(tab.kind, TabKind::Markdown);
+            assert!(tab.is_chunked(), "{target} bytes must use the chunked path");
+            let chunked = tab.chunked.as_ref().unwrap();
+            assert!(chunked.len() >= target, "fixture too small");
+            assert!(chunked.sections().len() > 1);
+            assert!(chunked.headings().len() > 1);
+            assert!(tab.code.is_none());
+        }
+    }
+
+    #[test]
+    fn markdown_above_the_absolute_cap_falls_back_to_code() {
+        assert_eq!(
+            bounded_kind(TabKind::Markdown, &"a".repeat(MAX_MARKDOWN_BYTES + 1)),
+            TabKind::Code
+        );
+        assert_eq!(
+            bounded_kind(TabKind::Markdown, &"a".repeat(MAX_MARKDOWN_BYTES)),
+            TabKind::Markdown
+        );
     }
 }
