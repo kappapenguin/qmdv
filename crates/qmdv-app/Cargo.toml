@@ -10,6 +10,10 @@ description = "qmdv application binary (winit + softbuffer)"
 name = "qmdv"
 path = "src/main.rs"
 
+[build-dependencies]
+# Embeds the Windows icon and version metadata into qmdv.exe.
+winresource = "0.1"
+
 [dependencies]
 qmdv-core.workspace = true
 qmdv-highlight.workspace = true
