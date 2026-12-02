@@ -7,8 +7,63 @@
     <string name="search_prev">前の一致</string>
     <string name="search_next">次の一致</string>
     <string name="search_close">検索を閉じる</string>
+    <string name="search_clear">検索語を消去</string>
     <string name="new_tab">新しいタブ</string>
     <string name="tab_close">タブを閉じる</string>
     <string name="folder_mode">フォルダ</string>
-    <string name="outline_mode">アウトライン</string>
+    <string name="outline_mode">目次</string>
+    <string name="recent_mode">最近</string>
+
+    <!-- Bottom operation bar. -->
+    <string name="bottom_nav">ナビ</string>
+    <string name="bottom_open">開く</string>
+    <string name="bottom_search">検索</string>
+    <string name="bottom_display">表示</string>
+    <string name="bottom_tabs">タブ %1$d</string>
+
+    <!-- Bottom sheets. -->
+    <string name="sheet_navigation">ナビゲーション</string>
+    <string name="sheet_display">表示設定</string>
+    <string name="sheet_tabs">開いているタブ</string>
+    <string name="sheet_tabs_count">開いているタブ (%1$d)</string>
+    <string name="open_folder">フォルダを開く</string>
+    <string name="open_file">ファイルを開く</string>
+    <string name="close_others">他を閉じる</string>
+    <string name="undo">元に戻す</string>
+    <string name="tab_closed">タブを閉じました</string>
+    <string name="last_tab_cannot_close">最後のタブは閉じられません</string>
+
+    <!-- Navigation sheet: folder tree refresh / recent list / hints. -->
+    <string name="nav_refresh">更新</string>
+    <string name="nav_refresh_description">フォルダを再読み込み</string>
+    <string name="recent_empty">最近開いた項目はありません</string>
+    <string name="recent_hint">最近開いた項目をタップで開きます</string>
+    <string name="recent_folder">フォルダ</string>
+    <string name="tree_no_folder">フォルダを未選択です。下のボタンからフォルダを開いてください</string>
+    <string name="tree_hint">フォルダ内のファイルをタップで開きます</string>
+    <string name="tree_access_lost">フォルダへのアクセス権が失われました</string>
+    <string name="outline_empty">このタブに見出しはありません</string>
+    <string name="outline_hint">見出しをタップするとその位置へスクロールします</string>
+    <string name="nav_filter_hint">目次・ファイルを絞り込む</string>
+    <string name="nav_filter_clear">絞り込みを解除</string>
+    <string name="nav_no_match">一致なし</string>
+    <string name="session_restore_failed">セッションを復元できませんでした</string>
+
+    <!-- Long-press menu on a tab row. -->
+    <string name="tab_menu_close">このタブを閉じる</string>
+    <string name="tab_menu_close_others">他のタブを閉じる</string>
+    <string name="tab_menu_copy_name">ファイル名をコピー</string>
+    <string name="tab_menu_reload">再読み込み</string>
+
+    <string name="display_font_size">文字サイズ</string>
+    <string name="display_font_reset">100% に戻す</string>
+    <string name="display_theme">テーマ</string>
+    <string name="theme_system">自動</string>
+    <string name="theme_light">ライト</string>
+    <string name="theme_dark">ダーク</string>
+    <string name="theme_amoled">AMOLED</string>
+    <string name="display_word_wrap">コードを折り返す</string>
+    <string name="display_keep_screen_on">画面スリープを防止</string>
+    <string name="display_chapter_badge">現在の章を上部に表示</string>
+    <string name="display_hide_bars">スクロールでバーを隠す</string>
 </resources>

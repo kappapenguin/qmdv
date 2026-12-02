@@ -108,6 +108,16 @@ impl LineSource {
         Self::from_string(text.to_owned())
     }
 
+    /// Build a [`LineSource`] from an owned string without copying it.
+    ///
+    /// This is the no-copy path for `fs::read` → decode → code viewer.
+    pub fn from_owned_string(mut text: String) -> Self {
+        if text.starts_with(BOM) {
+            text.drain(..BOM.len());
+        }
+        Self::from_string(text)
+    }
+
     fn from_string(text: String) -> Self {
         let mut line_starts = Vec::with_capacity(text.len() / 40 + 1);
         line_starts.push(0);

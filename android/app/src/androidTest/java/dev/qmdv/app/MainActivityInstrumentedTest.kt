@@ -1,13 +1,10 @@
 package dev.qmdv.app
 
 import android.view.View
-import android.view.ViewGroup
 import android.webkit.WebView
-import androidx.core.view.GravityCompat
-import androidx.drawerlayout.widget.DrawerLayout
+import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -110,31 +107,37 @@ class MainActivityInstrumentedTest {
     }
 
     @Test
-    fun activityLaunchesWithChromeAndDrawer() {
+    fun activityLaunchesWithChromeAndBottomBar() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 assertNotNull(activity.findViewById<View>(R.id.toolbar))
                 assertNotNull(activity.findViewById<WebView>(R.id.webView))
+                assertNotNull(activity.findViewById<View>(R.id.appBarLayout))
+                assertNotNull(activity.findViewById<View>(R.id.bottomChrome))
+                assertNotNull(activity.findViewById<View>(R.id.bottomBar))
                 assertEquals(
                     View.GONE,
                     activity.findViewById<View>(R.id.searchBar).visibility
                 )
-                val tabBar = activity.findViewById<ViewGroup>(R.id.tabBar)
-                assertTrue("welcome tab missing", tabBar.childCount > 0)
-                assertNotNull(activity.findViewById<DrawerLayout>(R.id.drawerLayout))
-            }
-            var drawer: DrawerLayout? = null
-            scenario.onActivity { activity ->
-                drawer = activity.findViewById(R.id.drawerLayout)
-            }
-            val drawerLayout = requireNotNull(drawer)
-            val instrumentation = InstrumentationRegistry.getInstrumentation()
-            instrumentation.runOnMainSync {
-                drawerLayout.openDrawer(GravityCompat.START, false)
-            }
-            instrumentation.waitForIdleSync()
-            scenario.onActivity {
-                assertTrue(drawerLayout.isDrawerOpen(GravityCompat.START))
+                assertEquals(
+                    View.VISIBLE,
+                    activity.findViewById<View>(R.id.bottomBar).visibility
+                )
+                // The permanent tab strip / drawer have been replaced by the
+                // bottom operation bar and its sheets.
+                assertEquals(
+                    0,
+                    activity.resources.getIdentifier("tabBar", "id", activity.packageName)
+                )
+                assertEquals(
+                    0,
+                    activity.resources.getIdentifier("drawerLayout", "id", activity.packageName)
+                )
+                val tabsButton = activity.findViewById<TextView>(R.id.bottomTabsButton)
+                assertTrue(
+                    "welcome tab missing: ${tabsButton.text}",
+                    tabsButton.text.contains("1")
+                )
             }
         }
     }

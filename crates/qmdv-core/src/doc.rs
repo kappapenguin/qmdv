@@ -21,6 +21,15 @@ pub struct Document {
     /// `(number, top-level block index)` of each definition rendered at the end
     /// of [`Document::blocks`]; used to scroll a footnote reference to it.
     pub footnote_targets: Vec<(usize, usize)>,
+    /// Top-level headings in document order, built once at parse time so the
+    /// per-frame outline/heading queries never rescan (or clone) the AST.
+    pub outline: Vec<OutlineItem>,
+    /// Number of block slots (`Block` ids) in the whole tree. Kept as an O(1)
+    /// cache key for the renderer's height cache.
+    pub block_count: usize,
+    /// Whether the document contains at least one fenced/indented code block
+    /// that the renderer may want to syntax-highlight.
+    pub has_code: bool,
 }
 
 /// A GFM footnote definition.
@@ -178,48 +187,70 @@ impl AlertKind {
     }
 }
 
+/// Payload of [`Inline::Link`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkInline {
+    pub url: Box<str>,
+    pub title: Box<str>,
+    pub children: Box<[Inline]>,
+}
+
+/// Payload of [`Inline::Image`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInline {
+    pub url: Box<str>,
+    pub title: Box<str>,
+    pub alt: Box<str>,
+    /// Explicit display width from HTML `<img width>` (CSS pixels).
+    pub width: Option<u32>,
+    /// Explicit display height from HTML `<img height>` (CSS pixels).
+    pub height: Option<u32>,
+}
+
+/// Payload of [`Inline::Math`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MathInline {
+    pub display: bool,
+    /// Raw LaTeX source.
+    pub tex: Box<str>,
+}
+
+/// Payload of [`Inline::FootnoteReference`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FootnoteRefInline {
+    pub name: Box<str>,
+    /// Assigned in first-reference order.
+    pub number: usize,
+}
+
 /// Inline-level element kinds.
+///
+/// The enum is kept at 24 bytes (`size_of`) so a document's inline AST stays
+/// small; every heap payload is boxed and children are stored as exact-sized
+/// slices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inline {
-    Text(String),
-    Strong(Vec<Inline>),
-    Emphasis(Vec<Inline>),
-    Strikethrough(Vec<Inline>),
-    Code(String),
-    Link {
-        url: String,
-        title: String,
-        children: Vec<Inline>,
-    },
-    Image {
-        url: String,
-        title: String,
-        alt: String,
-        /// Explicit display width from HTML `<img width>` (CSS pixels).
-        width: Option<u32>,
-        /// Explicit display height from HTML `<img height>` (CSS pixels).
-        height: Option<u32>,
-    },
+    Text(Box<str>),
+    Strong(Box<[Inline]>),
+    Emphasis(Box<[Inline]>),
+    Strikethrough(Box<[Inline]>),
+    Code(Box<str>),
+    Link(Box<LinkInline>),
+    Image(Box<ImageInline>),
     SoftBreak,
     HardBreak,
     /// `<kbd>…</kbd>` keycap.
-    Kbd(Vec<Inline>),
+    Kbd(Box<[Inline]>),
     /// `<sup>…</sup>`.
-    Superscript(Vec<Inline>),
+    Superscript(Box<[Inline]>),
     /// `<sub>…</sub>`.
-    Subscript(Vec<Inline>),
+    Subscript(Box<[Inline]>),
     /// Inline / display math (`$…$` or `$$…$$`). `tex` is the raw LaTeX.
-    Math {
-        display: bool,
-        tex: String,
-    },
+    Math(Box<MathInline>),
     /// A `[^label]` reference. `number` is assigned in first-reference order.
-    FootnoteReference {
-        name: String,
-        number: usize,
-    },
+    FootnoteReference(Box<FootnoteRefInline>),
     /// Raw inline HTML kept as text.
-    RawHtml(String),
+    RawHtml(Box<str>),
 }
 
 impl Document {
@@ -254,34 +285,16 @@ impl Document {
 
     /// Number of top-level headings (cheap; no allocation).
     pub fn heading_count(&self) -> usize {
-        self.blocks
-            .iter()
-            .filter(|block| matches!(block.kind, BlockKind::Heading { .. }))
-            .count()
+        self.outline.len()
     }
 
     /// Top-level headings in document order (table of contents).
     ///
     /// Synthetic footnote headings are included, so the outline also lists the
-    /// appended definition section.
-    pub fn outline(&self) -> Vec<OutlineItem> {
-        let mut items = Vec::new();
-        for (index, block) in self.blocks.iter().enumerate() {
-            if let BlockKind::Heading {
-                level,
-                inlines,
-                slug,
-            } = &block.kind
-            {
-                items.push(OutlineItem {
-                    level: *level,
-                    text: flatten_text(inlines),
-                    slug: slug.clone(),
-                    block: index,
-                });
-            }
-        }
-        items
+    /// appended definition section. The outline is cached at parse time, so
+    /// this is a zero-allocation borrow.
+    pub fn outline(&self) -> &[OutlineItem] {
+        &self.outline
     }
 
     /// Top-level block index of the heading whose anchor is `fragment`.
@@ -295,14 +308,19 @@ impl Document {
         }
         let normalized = slugify(fragment);
         let lower = fragment.to_lowercase();
-        for (index, block) in self.blocks.iter().enumerate() {
-            if let BlockKind::Heading { slug, .. } = &block.kind {
-                if slug == fragment || *slug == normalized || slug.to_lowercase() == lower {
-                    return Some(index);
-                }
-            }
-        }
-        None
+        self.outline
+            .iter()
+            .find(|item| {
+                item.slug == fragment
+                    || item.slug == normalized
+                    || item.slug.to_lowercase() == lower
+            })
+            .map(|item| item.block)
+    }
+
+    /// Number of block slots in the whole tree (O(1) cached).
+    pub fn block_slot_count(&self) -> usize {
+        self.block_count
     }
 
     /// Top-level block index of the definition for footnote `number`.
@@ -654,12 +672,12 @@ impl<'a> ParserState<'a> {
                 } else if self.hidden_inline.is_some() {
                     // Inside <script>/<style>/…: drop the content.
                 } else {
-                    self.push_inline(Inline::Text(s.into_string()), start);
+                    self.push_inline(Inline::Text(s.into_string().into_boxed_str()), start);
                 }
             }
             Event::Code(s) => {
                 if self.hidden_inline.is_none() {
-                    self.push_inline(Inline::Code(s.into_string()), start);
+                    self.push_inline(Inline::Code(s.into_string().into_boxed_str()), start);
                 }
             }
             Event::Html(s) => {
@@ -707,15 +725,21 @@ impl<'a> ParserState<'a> {
                         number
                     }
                 };
-                self.push_inline(Inline::FootnoteReference { name, number }, start);
+                self.push_inline(
+                    Inline::FootnoteReference(Box::new(FootnoteRefInline {
+                        name: name.into_boxed_str(),
+                        number,
+                    })),
+                    start,
+                );
             }
             Event::InlineMath(s) => {
                 if self.hidden_inline.is_none() {
                     self.push_inline(
-                        Inline::Math {
+                        Inline::Math(Box::new(MathInline {
                             display: false,
-                            tex: s.into_string(),
-                        },
+                            tex: s.into_string().into_boxed_str(),
+                        })),
                         start,
                     );
                 }
@@ -723,10 +747,10 @@ impl<'a> ParserState<'a> {
             Event::DisplayMath(s) => {
                 if self.hidden_inline.is_none() {
                     self.push_inline(
-                        Inline::Math {
+                        Inline::Math(Box::new(MathInline {
                             display: true,
-                            tex: s.into_string(),
-                        },
+                            tex: s.into_string().into_boxed_str(),
+                        })),
                         start,
                     );
                 }
@@ -1190,46 +1214,48 @@ impl<'a> ParserState<'a> {
 
     fn finish_builder(&mut self, builder: InlineBuilder, offset: usize) {
         let inline = match builder {
-            InlineBuilder::Strong { children } => Inline::Strong(children),
-            InlineBuilder::Emphasis { children } => Inline::Emphasis(children),
-            InlineBuilder::Strikethrough { children } => Inline::Strikethrough(children),
+            InlineBuilder::Strong { children } => Inline::Strong(children.into_boxed_slice()),
+            InlineBuilder::Emphasis { children } => Inline::Emphasis(children.into_boxed_slice()),
+            InlineBuilder::Strikethrough { children } => {
+                Inline::Strikethrough(children.into_boxed_slice())
+            }
             InlineBuilder::Link {
                 url,
                 title,
                 children,
-            } => Inline::Link {
-                url,
-                title,
-                children,
-            },
+            } => Inline::Link(Box::new(LinkInline {
+                url: url.into_boxed_str(),
+                title: title.into_boxed_str(),
+                children: children.into_boxed_slice(),
+            })),
             InlineBuilder::Image {
                 url,
                 title,
                 children,
-            } => Inline::Image {
-                alt: flatten_text(&children),
-                url,
-                title,
+            } => Inline::Image(Box::new(ImageInline {
+                alt: flatten_text(&children).into_boxed_str(),
+                url: url.into_boxed_str(),
+                title: title.into_boxed_str(),
                 width: None,
                 height: None,
-            },
+            })),
             InlineBuilder::Html {
                 kind,
                 url,
                 children,
             } => match kind {
-                InlineKind::Bold => Inline::Strong(children),
-                InlineKind::Italic => Inline::Emphasis(children),
-                InlineKind::Strike => Inline::Strikethrough(children),
-                InlineKind::Code => Inline::Code(flatten_text(&children)),
-                InlineKind::Kbd => Inline::Kbd(children),
-                InlineKind::Sup => Inline::Superscript(children),
-                InlineKind::Sub => Inline::Subscript(children),
-                InlineKind::Link => Inline::Link {
-                    url: url.unwrap_or_default(),
-                    title: String::new(),
-                    children,
-                },
+                InlineKind::Bold => Inline::Strong(children.into_boxed_slice()),
+                InlineKind::Italic => Inline::Emphasis(children.into_boxed_slice()),
+                InlineKind::Strike => Inline::Strikethrough(children.into_boxed_slice()),
+                InlineKind::Code => Inline::Code(flatten_text(&children).into_boxed_str()),
+                InlineKind::Kbd => Inline::Kbd(children.into_boxed_slice()),
+                InlineKind::Sup => Inline::Superscript(children.into_boxed_slice()),
+                InlineKind::Sub => Inline::Subscript(children.into_boxed_slice()),
+                InlineKind::Link => Inline::Link(Box::new(LinkInline {
+                    url: url.unwrap_or_default().into_boxed_str(),
+                    title: "".into(),
+                    children: children.into_boxed_slice(),
+                })),
             },
         };
         if let Some(parent) = self.inline_stack.last_mut() {
@@ -1283,7 +1309,10 @@ impl<'a> ParserState<'a> {
             match token.kind {
                 html::TokenKind::Text => {
                     if !token.raw.is_empty() {
-                        self.push_inline(Inline::Text(token.raw.to_owned()), offset);
+                        self.push_inline(
+                            Inline::Text(token.raw.to_owned().into_boxed_str()),
+                            offset,
+                        );
                     }
                 }
                 html::TokenKind::Open(name) => {
@@ -1332,12 +1361,16 @@ impl<'a> ParserState<'a> {
                         }
                         // Unknown tags stay visible as text rather than being
                         // silently dropped.
-                        None => self.push_inline(Inline::Text(token.raw.to_owned()), offset),
+                        None => self.push_inline(
+                            Inline::Text(token.raw.to_owned().into_boxed_str()),
+                            offset,
+                        ),
                     }
                 }
                 html::TokenKind::Close(name) => match html::inline_kind(name) {
                     Some(kind) => self.close_html_inline(kind, offset),
-                    None => self.push_inline(Inline::Text(token.raw.to_owned()), offset),
+                    None => self
+                        .push_inline(Inline::Text(token.raw.to_owned().into_boxed_str()), offset),
                 },
             }
         }
@@ -1517,7 +1550,7 @@ impl<'a> ParserState<'a> {
             return Vec::new();
         }
         if self.depth >= MAX_HTML_DEPTH {
-            return vec![Inline::Text(html::decode_entities(text))];
+            return vec![Inline::Text(html::decode_entities(text).into_boxed_str())];
         }
         let document =
             Document::parse_inner(text, self.depth.saturating_add(1), self.current_align());
@@ -1527,12 +1560,12 @@ impl<'a> ParserState<'a> {
                     return inlines;
                 }
                 BlockKind::RawHtml { text } if !text.trim().is_empty() => {
-                    return vec![Inline::Text(text)];
+                    return vec![Inline::Text(text.into_boxed_str())];
                 }
                 _ => {}
             }
         }
-        vec![Inline::Text(html::decode_entities(text))]
+        vec![Inline::Text(html::decode_entities(text).into_boxed_str())]
     }
 
     /// Parse nested Markdown and renumber its block ids so they stay unique and
@@ -1714,7 +1747,8 @@ fn finish_document(
     next_id: &mut usize,
 ) -> Document {
     let mut used = HashSet::new();
-    dedupe_slugs(&mut root, &mut used);
+    let mut next_slug = HashMap::new();
+    dedupe_slugs(&mut root, &mut used, &mut next_slug);
 
     for def in footnotes.iter_mut() {
         match footnote_numbers.get(&def.name.to_lowercase()) {
@@ -1729,12 +1763,12 @@ fn finish_document(
 
     let mut footnote_targets = Vec::new();
     if !footnotes.is_empty() {
-        let slug = dedupe_slug("脚注", &mut used);
+        let slug = dedupe_slug("脚注", &mut used, &mut next_slug);
         root.push(Block::new(
             *next_id,
             BlockKind::Heading {
                 level: 2,
-                inlines: vec![Inline::Text("脚注".to_owned())],
+                inlines: vec![Inline::Text("脚注".into())],
                 slug,
             },
             0,
@@ -1761,43 +1795,179 @@ fn finish_document(
         }
     }
 
+    // Drop the over-allocation left behind by the incremental builders
+    // (`Vec` doubles its capacity; the AST is immutable afterwards).
+    compact_blocks(&mut root);
+
+    let mut outline = Vec::new();
+    for (index, block) in root.iter().enumerate() {
+        if let BlockKind::Heading {
+            level,
+            inlines,
+            slug,
+        } = &block.kind
+        {
+            outline.push(OutlineItem {
+                level: *level,
+                text: flatten_text(inlines),
+                slug: slug.clone(),
+                block: index,
+            });
+        }
+    }
+    outline.shrink_to_fit();
+    let block_count = count_blocks(&root);
+    let has_code = has_code_blocks(&root);
+
     Document {
         blocks: root,
         footnotes,
         footnote_targets,
+        outline,
+        block_count,
+        has_code,
     }
+}
+
+/// Whether any block (at any nesting depth) is a code block.
+fn has_code_blocks(blocks: &[Block]) -> bool {
+    for block in blocks {
+        match &block.kind {
+            BlockKind::CodeBlock { .. } => return true,
+            BlockKind::List { items, .. } => {
+                if items.iter().any(|item| has_code_blocks(&item.blocks)) {
+                    return true;
+                }
+            }
+            BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. }
+                if has_code_blocks(blocks) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Recursively drop `Vec` capacity slack so a parsed document holds only the
+/// memory it actually needs. The AST is immutable after [`Document::parse`],
+/// so this is the last chance to release the incremental builders' headroom.
+fn compact_blocks(blocks: &mut Vec<Block>) {
+    for block in blocks.iter_mut() {
+        match &mut block.kind {
+            BlockKind::Heading { inlines, .. } => compact_inlines(inlines),
+            BlockKind::Paragraph { inlines, .. } => compact_inlines(inlines),
+            BlockKind::List { items, .. } => {
+                for item in items.iter_mut() {
+                    compact_blocks(&mut item.blocks);
+                }
+                items.shrink_to_fit();
+            }
+            BlockKind::Quote { blocks, .. } => compact_blocks(blocks),
+            BlockKind::Details {
+                summary, blocks, ..
+            } => {
+                compact_inlines(summary);
+                compact_blocks(blocks);
+            }
+            BlockKind::Table {
+                alignments,
+                header,
+                rows,
+            } => {
+                alignments.shrink_to_fit();
+                for row in header.iter_mut().chain(rows.iter_mut()) {
+                    for cell in row.iter_mut() {
+                        compact_inlines(cell);
+                    }
+                    row.shrink_to_fit();
+                }
+                header.shrink_to_fit();
+                rows.shrink_to_fit();
+            }
+            BlockKind::CodeBlock { text, .. } => text.shrink_to_fit(),
+            BlockKind::MathBlock { tex } => tex.shrink_to_fit(),
+            BlockKind::Mermaid { source } => source.shrink_to_fit(),
+            BlockKind::RawHtml { text } => text.shrink_to_fit(),
+            BlockKind::Rule => {}
+        }
+    }
+    blocks.shrink_to_fit();
+}
+
+fn compact_inlines(inlines: &mut Vec<Inline>) {
+    // Heap payloads are exact-sized (`Box<str>` / `Box<[Inline]>`) and were
+    // created through `into_boxed_str` / `into_boxed_slice`, so only the
+    // owning `Vec` of a heading / paragraph / table cell can still have
+    // capacity slack.
+    inlines.shrink_to_fit();
+}
+
+/// Recursively count every block (including nested list/quote/details
+/// children and table cells are *not* blocks).
+fn count_blocks(blocks: &[Block]) -> usize {
+    let mut total = 0;
+    for block in blocks {
+        total += 1;
+        match &block.kind {
+            BlockKind::List { items, .. } => {
+                for item in items {
+                    total += count_blocks(&item.blocks);
+                }
+            }
+            BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+                total += count_blocks(blocks);
+            }
+            _ => {}
+        }
+    }
+    total
 }
 
 /// GitHub-style unique anchor slug: the first occurrence keeps its slug and
 /// later duplicates become `slug-1`, `slug-2`, …
-fn dedupe_slug(slug: &str, used: &mut HashSet<String>) -> String {
+///
+/// `next` remembers the next free suffix per base slug, so a document with
+/// thousands of identical headings stays O(n) instead of rescanning suffixes.
+fn dedupe_slug(
+    slug: &str,
+    used: &mut HashSet<String>,
+    next: &mut HashMap<String, usize>,
+) -> String {
     if used.insert(slug.to_owned()) {
+        next.entry(slug.to_owned()).or_insert(1);
         return slug.to_owned();
     }
-    let mut n = 1usize;
+    let counter = next.entry(slug.to_owned()).or_insert(1);
     loop {
-        let candidate = format!("{slug}-{n}");
+        let candidate = format!("{slug}-{counter}");
+        *counter += 1;
         if used.insert(candidate.clone()) {
             return candidate;
         }
-        n += 1;
     }
 }
 
-fn dedupe_slugs(blocks: &mut [Block], used: &mut HashSet<String>) {
+fn dedupe_slugs(
+    blocks: &mut [Block],
+    used: &mut HashSet<String>,
+    next: &mut HashMap<String, usize>,
+) {
     for block in blocks {
         match &mut block.kind {
             BlockKind::Heading { slug, .. } => {
                 let base = slug.clone();
-                *slug = dedupe_slug(&base, used);
+                *slug = dedupe_slug(&base, used, next);
             }
             BlockKind::List { items, .. } => {
                 for item in items {
-                    dedupe_slugs(&mut item.blocks, used);
+                    dedupe_slugs(&mut item.blocks, used, next);
                 }
             }
-            BlockKind::Quote { blocks, .. } => dedupe_slugs(blocks, used),
-            BlockKind::Details { blocks, .. } => dedupe_slugs(blocks, used),
+            BlockKind::Quote { blocks, .. } | BlockKind::Details { blocks, .. } => {
+                dedupe_slugs(blocks, used, next);
+            }
             _ => {}
         }
     }
@@ -1867,13 +2037,13 @@ fn image_inline(token: &html::Token<'_>) -> Option<Inline> {
         .attr("height")
         .and_then(html::parse_length)
         .map(|value| value.round().max(1.0) as u32);
-    Some(Inline::Image {
-        url,
-        title: String::new(),
-        alt,
+    Some(Inline::Image(Box::new(ImageInline {
+        url: url.into_boxed_str(),
+        title: "".into(),
+        alt: alt.into_boxed_str(),
         width,
         height,
-    })
+    })))
 }
 
 /// Flatten nested inline elements into their visible text (used for image alt
@@ -1889,10 +2059,10 @@ fn flatten_text(inlines: &[Inline]) -> String {
             | Inline::Kbd(children)
             | Inline::Superscript(children)
             | Inline::Subscript(children) => out.push_str(&flatten_text(children)),
-            Inline::Link { children, .. } => out.push_str(&flatten_text(children)),
-            Inline::Image { alt, .. } => out.push_str(alt),
-            Inline::Math { tex, .. } => out.push_str(tex),
-            Inline::FootnoteReference { number, .. } => out.push_str(&number.to_string()),
+            Inline::Link(link) => out.push_str(&flatten_text(&link.children)),
+            Inline::Image(image) => out.push_str(&image.alt),
+            Inline::Math(math) => out.push_str(&math.tex),
+            Inline::FootnoteReference(reference) => out.push_str(&reference.number.to_string()),
             Inline::SoftBreak | Inline::HardBreak => out.push(' '),
         }
     }
@@ -1995,9 +2165,9 @@ mod tests {
         let kinds = blocks("[link](https://x \"the title\")");
         match &kinds[0] {
             BlockKind::Paragraph { inlines, .. } => match &inlines[0] {
-                Inline::Link { url, title, .. } => {
-                    assert_eq!(url, "https://x");
-                    assert_eq!(title, "the title");
+                Inline::Link(link) => {
+                    assert_eq!(&*link.url, "https://x");
+                    assert_eq!(&*link.title, "the title");
                 }
                 other => panic!("expected link, got {other:?}"),
             },
@@ -2186,7 +2356,7 @@ mod tests {
         let kinds = blocks("![alt text](img.png)");
         match &kinds[0] {
             BlockKind::Paragraph { inlines, .. } => {
-                assert!(matches!(&inlines[0], Inline::Image { alt, .. } if alt == "alt text"));
+                assert!(matches!(&inlines[0], Inline::Image(image) if &*image.alt == "alt text"));
             }
             other => panic!("expected paragraph, got {other:?}"),
         }
@@ -2211,7 +2381,7 @@ mod tests {
         assert_eq!(inlines.len(), 1);
         match &inlines[0] {
             Inline::Strong(children) => {
-                assert_eq!(children, &[Inline::Text("bold".into())]);
+                assert_eq!(children.as_ref(), &[Inline::Text("bold".into())]);
             }
             other => panic!("expected strong, got {other:?}"),
         }
@@ -2222,9 +2392,9 @@ mod tests {
         let inlines = first_item_inlines("- [link](https://example.com)\n");
         assert_eq!(inlines.len(), 1);
         match &inlines[0] {
-            Inline::Link { url, children, .. } => {
-                assert_eq!(url, "https://example.com");
-                assert_eq!(children, &[Inline::Text("link".into())]);
+            Inline::Link(link) => {
+                assert_eq!(&*link.url, "https://example.com");
+                assert_eq!(link.children.as_ref(), &[Inline::Text("link".into())]);
             }
             other => panic!("expected link, got {other:?}"),
         }
@@ -2256,8 +2426,8 @@ mod tests {
         let doc = parse("text[^note]\n\n[^note]: the definition\n");
         let inlines = paragraph_inlines(&doc.blocks[0].kind);
         assert!(matches!(
-            inlines[1],
-            Inline::FootnoteReference { number: 1, .. }
+            &inlines[1],
+            Inline::FootnoteReference(reference) if reference.number == 1
         ));
         assert_eq!(doc.footnotes.len(), 1);
         assert_eq!(doc.footnotes[0].name, "note");
@@ -2298,8 +2468,8 @@ mod tests {
         for block in &doc.blocks {
             if let BlockKind::Paragraph { inlines, .. } = &block.kind {
                 for inline in inlines {
-                    if let Inline::FootnoteReference { number, .. } = inline {
-                        assert_eq!(*number, 1);
+                    if let Inline::FootnoteReference(reference) = inline {
+                        assert_eq!(reference.number, 1);
                     }
                 }
             }
@@ -2449,7 +2619,7 @@ mod tests {
             .any(|inline| matches!(inline, Inline::HardBreak)));
         assert!(inlines.iter().any(|inline| matches!(
             inline,
-            Inline::Link { url, .. } if url == "https://example.com/a"
+            Inline::Link(link) if &*link.url == "https://example.com/a"
         )));
     }
 
@@ -2528,7 +2698,7 @@ mod tests {
                 BlockKind::Paragraph { inlines, .. } | BlockKind::Heading { inlines, .. } => {
                     fn walk_inline(inline: &Inline, images: &mut usize, kbd: &mut usize) {
                         match inline {
-                            Inline::Image { .. } => *images += 1,
+                            Inline::Image(_) => *images += 1,
                             Inline::Kbd(_) => *kbd += 1,
                             Inline::Strong(c)
                             | Inline::Emphasis(c)
@@ -2539,8 +2709,8 @@ mod tests {
                                     walk_inline(child, images, kbd);
                                 }
                             }
-                            Inline::Link { children, .. } => {
-                                for child in children {
+                            Inline::Link(link) => {
+                                for child in &link.children {
                                     walk_inline(child, images, kbd);
                                 }
                             }
@@ -2778,7 +2948,7 @@ mod tests {
         }
         match &blocks[1].kind {
             BlockKind::Paragraph { inlines, .. } => match &inlines[0] {
-                Inline::Text(text) => assert_eq!(text, "bar"),
+                Inline::Text(text) => assert_eq!(&**text, "bar"),
                 other => panic!("expected plain bar, got {other:?}"),
             },
             other => panic!("expected paragraph, got {other:?}"),
@@ -2854,7 +3024,7 @@ mod tests {
         let math = paragraph
             .iter()
             .find_map(|inline| match inline {
-                Inline::Math { display, tex } => Some((*display, tex.clone())),
+                Inline::Math(math) => Some((math.display, math.tex.clone())),
                 _ => None,
             })
             .expect("inline math");
@@ -2868,7 +3038,7 @@ mod tests {
             .find_map(|block| match &block.kind {
                 BlockKind::Paragraph { inlines, .. } => {
                     inlines.iter().find_map(|inline| match inline {
-                        Inline::Math { display, tex } => Some((*display, tex.clone())),
+                        Inline::Math(math) => Some((math.display, math.tex.clone())),
                         _ => None,
                     })
                 }
@@ -2888,7 +3058,7 @@ mod tests {
         assert!(
             !paragraph
                 .iter()
-                .any(|inline| matches!(inline, Inline::Math { .. })),
+                .any(|inline| matches!(inline, Inline::Math(_))),
             "escaped dollar became math: {paragraph:?}"
         );
         assert_eq!(flatten_text(paragraph), "price $5 and $10");
@@ -2970,5 +3140,19 @@ mod tests {
         let index = crate::search::text_index(&doc);
         assert!(index.text.contains("sequenceDiagram"));
         assert!(index.text.contains("A->>B: hello"));
+    }
+
+    #[test]
+    fn inline_ast_stays_compact() {
+        let size = std::mem::size_of::<Inline>();
+        assert!(size <= 24, "Inline grew to {size} bytes");
+    }
+
+    #[test]
+    fn block_ast_does_not_grow() {
+        let block = std::mem::size_of::<Block>();
+        let kind = std::mem::size_of::<BlockKind>();
+        assert!(block <= 104, "Block grew to {block} bytes");
+        assert!(kind <= 80, "BlockKind grew to {kind} bytes");
     }
 }

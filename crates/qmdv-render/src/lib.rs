@@ -33,7 +33,7 @@ mod ui;
 
 pub use crate::code::{CodeView, TAB_WIDTH};
 pub use crate::draw::{draw, Rect, Viewport};
-pub use crate::fonts::Fonts;
+pub use crate::fonts::{system_font_database, FontDatabase, Fonts};
 pub use crate::image_cache::{
     DecodedImage, ImageCache, ImageKey, MathKey, MediaKey, MermaidKey, DEFAULT_IMAGE_CACHE_BYTES,
 };
@@ -504,6 +504,22 @@ impl Renderer {
             y += self.heights.height(block.id);
         }
         Some(y)
+    }
+
+    /// Top-level block top offsets (`offsets[i]` is the Y of `doc.blocks[i]`).
+    ///
+    /// Computes the whole cumulative sum once, so callers that need many block
+    /// positions (e.g. highlighting the current heading in the outline) do not
+    /// pay O(n) per query like repeated [`Renderer::block_top`] calls.
+    pub fn block_offsets(&mut self, doc: &Document, width: f32, theme: &Theme) -> Vec<f32> {
+        self.heights.prepare(doc, width, theme, self.media.as_ref());
+        let mut offsets = Vec::with_capacity(doc.blocks.len());
+        let mut y = 0.0;
+        for block in &doc.blocks {
+            offsets.push(y);
+            y += self.heights.height(block.id);
+        }
+        offsets
     }
 
     /// Best-known document height (measured blocks where available, estimates

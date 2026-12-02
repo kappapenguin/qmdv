@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Long-press actions for one open tab row. -->
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/tabMenuClose"
+        android:title="@string/tab_menu_close" />
+    <item
+        android:id="@+id/tabMenuCloseOthers"
+        android:title="@string/tab_menu_close_others" />
+    <item
+        android:id="@+id/tabMenuCopyName"
+        android:title="@string/tab_menu_copy_name" />
+    <item
+        android:id="@+id/tabMenuReload"
+        android:title="@string/tab_menu_reload" />
+</menu>

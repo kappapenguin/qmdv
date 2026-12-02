@@ -13,9 +13,9 @@
 //!   other scheme is refused.
 //! * Images are rendered as placeholders; remote images are never fetched and
 //!   local paths are never exposed as `src`.
-//! * Code highlighting uses `qmdv-highlight` and is emitted as inline coloured
-//!   `<span>`s (no CSS classes from the highlight theme, so the output stays
-//!   stable offline).
+//! * Code highlighting uses `qmdv-highlight` and is emitted as `hl-N` spans
+//!   backed by a page-local stylesheet, so light/dark/AMOLED switching is a
+//!   pure CSS change (no re-render, no network, no theme CSS files).
 //!
 //! The module is window-free and fully unit tested on the host.
 
@@ -27,7 +27,7 @@ use qmdv_core::doc::{AlertKind, Align, Block, BlockKind, Document, Inline, ListI
 use qmdv_core::lines::LineSource;
 use qmdv_core::links::{classify_link, LinkTarget};
 use qmdv_highlight::{
-    Highlighter, LineHighlighter, StyledSpan, MAX_CHECKPOINT_FILE_BYTES, TAB_WIDTH,
+    HighlightStyle, Highlighter, LineHighlighter, StyledSpan, MAX_CHECKPOINT_FILE_BYTES, TAB_WIDTH,
 };
 use serde::Serialize;
 
@@ -80,6 +80,22 @@ pub struct RenderResult {
     pub html: String,
     /// Headings found in the document, in source order.
     pub toc: Vec<TocItem>,
+    /// Whether the page contains a code block (highlight styles were emitted).
+    pub has_code: bool,
+    /// Whether the page contains math, so KaTeX was bundled into the page.
+    pub has_math: bool,
+    /// Whether the page contains Mermaid diagrams, so mermaid.js was bundled.
+    pub has_mermaid: bool,
+}
+
+/// Assets a page actually needs. Loading the 5.5 MB Mermaid bundle (and KaTeX)
+/// for a plain Markdown page wastes startup time and memory on a phone, so the
+/// shell only references them when the document really uses them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PageFeatures {
+    has_math: bool,
+    has_mermaid: bool,
+    has_code: bool,
 }
 
 /// Version string reported to the Android UI.
@@ -95,7 +111,10 @@ pub fn render_markdown(markdown: &str, dark: bool) -> RenderResult {
 
     let mut renderer = HtmlRenderer {
         highlighter: Highlighter::global(),
-        dark,
+        has_math: false,
+        has_mermaid: false,
+        has_code: false,
+        styles: StyleRegistry::default(),
         footnote_blocks: document
             .footnote_targets
             .iter()
@@ -114,9 +133,19 @@ pub fn render_markdown(markdown: &str, dark: bool) -> RenderResult {
     }
     renderer.render_blocks(&document.blocks, &mut body, true);
 
+    let features = renderer.features();
     RenderResult {
-        html: page_html(&body, dark, "qmdv-markdown-page"),
+        html: page_html(
+            &body,
+            dark,
+            "qmdv-markdown-page",
+            features,
+            &renderer.styles.css(),
+        ),
         toc,
+        has_code: features.has_code,
+        has_math: features.has_math,
+        has_mermaid: features.has_mermaid,
     }
 }
 
@@ -135,7 +164,8 @@ fn clamp_source(source: &str, max: usize) -> (&str, bool) {
 
 /// Render Markdown as the JSON string consumed by `NativeBridge`.
 ///
-/// Shape: `{"html":"…","toc":[{"level":1,"text":"…","slug":"…"}]}`.
+/// Shape: `{"html":"…","toc":[…],"has_code":false,"has_math":false,
+/// "has_mermaid":false}`.
 pub fn render_markdown_json(markdown: &str, dark: bool) -> String {
     let result = render_markdown(markdown, dark);
     serde_json::to_string(&result).unwrap_or_else(|_| "{\"html\":\"\",\"toc\":[]}".to_owned())
@@ -152,13 +182,21 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
     // highlighting `limit` lines costs O(limit) regardless of the file size.
     // (`HighlightJob::spans_for_line` would re-parse from the nearest
     // checkpoint for every line, i.e. O(limit x checkpoint interval).)
-    let mut line_highlighter = if bytes <= MAX_CHECKPOINT_FILE_BYTES {
+    //
+    // Both palettes are advanced together so every token gets a class that
+    // resolves to a light and a dark colour: the WebView can then switch theme
+    // by flipping `data-theme` instead of re-rendering the whole page.
+    let mut highlighters = if bytes <= MAX_CHECKPOINT_FILE_BYTES {
         let highlighter = Highlighter::global();
         let syntax = highlighter.syntax_for_path(Path::new(filename));
-        Some(highlighter.line_highlighter(syntax, dark))
+        Some((
+            highlighter.line_highlighter(syntax, false),
+            highlighter.line_highlighter(syntax, true),
+        ))
     } else {
         None
     };
+    let mut styles = StyleRegistry::default();
 
     let mut body = String::with_capacity(bytes.min(256 * 1024) + 1024);
     body.push_str("<div class=\"qmdv-code-file-wrap\">\n");
@@ -178,14 +216,23 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
     body.push_str(COPY_ICON_SVG);
     body.push_str("</button>");
     body.push_str("</div>\n");
-    body.push_str("<pre class=\"qmdv-code qmdv-code-file\">");
+    // The gutter width follows the total line count so five-digit files do not
+    // push the code to the right on every line.
+    let gutter_digits = total.max(1).to_string().len();
+    write!(
+        body,
+        "<pre class=\"qmdv-code qmdv-code-file\" style=\"--ln-ch: {gutter_digits}ch\">"
+    )
+    .ok();
     for index in 0..limit {
         body.push_str("<span class=\"code-line\"><span class=\"ln\">");
         write!(body, "{}", index + 1).ok();
         body.push_str("</span><span class=\"lc\">");
-        match line_highlighter.as_mut() {
-            Some(highlighter) => push_highlighted_line(&mut body, &lines, highlighter, index),
-            None => body.push_str(&escape_html(lines.line(index).unwrap_or(""))),
+        match highlighters.as_mut() {
+            Some((light, dark_spans)) => {
+                push_highlighted_line(&mut body, &lines, light, dark_spans, &mut styles, index);
+            }
+            None => push_escaped(&mut body, lines.line(index).unwrap_or("")),
         }
         body.push_str("</span></span>");
     }
@@ -200,7 +247,16 @@ pub fn render_code(source: &str, filename: &str, dark: bool) -> String {
     }
     body.push_str("</div>\n");
 
-    page_html(&body, dark, "qmdv-code-page")
+    page_html(
+        &body,
+        dark,
+        "qmdv-code-page",
+        PageFeatures {
+            has_code: true,
+            ..PageFeatures::default()
+        },
+        &styles.css(),
+    )
 }
 
 /// Whether a file name should be opened in the Markdown renderer.
@@ -243,7 +299,7 @@ pub fn is_binary_bytes(bytes: &[u8]) -> bool {
 fn collect_toc(document: &Document) -> Vec<TocItem> {
     document
         .outline()
-        .into_iter()
+        .iter()
         .filter(|item| {
             document
                 .blocks
@@ -252,8 +308,8 @@ fn collect_toc(document: &Document) -> Vec<TocItem> {
         })
         .map(|item| TocItem {
             level: item.level,
-            text: item.text,
-            slug: item.slug,
+            text: item.text.clone(),
+            slug: item.slug.clone(),
         })
         .collect()
 }
@@ -264,12 +320,24 @@ fn collect_toc(document: &Document) -> Vec<TocItem> {
 
 struct HtmlRenderer {
     highlighter: Highlighter,
-    dark: bool,
+    has_math: bool,
+    has_mermaid: bool,
+    has_code: bool,
+    /// Interned highlight classes for this page (light + dark palettes).
+    styles: StyleRegistry,
     /// Top-level block index -> footnote number (for `<li id="fn-N">`).
     footnote_blocks: HashMap<usize, usize>,
 }
 
 impl HtmlRenderer {
+    fn features(&self) -> PageFeatures {
+        PageFeatures {
+            has_math: self.has_math,
+            has_mermaid: self.has_mermaid,
+            has_code: self.has_code,
+        }
+    }
+
     fn render_blocks(&mut self, blocks: &[Block], out: &mut String, top_level: bool) {
         for (index, block) in blocks.iter().enumerate() {
             let footnote = if top_level {
@@ -332,28 +400,27 @@ impl HtmlRenderer {
                 text,
             } => self.render_code_block(lang, filename.as_deref(), text, out),
             BlockKind::MathBlock { tex } => {
-                writeln!(
-                    out,
-                    "<div class=\"qmdv-math-block\" data-tex=\"{}\">{}</div>",
-                    escape_html(tex),
-                    escape_html(tex)
-                )
-                .ok();
+                self.has_math = true;
+                out.push_str("<div class=\"qmdv-math-block\" data-tex=\"");
+                push_escaped(out, tex);
+                out.push_str("\">");
+                push_escaped(out, tex);
+                out.push_str("</div>\n");
             }
             BlockKind::Mermaid { source } => {
-                writeln!(out, "<div class=\"mermaid\">{}</div>", escape_html(source)).ok();
+                self.has_mermaid = true;
+                out.push_str("<div class=\"mermaid\">");
+                push_escaped(out, source);
+                out.push_str("</div>\n");
             }
             BlockKind::Rule => out.push_str("<hr>\n"),
             BlockKind::RawHtml { text } => {
                 // Never interpolate raw HTML: unknown mark-up is shown verbatim
                 // as escaped text, exactly like a browser would show a broken
                 // tag but without ever executing it.
-                writeln!(
-                    out,
-                    "<pre class=\"qmdv-raw-html\"><code>{}</code></pre>",
-                    escape_html(text)
-                )
-                .ok();
+                out.push_str("<pre class=\"qmdv-raw-html\"><code>");
+                push_escaped(out, text);
+                out.push_str("</code></pre>\n");
             }
             BlockKind::Table {
                 alignments,
@@ -494,6 +561,7 @@ impl HtmlRenderer {
         text: &str,
         out: &mut String,
     ) {
+        self.has_code = true;
         let source = LineSource::from_text(text);
         let total = source.line_count();
         let limit = total.min(MAX_RENDER_LINES);
@@ -529,19 +597,20 @@ impl HtmlRenderer {
 
         if text.len() <= MAX_HIGHLIGHTED_CODE_BLOCK_BYTES {
             let syntax = self.highlighter.syntax_for_token(lang);
-            let mut highlighter = self.highlighter.line_highlighter(syntax, self.dark);
+            let mut light = self.highlighter.line_highlighter(syntax, false);
+            let mut dark = self.highlighter.line_highlighter(syntax, true);
             for index in 0..limit {
                 if index > 0 {
                     out.push('\n');
                 }
-                push_highlighted_line(out, &source, &mut highlighter, index);
+                push_highlighted_line(out, &source, &mut light, &mut dark, &mut self.styles, index);
             }
         } else {
             for index in 0..limit {
                 if index > 0 {
                     out.push('\n');
                 }
-                out.push_str(&escape_html(source.line(index).unwrap_or("")));
+                push_escaped(out, source.line(index).unwrap_or(""));
             }
         }
         out.push_str("</code></pre>\n</div>\n");
@@ -563,7 +632,7 @@ impl HtmlRenderer {
 
     fn render_inline(&mut self, inline: &Inline, out: &mut String) {
         match inline {
-            Inline::Text(text) => out.push_str(&escape_html(text)),
+            Inline::Text(text) => push_escaped(out, text),
             Inline::Strong(children) => {
                 out.push_str("<strong>");
                 self.render_inlines(children, out);
@@ -580,12 +649,12 @@ impl HtmlRenderer {
                 out.push_str("</del>");
             }
             Inline::Code(code) => {
-                write!(out, "<code>{}</code>", escape_html(code)).ok();
+                out.push_str("<code>");
+                push_escaped(out, code);
+                out.push_str("</code>");
             }
-            Inline::Link { url, children, .. } => self.render_link(url, children, out),
-            Inline::Image {
-                url, alt, width, ..
-            } => self.render_image(url, alt, *width, out),
+            Inline::Link(link) => self.render_link(&link.url, &link.children, out),
+            Inline::Image(image) => self.render_image(&image.url, &image.alt, image.width, out),
             Inline::SoftBreak => out.push('\n'),
             Inline::HardBreak => out.push_str("<br>\n"),
             Inline::Kbd(children) => {
@@ -603,21 +672,24 @@ impl HtmlRenderer {
                 self.render_inlines(children, out);
                 out.push_str("</sub>");
             }
-            Inline::Math { display, tex } => {
-                let class = if *display {
+            Inline::Math(math) => {
+                self.has_math = true;
+                let class = if math.display {
                     "qmdv-math-block"
                 } else {
                     "qmdv-math-inline"
                 };
                 write!(
                     out,
-                    "<span class=\"{class}\" data-tex=\"{}\">{}</span>",
-                    escape_html(tex),
-                    escape_html(tex)
+                    "<span class=\"{class}\" data-tex=\"{}\">",
+                    escape_html(&math.tex)
                 )
                 .ok();
+                push_escaped(out, &math.tex);
+                out.push_str("</span>");
             }
-            Inline::FootnoteReference { number, .. } => {
+            Inline::FootnoteReference(reference) => {
+                let number = reference.number;
                 write!(
                     out,
                     "<sup class=\"qmdv-footnote-ref\">\
@@ -625,7 +697,7 @@ impl HtmlRenderer {
                 )
                 .ok();
             }
-            Inline::RawHtml(text) => out.push_str(&escape_html(text)),
+            Inline::RawHtml(text) => push_escaped(out, text),
         }
     }
 
@@ -751,70 +823,114 @@ fn is_asset_origin(url: &str) -> bool {
 
 /// Append one line of a highlight job as escaped, coloured spans.
 ///
-/// The caller's [`LineHighlighter`] must be advanced in source order: this is
-/// the single forward pass that replaces the per-line checkpoint re-parsing of
-/// `HighlightJob::spans_for_line`.
+/// Both palette highlighters must be advanced in source order: this is the
+/// single forward pass that replaces the per-line checkpoint re-parsing of
+/// `HighlightJob::spans_for_line`. The light and dark spans cover the same
+/// source text, so they can be paired into one class that resolves per theme.
 fn push_highlighted_line(
     out: &mut String,
     source: &LineSource,
-    highlighter: &mut LineHighlighter<'_>,
+    light: &mut LineHighlighter<'_>,
+    dark: &mut LineHighlighter<'_>,
+    styles: &mut StyleRegistry,
     index: usize,
 ) {
     let display = source
         .display_line(index, TAB_WIDTH)
         .unwrap_or(std::borrow::Cow::Borrowed(""));
-    let spans = highlighter.highlight_line(&display);
-    push_spans(out, &display, &spans);
+    let light_spans = light.highlight_line(&display);
+    let dark_spans = dark.highlight_line(&display);
+    push_spans(out, &display, &light_spans, &dark_spans, styles);
 }
 
-fn push_spans(out: &mut String, line: &str, spans: &[StyledSpan]) {
-    if spans.is_empty() {
-        out.push_str(&escape_html(line));
+fn push_spans(
+    out: &mut String,
+    line: &str,
+    light_spans: &[StyledSpan],
+    dark_spans: &[StyledSpan],
+    styles: &mut StyleRegistry,
+) {
+    if light_spans.is_empty() && dark_spans.is_empty() {
+        push_escaped(out, line);
         return;
     }
-    // Generic colouring (plain text / unknown languages) deliberately leaves
-    // unstyled gaps between tokens, so emit the text between spans as plain
-    // escaped HTML instead of dropping it.
-    let mut covered = 0usize;
-    for span in spans {
-        let start = snap_boundary(line, span.range.start);
-        let end = snap_boundary(line, span.range.end);
-        if start > covered {
-            out.push_str(&escape_html(&line[covered..start]));
-            covered = start;
+
+    // Fast path: both themes produced the same token boundaries (the usual
+    // case for plain text and for most syntect languages), so the pair can be
+    // emitted without allocating a boundary list.
+    let same_ranges = light_spans.len() == dark_spans.len()
+        && light_spans
+            .iter()
+            .zip(dark_spans)
+            .all(|(light, dark)| light.range == dark.range);
+    if same_ranges {
+        let mut covered = 0usize;
+        for (light, dark) in light_spans.iter().zip(dark_spans) {
+            let start = snap_boundary(line, light.range.start);
+            let end = snap_boundary(line, light.range.end);
+            if start > covered {
+                push_escaped(out, &line[covered..start]);
+                covered = start;
+            }
+            if end <= covered {
+                continue;
+            }
+            let start = covered.max(start);
+            let class = styles.class_for(light.style, dark.style);
+            write!(out, "<span class=\"hl-{class}\">").ok();
+            push_escaped(out, &line[start..end]);
+            out.push_str("</span>");
+            covered = end;
         }
-        if end <= covered {
+        if covered < line.len() {
+            push_escaped(out, &line[covered..]);
+        }
+        return;
+    }
+
+    // Slow path: the themes merged different runs. Split at every boundary so
+    // each character range has one light and one dark style.
+    let mut boundaries = Vec::with_capacity(light_spans.len() * 2 + dark_spans.len() * 2 + 2);
+    boundaries.push(0);
+    boundaries.push(line.len());
+    for span in light_spans.iter().chain(dark_spans) {
+        boundaries.push(snap_boundary(line, span.range.start));
+        boundaries.push(snap_boundary(line, span.range.end));
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    for pair in boundaries.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        if start >= end {
             continue;
         }
-        let text = &line[covered.max(start)..end];
-        let mut style = String::with_capacity(48);
-        write!(
-            style,
-            "color:#{:02x}{:02x}{:02x}",
-            span.style.fg.r, span.style.fg.g, span.style.fg.b
-        )
-        .ok();
-        if span.style.bold {
-            style.push_str(";font-weight:bold");
+        match (style_at(light_spans, start), style_at(dark_spans, start)) {
+            (None, None) => push_escaped(out, &line[start..end]),
+            (light, dark) => {
+                // A gap in one theme only (rare) borrows the other palette's
+                // style so the text still gets a class.
+                let pair = match (light, dark) {
+                    (Some(light), Some(dark)) => (light, dark),
+                    (Some(style), None) | (None, Some(style)) => (style, style),
+                    (None, None) => unreachable!(),
+                };
+                let class = styles.class_for(pair.0, pair.1);
+                write!(out, "<span class=\"hl-{class}\">").ok();
+                push_escaped(out, &line[start..end]);
+                out.push_str("</span>");
+            }
         }
-        if span.style.italic {
-            style.push_str(";font-style:italic");
-        }
-        if span.style.underline {
-            style.push_str(";text-decoration:underline");
-        }
-        write!(
-            out,
-            "<span style=\"{}\">{}</span>",
-            style,
-            escape_html(text)
-        )
-        .ok();
-        covered = end;
     }
-    if covered < line.len() {
-        out.push_str(&escape_html(&line[covered..]));
-    }
+}
+
+/// Style covering `offset`, or `None` when the offset falls in an unstyled gap
+/// (the generic tokenizer deliberately leaves punctuation uncoloured).
+fn style_at(spans: &[StyledSpan], offset: usize) -> Option<HighlightStyle> {
+    spans
+        .iter()
+        .find(|span| span.range.start <= offset && offset < span.range.end)
+        .map(|span| span.style)
 }
 
 /// Clamp `byte` to `line` and snap it down to a character boundary.
@@ -826,6 +942,113 @@ fn snap_boundary(line: &str, mut byte: usize) -> usize {
     byte
 }
 
+/// A highlight style reduced to a hashable key (`fg` plus font flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StyleKey {
+    fg: u32,
+    flags: u8,
+}
+
+impl StyleKey {
+    fn from_style(style: HighlightStyle) -> Self {
+        let fg =
+            (u32::from(style.fg.r) << 16) | (u32::from(style.fg.g) << 8) | u32::from(style.fg.b);
+        let mut flags = 0;
+        if style.bold {
+            flags |= 1;
+        }
+        if style.italic {
+            flags |= 2;
+        }
+        if style.underline {
+            flags |= 4;
+        }
+        Self { fg, flags }
+    }
+
+    fn push_css(self, out: &mut String) {
+        write!(out, "color:#{:06x}", self.fg).ok();
+        if self.flags & 1 != 0 {
+            out.push_str(";font-weight:bold");
+        }
+        if self.flags & 2 != 0 {
+            out.push_str(";font-style:italic");
+        }
+        if self.flags & 4 != 0 {
+            out.push_str(";text-decoration:underline");
+        }
+    }
+}
+
+/// Interns `(light, dark)` style pairs into `hl-N` classes for one page.
+///
+/// The emitted CSS is keyed on `html[data-theme]`, so switching between light,
+/// dark and AMOLED only changes the theme attribute: the WebView never has to
+/// re-render the HTML.
+#[derive(Debug, Default)]
+struct StyleRegistry {
+    classes: HashMap<(StyleKey, StyleKey), usize>,
+    pairs: Vec<(StyleKey, StyleKey)>,
+}
+
+impl StyleRegistry {
+    fn class_for(&mut self, light: HighlightStyle, dark: HighlightStyle) -> usize {
+        let key = (StyleKey::from_style(light), StyleKey::from_style(dark));
+        if let Some(&index) = self.classes.get(&key) {
+            return index;
+        }
+        let index = self.pairs.len();
+        self.classes.insert(key, index);
+        self.pairs.push(key);
+        index
+    }
+
+    fn css(&self) -> String {
+        if self.pairs.is_empty() {
+            return String::new();
+        }
+        let mut css = String::with_capacity(self.pairs.len() * 200 + 16);
+        for (index, (light, dark)) in self.pairs.iter().enumerate() {
+            write!(css, "html[data-theme=\"light\"] .hl-{index}{{").ok();
+            light.push_css(&mut css);
+            css.push_str("}\n");
+            // AMOLED reuses the dark token palette; only the surfaces change.
+            for theme in ["dark", "amoled"] {
+                write!(css, "html[data-theme=\"{theme}\"] .hl-{index}{{").ok();
+                dark.push_css(&mut css);
+                css.push_str("}\n");
+            }
+        }
+        css
+    }
+}
+
+/// Append `text` with the five HTML-significant characters escaped.
+///
+/// This is the allocation-free hot path used for element bodies; attributes go
+/// through [`escape_html`] because `write!` needs an owned `String`.
+fn push_escaped(out: &mut String, text: &str) {
+    let mut last = 0usize;
+    for (index, byte) in text.bytes().enumerate() {
+        let replacement = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if last < index {
+            out.push_str(&text[last..index]);
+        }
+        out.push_str(replacement);
+        last = index + 1;
+    }
+    if last < text.len() {
+        out.push_str(&text[last..]);
+    }
+}
+
 /// HTML-escape text for both element content and quoted attribute values.
 ///
 /// Escaping the five significant characters is enough because every rendered
@@ -833,16 +1056,7 @@ fn snap_boundary(line: &str, mut byte: usize) -> usize {
 /// no raw HTML from the document is ever emitted.
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
+    push_escaped(&mut out, text);
     out
 }
 
@@ -850,11 +1064,40 @@ fn escape_html(text: &str) -> String {
 // Page shell (CSS + bundled Mermaid/KaTeX scripts)
 // ---------------------------------------------------------------------------
 
-fn page_html(body: &str, dark: bool, body_class: &str) -> String {
-    let mut html = String::with_capacity(body.len() + STYLE.len() + SCRIPT.len() + 4096);
+fn page_html(
+    body: &str,
+    dark: bool,
+    body_class: &str,
+    features: PageFeatures,
+    highlight_css: &str,
+) -> String {
+    page_html_with_theme(
+        body,
+        if dark { "dark" } else { "light" },
+        body_class,
+        features,
+        highlight_css,
+    )
+}
+
+/// Shell with an explicit theme name, so an AMOLED document can be produced
+/// without changing the existing `dark: bool` entry points.
+fn page_html_with_theme(
+    body: &str,
+    theme: &str,
+    body_class: &str,
+    features: PageFeatures,
+    highlight_css: &str,
+) -> String {
+    let mut html =
+        String::with_capacity(body.len() + STYLE.len() + SCRIPT.len() + highlight_css.len() + 4096);
     html.push_str("<!DOCTYPE html>\n<html lang=\"ja\" data-theme=\"");
-    html.push_str(if dark { "dark" } else { "light" });
-    html.push_str("\">\n<head>\n<meta charset=\"utf-8\">\n");
+    html.push_str(theme);
+    html.push_str("\" data-wrap=\"0\"");
+    if features.has_code {
+        html.push_str(" data-code=\"1\"");
+    }
+    html.push_str(">\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str(
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=5, user-scalable=yes\">\n",
     );
@@ -865,15 +1108,28 @@ fn page_html(body: &str, dark: bool, body_class: &str) -> String {
          font-src 'self' data:; img-src 'self' data:; connect-src 'none'; \
          frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'\">\n",
     );
-    html.push_str("<link rel=\"stylesheet\" href=\"katex/katex.min.css\">\n<style>\n");
+    // KaTeX's stylesheet is only useful (and only costs a request) when the
+    // document has math.
+    if features.has_math {
+        html.push_str("<link rel=\"stylesheet\" href=\"katex/katex.min.css\">\n");
+    }
+    html.push_str("<style>\n");
     html.push_str(STYLE);
+    html.push_str(highlight_css);
     html.push_str("</style>\n</head>\n<body class=\"");
     html.push_str(body_class);
     html.push_str("\">\n<main class=\"markdown-body\">\n");
     html.push_str(body);
     html.push_str("\n</main>\n");
-    html.push_str("<script src=\"katex/katex.min.js\"></script>\n");
-    html.push_str("<script src=\"mermaid/mermaid.min.js\"></script>\n<script>\n");
+    // Deferred scripts run before DOMContentLoaded, which is where the inline
+    // script starts rendering math/diagrams (see `initPage`).
+    if features.has_math {
+        html.push_str("<script defer src=\"katex/katex.min.js\"></script>\n");
+    }
+    if features.has_mermaid {
+        html.push_str("<script defer src=\"mermaid/mermaid.min.js\"></script>\n");
+    }
+    html.push_str("<script>\n");
     html.push_str(SCRIPT);
     html.push_str("</script>\n</body>\n</html>\n");
     html
@@ -938,6 +1194,35 @@ html[data-theme="dark"] {
     --alert-caution-bg: #2d1214;
     --mark-bg: #3b2300;
 }
+html[data-theme="amoled"] {
+    color-scheme: dark;
+    --bg: #000000;
+    --fg: #e6edf3;
+    --muted: #8b949e;
+    --border: #21262d;
+    --border-muted: #161b22;
+    --link: #58a6ff;
+    --code-bg: #0a0d12;
+    --inline-code-bg: rgba(110, 118, 129, 0.3);
+    --quote-fg: #8b949e;
+    --quote-border: #21262d;
+    --table-header: #0a0d12;
+    --table-stripe: #0a0d12;
+    --kbd-bg: #0a0d12;
+    --kbd-border: #21262d;
+    --image-bg: #0a0d12;
+    --alert-note: #58a6ff;
+    --alert-tip: #3fb950;
+    --alert-important: #ab7df8;
+    --alert-warning: #d29922;
+    --alert-caution: #f85149;
+    --alert-note-bg: #0b1624;
+    --alert-tip-bg: #0b1d14;
+    --alert-important-bg: #1a1227;
+    --alert-warning-bg: #1f1a0e;
+    --alert-caution-bg: #240e10;
+    --mark-bg: #3b2300;
+}
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 html, body {
@@ -965,6 +1250,7 @@ h1, h2, h3, h4, h5, h6 {
     margin: 24px 0 16px;
     font-weight: 600;
     line-height: 1.25;
+    scroll-margin-top: 44px;
 }
 h1 { font-size: 1.75em; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); }
 h2 { font-size: 1.4em; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); }
@@ -1030,8 +1316,14 @@ pre.qmdv-code {
     font-size: 13px;
     line-height: 1.45;
     tab-size: 4;
+    -webkit-user-select: text;
+    user-select: text;
 }
-pre.qmdv-code code { white-space: pre; }
+pre.qmdv-code code {
+    white-space: pre;
+    -webkit-user-select: text;
+    user-select: text;
+}
 .qmdv-code-block {
     margin: 0 0 16px;
     background: var(--code-bg);
@@ -1047,6 +1339,7 @@ pre.qmdv-code code { white-space: pre; }
     display: flex;
     align-items: center;
     gap: 8px;
+    min-height: 44px;
     padding: 4px 10px;
     color: var(--muted);
     background: var(--code-bg);
@@ -1073,10 +1366,10 @@ pre.qmdv-code code { white-space: pre; }
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 24px;
-    height: 22px;
+    min-width: 40px;
+    min-height: 36px;
     margin-left: auto;
-    padding: 0;
+    padding: 6px 10px;
     color: var(--muted);
     background: transparent;
     border: 1px solid var(--border);
@@ -1085,6 +1378,9 @@ pre.qmdv-code code { white-space: pre; }
     font-size: 11px;
     line-height: 1.4;
     cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
 }
 .qmdv-copy svg {
     width: 14px;
@@ -1114,7 +1410,20 @@ pre.qmdv-raw-html {
     font-size: 13px;
     white-space: pre-wrap;
 }
-.qmdv-table-wrap { overflow-x: auto; margin: 0 0 16px; }
+.qmdv-table-wrap {
+    overflow-x: auto;
+    margin: 0 0 16px;
+    background:
+        linear-gradient(to right, var(--bg) 30%, rgba(0, 0, 0, 0)) left center,
+        linear-gradient(to left, var(--bg) 30%, rgba(0, 0, 0, 0)) right center,
+        linear-gradient(to right, rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0)) left center,
+        linear-gradient(to left, rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0)) right center;
+    background-repeat: no-repeat;
+    background-size: 24px 100%, 24px 100%, 24px 100%, 24px 100%;
+    background-attachment: local, local, scroll, scroll;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+}
 table { border-collapse: collapse; border-spacing: 0; }
 th, td {
     padding: 6px 13px;
@@ -1145,7 +1454,15 @@ details {
     padding: 0 0 0 1em;
     border-left: 2px solid var(--border-muted);
 }
-summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
+summary {
+    cursor: pointer;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 8px 4px;
+    margin-bottom: 8px;
+}
 sup, sub { font-size: 0.75em; line-height: 0; }
 .qmdv-footnote-ref a { padding: 0 0.15em; }
 .qmdv-footnote-backref { margin-left: 0.4em; }
@@ -1161,7 +1478,12 @@ sup, sub { font-size: 0.75em; line-height: 0; }
 }
 .qmdv-image-blocked { color: var(--muted); font-size: 0.9em; }
 .qmdv-link-blocked { color: var(--muted); text-decoration: line-through; }
-.qmdv-math-inline { white-space: nowrap; }
+.qmdv-math-inline {
+    display: inline-block;
+    max-width: 100%;
+    overflow-x: auto;
+    vertical-align: middle;
+}
 .qmdv-math-block {
     display: block;
     margin: 0 0 16px;
@@ -1177,6 +1499,82 @@ sup, sub { font-size: 0.75em; line-height: 0; }
     font-size: 13px;
 }
 .mermaid svg { max-width: 100%; height: auto; }
+.mermaid.qmdv-diagram-ready { cursor: zoom-in; }
+/* Full-screen Mermaid lightbox (pinch zoom + one-finger pan). */
+.qmdv-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 2147483000;
+    display: none;
+    background: rgba(0, 0, 0, 0.9);
+    overscroll-behavior: contain;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+}
+.qmdv-lightbox.is-open { display: block; }
+.qmdv-lightbox-stage {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    touch-action: none;
+    cursor: grab;
+}
+.qmdv-lightbox-stage:active { cursor: grabbing; }
+.qmdv-lightbox-content {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    transform-origin: center center;
+    will-change: transform;
+}
+.qmdv-lightbox-content svg {
+    display: block;
+    width: auto;
+    height: auto;
+    max-width: 92vw;
+    max-height: 70vh;
+    background: var(--bg);
+    border-radius: 6px;
+}
+.qmdv-lightbox-toolbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.7), rgba(0, 0, 0, 0));
+}
+.qmdv-lightbox-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 48px;
+    min-height: 48px;
+    padding: 0 12px;
+    color: #f0f6fc;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 10px;
+    font-family: inherit;
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+}
+.qmdv-lightbox-btn:active { background: rgba(255, 255, 255, 0.3); }
+.qmdv-lightbox-zoom-label {
+    min-width: 64px;
+    font-variant-numeric: tabular-nums;
+    font-size: 14px;
+}
 .qmdv-truncated {
     margin: 8px 0 16px;
     padding: 8px 12px;
@@ -1189,6 +1587,10 @@ sup, sub { font-size: 0.75em; line-height: 0; }
     position: sticky;
     top: 0;
     z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
     padding: 8px 14px;
     color: var(--muted);
     background: var(--code-bg);
@@ -1202,10 +1604,14 @@ pre.qmdv-code-file { margin: 0; border-radius: 0; padding: 8px 0; background: va
 .qmdv-code-file .code-line { display: flex; align-items: flex-start; }
 .qmdv-code-file .ln {
     flex: 0 0 auto;
-    min-width: 3.4em;
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    min-width: calc(var(--ln-ch, 3ch) + 14px);
     padding: 0 10px 0 6px;
     text-align: right;
     color: var(--muted);
+    background: var(--bg);
     border-right: 1px solid var(--border-muted);
     user-select: none;
     -webkit-user-select: none;
@@ -1215,8 +1621,61 @@ pre.qmdv-code-file { margin: 0; border-radius: 0; padding: 8px 0; background: va
     padding: 0 12px;
     white-space: pre;
 }
+html[data-wrap="1"] pre.qmdv-code code,
+html[data-wrap="1"] .qmdv-code-file .lc {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
 .qmdv-code-file .code-line:target { background: var(--mark-bg); }
+/* Current-chapter badge pinned to the top of the reading area. */
+.qmdv-chapter {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 5;
+    display: none;
+    align-items: center;
+    gap: 8px;
+    height: 34px;
+    padding: 0 14px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--bg);
+    border-bottom: 1px solid var(--border-muted);
+    overflow: hidden;
+    white-space: nowrap;
+    pointer-events: none;
+    -webkit-user-select: none;
+    user-select: none;
+}
+.qmdv-chapter.is-visible { display: flex; }
+.qmdv-chapter::before {
+    content: "";
+    flex: 0 0 auto;
+    width: 3px;
+    height: 14px;
+    border-radius: 2px;
+    background: var(--link);
+}
+.qmdv-chapter-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+html[data-chapter="0"] .qmdv-chapter { display: none !important; }
+
 ::selection { background: rgba(84, 174, 255, 0.4); }
+@media (max-width: 480px) {
+    .markdown-body { padding: 12px 12px 72px; }
+    h1 { font-size: 1.5em; }
+    h2 { font-size: 1.3em; }
+    h3 { font-size: 1.12em; }
+    h4 { font-size: 1.02em; }
+    ul, ol { padding-left: 1.4em; }
+    th, td { padding: 5px 8px; }
+}
 "#;
 
 const SCRIPT: &str = r#"
@@ -1348,9 +1807,16 @@ const SCRIPT: &str = r#"
   // Generation counter: a theme switch starts a new pass, and any Promise that
   // resolves for an older pass is dropped instead of overwriting newer output.
   var renderGen = 0;
-  function renderDiagrams(theme) {
-    if (!window.mermaid || diagrams.length === 0) { return; }
-    var gen = ++renderGen;
+  // Diagrams currently within the observer's root margin, so a theme switch
+  // only re-renders what the user can actually see.
+  var visibleDiagrams = [];
+
+  function mermaidTheme() {
+    return root.getAttribute("data-theme") === "light" ? "default" : "dark";
+  }
+
+  function initMermaid(theme) {
+    if (!window.mermaid) { return false; }
     try {
       mermaid.initialize({
         startOnLoad: false,
@@ -1359,53 +1825,457 @@ const SCRIPT: &str = r#"
         htmlLabels: false,
         fontFamily: "inherit"
       });
+      return true;
     } catch (error) {
+      return false;
+    }
+  }
+
+  function renderDiagram(el) {
+    if (!window.mermaid) { return; }
+    var theme = mermaidTheme();
+    if (el.getAttribute("data-qmdv-theme") === theme &&
+        el.classList.contains("qmdv-diagram-ready")) {
       return;
     }
-    var index = 0;
-    function next() {
-      if (gen !== renderGen || index >= diagrams.length) { return; }
-      var el = diagrams[index++];
-      var src = el.getAttribute("data-src") || "";
-      var id = "qmdv-mermaid-" + (diagramSequence++);
-      try {
-        Promise.resolve(mermaid.render(id, src)).then(function (out) {
-          if (gen !== renderGen) { return; }
-          el.innerHTML = (typeof out === "string") ? out : ((out && out.svg) || "");
-          el.classList.add("qmdv-diagram-ready");
-          next();
-        }).catch(function () {
-          if (gen !== renderGen) { return; }
-          el.textContent = src;
-          el.classList.add("qmdv-diagram-error");
-          next();
-        });
-      } catch (error) {
+    var src = el.getAttribute("data-src") || "";
+    if (!src) { return; }
+    var gen = renderGen;
+    var id = "qmdv-mermaid-" + (diagramSequence++);
+    try {
+      Promise.resolve(mermaid.render(id, src)).then(function (out) {
+        if (gen !== renderGen) { return; }
+        el.innerHTML = (typeof out === "string") ? out : ((out && out.svg) || "");
+        el.classList.add("qmdv-diagram-ready");
+        el.classList.remove("qmdv-diagram-error");
+        el.setAttribute("data-qmdv-theme", theme);
+        bindDiagramLightbox(el);
+      }).catch(function () {
         if (gen !== renderGen) { return; }
         el.textContent = src;
-        next();
+        el.classList.add("qmdv-diagram-error");
+        el.classList.remove("qmdv-diagram-ready");
+        el.setAttribute("data-qmdv-theme", theme);
+      });
+    } catch (error) {
+      el.textContent = src;
+      el.classList.add("qmdv-diagram-error");
+    }
+  }
+
+  function initDiagrams() {
+    if (diagrams.length === 0) { return; }
+    initMermaid(mermaidTheme());
+    for (var n = 0; n < diagrams.length; n++) { bindDiagramLightbox(diagrams[n]); }
+    if (!window.IntersectionObserver) {
+      for (var i = 0; i < diagrams.length; i++) { renderDiagram(diagrams[i]); }
+      return;
+    }
+    // Only parse diagrams near the viewport; a long document can contain many
+    // Mermaid blocks and parsing them all up front stalls the WebView.
+    var observer = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        var el = entries[i].target;
+        var at = visibleDiagrams.indexOf(el);
+        if (entries[i].isIntersecting) {
+          if (at < 0) { visibleDiagrams.push(el); }
+          renderDiagram(el);
+        } else if (at >= 0) {
+          visibleDiagrams.splice(at, 1);
+        }
+      }
+    }, { rootMargin: "300px 0px" });
+    for (var j = 0; j < diagrams.length; j++) { observer.observe(diagrams[j]); }
+  }
+
+  // ------------------------------------------------------------------
+  // Mermaid lightbox: pinch zoom (0.5x-5x) + one-finger pan
+  // ------------------------------------------------------------------
+
+  var QMDV_MIN_SCALE = 0.5;
+  var QMDV_MAX_SCALE = 5;
+  var lightbox = null;
+  var lightboxState = { scale: 1, x: 0, y: 0 };
+  var lightboxPointers = Object.create(null);
+  var lightboxGesture = null;
+  var lightboxSuppressBackdrop = false;
+  var lightboxBodyOverflow = "";
+
+  function lightboxPointersList() {
+    var list = [];
+    for (var key in lightboxPointers) {
+      if (Object.prototype.hasOwnProperty.call(lightboxPointers, key)) {
+        list.push(lightboxPointers[key]);
       }
     }
-    next();
+    return list;
   }
 
-  function isDark() {
-    return root.getAttribute("data-theme") === "dark";
+  function clampLightboxScale(value) {
+    return Math.min(QMDV_MAX_SCALE, Math.max(QMDV_MIN_SCALE, value));
   }
 
-  window.qmdvApplyTheme = function (dark) {
-    var theme = dark ? "dark" : "light";
+  function applyLightboxTransform() {
+    if (!lightbox) { return; }
+    var content = lightbox.querySelector(".qmdv-lightbox-content");
+    if (!content) { return; }
+    var state = lightboxState;
+    content.style.transform =
+      "translate(-50%, -50%) translate(" + state.x.toFixed(2) + "px, " +
+      state.y.toFixed(2) + "px) scale(" + state.scale.toFixed(3) + ")";
+    var label = lightbox.querySelector('[data-action="reset"]');
+    if (label) { label.textContent = Math.round(state.scale * 100) + "%"; }
+  }
+
+  function startLightboxGesture() {
+    var points = lightboxPointersList();
+    if (points.length >= 2) {
+      var dx = points[1].x - points[0].x;
+      var dy = points[1].y - points[0].y;
+      lightboxGesture = {
+        type: "pinch",
+        distance: Math.max(1, Math.sqrt(dx * dx + dy * dy)),
+        midX: (points[0].x + points[1].x) / 2,
+        midY: (points[0].y + points[1].y) / 2,
+        scale: lightboxState.scale,
+        x: lightboxState.x,
+        y: lightboxState.y,
+        moved: true
+      };
+    } else if (points.length === 1) {
+      lightboxGesture = {
+        type: "pan",
+        startX: points[0].x,
+        startY: points[0].y,
+        x: lightboxState.x,
+        y: lightboxState.y,
+        moved: false
+      };
+    } else {
+      lightboxGesture = null;
+    }
+  }
+
+  function moveLightboxGesture() {
+    var gesture = lightboxGesture;
+    if (!gesture) { return; }
+    var points = lightboxPointersList();
+    if (gesture.type === "pan") {
+      if (points.length !== 1) { return; }
+      var dx = points[0].x - gesture.startX;
+      var dy = points[0].y - gesture.startY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) { gesture.moved = true; }
+      lightboxState.x = gesture.x + dx;
+      lightboxState.y = gesture.y + dy;
+    } else if (gesture.type === "pinch") {
+      if (points.length < 2) { return; }
+      var pdx = points[1].x - points[0].x;
+      var pdy = points[1].y - points[0].y;
+      var distance = Math.max(1, Math.sqrt(pdx * pdx + pdy * pdy));
+      var midX = (points[0].x + points[1].x) / 2;
+      var midY = (points[0].y + points[1].y) / 2;
+      var scale = clampLightboxScale(gesture.scale * (distance / gesture.distance));
+      // Keep the content point under the initial midpoint anchored to the
+      // current midpoint, so pinch and two-finger drag work together.
+      var anchorX = (gesture.midX - window.innerWidth / 2 - gesture.x) / gesture.scale;
+      var anchorY = (gesture.midY - window.innerHeight / 2 - gesture.y) / gesture.scale;
+      lightboxState.scale = scale;
+      lightboxState.x = midX - window.innerWidth / 2 - anchorX * scale;
+      lightboxState.y = midY - window.innerHeight / 2 - anchorY * scale;
+    } else {
+      return;
+    }
+    applyLightboxTransform();
+  }
+
+  function zoomLightbox(factor) {
+    var next = clampLightboxScale(lightboxState.scale * factor);
+    if (next === lightboxState.scale) { return; }
+    var ratio = next / lightboxState.scale;
+    lightboxState.scale = next;
+    lightboxState.x *= ratio;
+    lightboxState.y *= ratio;
+    applyLightboxTransform();
+  }
+
+  function resetLightbox() {
+    lightboxState = { scale: 1, x: 0, y: 0 };
+    applyLightboxTransform();
+  }
+
+  function onLightboxKeydown(event) {
+    if (event.key === "Escape" || event.key === "Esc") {
+      event.preventDefault();
+      closeLightbox();
+    }
+  }
+
+  function closeLightbox() {
+    if (!lightbox || !lightbox.classList.contains("is-open")) { return; }
+    lightbox.classList.remove("is-open");
+    var content = lightbox.querySelector(".qmdv-lightbox-content");
+    if (content) {
+      while (content.firstChild) { content.removeChild(content.firstChild); }
+    }
+    lightboxPointers = Object.create(null);
+    lightboxGesture = null;
+    lightboxSuppressBackdrop = false;
+    document.body.style.overflow = lightboxBodyOverflow;
+    document.removeEventListener("keydown", onLightboxKeydown);
+  }
+
+  function createLightbox() {
+    var el = document.createElement("div");
+    el.className = "qmdv-lightbox";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-label", "図の拡大表示");
+    el.innerHTML =
+      '<div class="qmdv-lightbox-stage">' +
+        '<div class="qmdv-lightbox-content"></div>' +
+      "</div>" +
+      '<div class="qmdv-lightbox-toolbar" role="toolbar" aria-label="拡大表示の操作">' +
+        '<button type="button" class="qmdv-lightbox-btn" data-action="zoom-out" aria-label="縮小">&minus;</button>' +
+        '<button type="button" class="qmdv-lightbox-btn qmdv-lightbox-zoom-label" data-action="reset" aria-label="拡大率を100%に戻す">100%</button>' +
+        '<button type="button" class="qmdv-lightbox-btn" data-action="zoom-in" aria-label="拡大">+</button>' +
+        '<button type="button" class="qmdv-lightbox-btn" data-action="close" aria-label="閉じる">&times;</button>' +
+      "</div>";
+    document.body.appendChild(el);
+
+    var stage = el.querySelector(".qmdv-lightbox-stage");
+    el.addEventListener("click", function (event) {
+      var button = (event.target && event.target.closest)
+        ? event.target.closest(".qmdv-lightbox-btn")
+        : null;
+      if (button) {
+        event.preventDefault();
+        var action = button.getAttribute("data-action");
+        if (action === "close") {
+          closeLightbox();
+        } else if (action === "reset") {
+          resetLightbox();
+        } else if (action === "zoom-in") {
+          zoomLightbox(1.25);
+        } else if (action === "zoom-out") {
+          zoomLightbox(1 / 1.25);
+        }
+        return;
+      }
+      if (event.target === stage || event.target === el) {
+        if (lightboxSuppressBackdrop) {
+          lightboxSuppressBackdrop = false;
+          return;
+        }
+        closeLightbox();
+      }
+    });
+
+    stage.addEventListener("pointerdown", function (event) {
+      if (event.pointerType === "mouse" && event.button !== 0) { return; }
+      if (stage.setPointerCapture) {
+        try { stage.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
+      }
+      lightboxPointers[event.pointerId] = { x: event.clientX, y: event.clientY };
+      startLightboxGesture();
+    });
+    stage.addEventListener("pointermove", function (event) {
+      if (!lightboxPointers[event.pointerId]) { return; }
+      lightboxPointers[event.pointerId] = { x: event.clientX, y: event.clientY };
+      moveLightboxGesture();
+    });
+    function endLightboxPointer(event) {
+      if (!lightboxPointers[event.pointerId]) { return; }
+      delete lightboxPointers[event.pointerId];
+      if (lightboxGesture && lightboxGesture.moved) {
+        lightboxSuppressBackdrop = true;
+        window.setTimeout(function () { lightboxSuppressBackdrop = false; }, 350);
+      }
+      startLightboxGesture();
+    }
+    stage.addEventListener("pointerup", endLightboxPointer);
+    stage.addEventListener("pointercancel", endLightboxPointer);
+
+    return el;
+  }
+
+  function openLightbox(sourceSvg) {
+    if (!sourceSvg ||
+        sourceSvg.namespaceURI !== "http://www.w3.org/2000/svg" ||
+        sourceSvg.childNodes.length === 0) {
+      return;
+    }
+    if (!lightbox) { lightbox = createLightbox(); }
+    var content = lightbox.querySelector(".qmdv-lightbox-content");
+    while (content.firstChild) { content.removeChild(content.firstChild); }
+
+    var clone = sourceSvg.cloneNode(true);
+    // Mermaid may leave a pixel max-width on the source; size the clone to the
+    // viewport instead so 100% is always a comfortable fit.
+    clone.removeAttribute("style");
+    var width = 0;
+    var height = 0;
+    try {
+      if (clone.viewBox && clone.viewBox.baseVal && clone.viewBox.baseVal.width > 0) {
+        width = clone.viewBox.baseVal.width;
+        height = clone.viewBox.baseVal.height;
+      }
+    } catch (error) { /* fall back to the laid-out size */ }
+    if (!(width > 0) || !(height > 0)) {
+      var rect = sourceSvg.getBoundingClientRect();
+      width = rect.width || 320;
+      height = rect.height || 240;
+    }
+    var maxWidth = Math.max(160, window.innerWidth * 0.9);
+    var maxHeight = Math.max(160, window.innerHeight * 0.68);
+    var fit = Math.min(maxWidth / width, maxHeight / height);
+    clone.style.width = Math.round(width * fit) + "px";
+    clone.style.height = Math.round(height * fit) + "px";
+    clone.style.maxWidth = "none";
+    clone.style.maxHeight = "none";
+    content.appendChild(clone);
+
+    lightboxState = { scale: 1, x: 0, y: 0 };
+    applyLightboxTransform();
+    lightboxBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    lightbox.classList.add("is-open");
+    document.addEventListener("keydown", onLightboxKeydown);
+    var closeButton = lightbox.querySelector('[data-action="close"]');
+    if (closeButton && closeButton.focus) { closeButton.focus(); }
+  }
+
+  function bindDiagramLightbox(el) {
+    if (!el || el.getAttribute("data-qmdv-lightbox") === "1") { return; }
+    el.setAttribute("data-qmdv-lightbox", "1");
+    el.addEventListener("click", function (event) {
+      if (!el.classList.contains("qmdv-diagram-ready")) { return; }
+      var svg = el.querySelector("svg");
+      if (!svg) { return; }
+      event.preventDefault();
+      openLightbox(svg);
+    });
+  }
+
+  window.qmdvApplyTheme = function (mode) {
+    var theme = "light";
+    if (mode === true || mode === "dark") {
+      theme = "dark";
+    } else if (mode === "amoled") {
+      theme = "amoled";
+    }
     if (root.getAttribute("data-theme") === theme) { return; }
     root.setAttribute("data-theme", theme);
-    for (var i = 0; i < diagrams.length; i++) {
-      var src = diagrams[i].getAttribute("data-src");
-      if (src !== null) {
-        diagrams[i].textContent = src;
-        diagrams[i].classList.remove("qmdv-diagram-ready");
-        diagrams[i].classList.remove("qmdv-diagram-error");
+    // The lightbox shows a detached clone; close it rather than leaving a
+    // diagram in the old palette on screen.
+    closeLightbox();
+    if (diagrams.length === 0) { return; }
+    // Drop in-flight renders and re-render the diagrams near the viewport.
+    // Off-screen diagrams keep their old output and refresh when they scroll
+    // back into range (the observer sees the stale theme attribute).
+    renderGen++;
+    initMermaid(mermaidTheme());
+    for (var i = 0; i < visibleDiagrams.length; i++) {
+      var el = visibleDiagrams[i];
+      el.classList.remove("qmdv-diagram-ready");
+      el.classList.remove("qmdv-diagram-error");
+      el.removeAttribute("data-qmdv-theme");
+      renderDiagram(el);
+    }
+  };
+
+  window.qmdvSetWordWrap = function (enabled) {
+    root.setAttribute("data-wrap", enabled ? "1" : "0");
+  };
+
+  // Topmost heading at the viewport edge, for the outline drawer. A scroll
+  // scan is cheaper than keeping an IntersectionObserver in sync.
+  window.qmdvCurrentHeading = function () {
+    var headings = document.querySelectorAll(
+      "h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]"
+    );
+    var current = "";
+    for (var i = 0; i < headings.length; i++) {
+      if (headings[i].getBoundingClientRect().top <= 24) {
+        current = headings[i].id;
+      } else {
+        break;
       }
     }
-    renderDiagrams(dark ? "dark" : "default");
+    if (!current && headings.length > 0) { current = headings[0].id; }
+    return current;
+  };
+
+  // A small badge pinned to the top of the reading area showing the chapter
+  // the reader is currently in. Android can hide it with
+  // `qmdvSetChapterBadge(false)`.
+  var chapterBadge = null;
+  var chapterBadgeText = null;
+  var chapterHeadings = null;
+  var chapterFrame = 0;
+
+  function chapterNodes() {
+    if (!chapterHeadings) {
+      chapterHeadings = Array.prototype.slice.call(
+        document.querySelectorAll("h1, h2, h3, h4, h5, h6")
+      );
+    }
+    return chapterHeadings;
+  }
+
+  function updateChapterBadge() {
+    chapterFrame = 0;
+    if (root.getAttribute("data-chapter") === "0") { return; }
+    var headings = chapterNodes();
+    if (!headings.length) { return; }
+    if (!chapterBadge) {
+      chapterBadge = document.createElement("div");
+      chapterBadge.className = "qmdv-chapter";
+      chapterBadge.setAttribute("aria-hidden", "true");
+      chapterBadgeText = document.createElement("span");
+      chapterBadgeText.className = "qmdv-chapter-text";
+      chapterBadge.appendChild(chapterBadgeText);
+      document.body.appendChild(chapterBadge);
+    }
+    // Last heading whose top has scrolled past the badge.
+    var current = null;
+    for (var i = 0; i < headings.length; i++) {
+      if (headings[i].getBoundingClientRect().top <= 4) {
+        current = headings[i];
+      } else {
+        break;
+      }
+    }
+    var scrolled = (window.pageYOffset || 0) > 48;
+    var text = current ? (current.textContent || "").trim() : "";
+    if (!scrolled || !text) {
+      chapterBadge.classList.remove("is-visible");
+      return;
+    }
+    chapterBadgeText.textContent = text;
+    chapterBadge.classList.add("is-visible");
+  }
+
+  function scheduleChapterBadge() {
+    if (chapterFrame) { return; }
+    chapterFrame = window.requestAnimationFrame
+      ? window.requestAnimationFrame(updateChapterBadge)
+      : window.setTimeout(updateChapterBadge, 50);
+  }
+
+  window.addEventListener("scroll", scheduleChapterBadge, { passive: true });
+  window.addEventListener("resize", scheduleChapterBadge, { passive: true });
+  window.addEventListener("load", scheduleChapterBadge);
+  scheduleChapterBadge();
+
+  window.qmdvSetChapterBadge = function (enabled) {
+    root.setAttribute("data-chapter", enabled ? "1" : "0");
+    if (chapterBadge) {
+      if (!enabled) {
+        chapterBadge.classList.remove("is-visible");
+      } else {
+        scheduleChapterBadge();
+      }
+    }
   };
 
   window.qmdvScrollToAnchor = function (slug) {
@@ -1415,8 +2285,18 @@ const SCRIPT: &str = r#"
     return true;
   };
 
-  renderMath();
-  renderDiagrams(isDark() ? "dark" : "default");
+  function initPage() {
+    renderMath();
+    initDiagrams();
+  }
+
+  // The bundled KaTeX/Mermaid scripts are deferred, so they are only ready by
+  // DOMContentLoaded; the inline script itself runs while the body is parsed.
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initPage);
+  } else {
+    initPage();
+  }
 })();
 "#;
 
@@ -1628,7 +2508,11 @@ mod tests {
         let rendered = html("```rust\nfn main() {\n    let s = \"hi\";\n}\n```\n");
         assert!(rendered.contains("<pre class=\"qmdv-code\">"), "{rendered}");
         assert!(rendered.contains("language-rust"));
-        assert!(rendered.contains("style=\"color:#"), "{rendered}");
+        assert!(rendered.contains("class=\"hl-"), "{rendered}");
+        assert!(
+            rendered.contains("html[data-theme=\"light\"] .hl-"),
+            "{rendered}"
+        );
         assert!(rendered.contains("fn"), "{rendered}");
     }
 
@@ -1697,7 +2581,8 @@ mod tests {
         assert!(page.contains("class=\"ln\">1<"), "{page}");
         assert!(page.contains("class=\"ln\">2<"), "{page}");
         assert!(page.contains("class=\"ln\">3<"), "{page}");
-        assert!(page.contains("style=\"color:#"), "{page}");
+        assert!(page.contains("class=\"hl-"), "{page}");
+        assert!(page.contains("html[data-theme=\"dark\"] .hl-"), "{page}");
         assert!(page.contains("println!"));
         assert_eq!(MAX_RENDER_LINES, 20_000);
 
@@ -1720,7 +2605,7 @@ mod tests {
         let page = render_code(&source, "large.rs", true);
         assert!(page.contains("qmdv-code-file"), "code page missing");
         assert!(page.contains("qmdv_large_function"), "content missing");
-        assert!(page.contains("style=\"color:#"), "no highlighted spans");
+        assert!(page.contains("class=\"hl-"), "no highlighted spans");
         assert!(
             !page.contains("<p class=\"qmdv-truncated\">"),
             "unexpected truncation"
@@ -1796,17 +2681,108 @@ mod tests {
     }
 
     #[test]
-    fn page_references_bundled_assets_and_locks_network_down() {
+    fn page_loads_bundled_assets_only_when_the_document_needs_them() {
         let page = html("text");
-        assert!(page.contains("katex/katex.min.css"));
-        assert!(page.contains("katex/katex.min.js"));
-        assert!(page.contains("mermaid/mermaid.min.js"));
+        assert!(!page.contains("katex/katex.min.css"), "{page}");
+        assert!(!page.contains("katex/katex.min.js"), "{page}");
+        assert!(!page.contains("mermaid/mermaid.min.js"), "{page}");
         assert!(page.contains("default-src 'none'"));
         assert!(page.contains("connect-src 'none'"));
         assert!(page.contains("data-theme=\"light\""));
         assert!(render_markdown("x", true)
             .html
             .contains("data-theme=\"dark\""));
+
+        let math = html("Euler: $e^{i\\pi} + 1 = 0$\n");
+        assert!(math.contains("katex/katex.min.css"), "{math}");
+        assert!(math.contains("katex/katex.min.js"), "{math}");
+        assert!(!math.contains("mermaid/mermaid.min.js"), "{math}");
+
+        let mermaid = html("```mermaid\nflowchart TD\n  A --> B\n```\n");
+        assert!(mermaid.contains("mermaid/mermaid.min.js"), "{mermaid}");
+        assert!(!mermaid.contains("katex/katex.min.css"), "{mermaid}");
+        assert!(!mermaid.contains("katex/katex.min.js"), "{mermaid}");
+
+        let code = render_code("fn main() {}\n", "main.rs", false);
+        assert!(!code.contains("katex/katex.min"), "{code}");
+        assert!(!code.contains("mermaid/mermaid.min.js"), "{code}");
+    }
+
+    #[test]
+    fn render_result_reports_which_assets_are_needed() {
+        let plain = render_markdown("plain text\n", false);
+        assert!(!plain.has_code && !plain.has_math && !plain.has_mermaid);
+        let all = render_markdown(
+            "$x$\n\n```mermaid\nA --> B\n```\n\n```rust\nfn main() {}\n```\n",
+            false,
+        );
+        assert!(all.has_math, "math feature missing");
+        assert!(all.has_mermaid, "mermaid feature missing");
+        assert!(all.has_code, "code feature missing");
+
+        // The JSON bridge exposes the same flags (Kotlin ignores unknown keys).
+        let json = render_markdown_json("$x$\n", false);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(value["has_math"], true);
+        assert_eq!(value["has_mermaid"], false);
+        assert_eq!(value["has_code"], false);
+    }
+
+    #[test]
+    fn mobile_theme_and_word_wrap_hooks_are_present() {
+        let page = html("text");
+        assert!(page.contains("data-wrap=\"0\""), "{page}");
+        assert!(page.contains("qmdvSetWordWrap"), "{page}");
+        assert!(page.contains("qmdvCurrentHeading"), "{page}");
+        assert!(page.contains("qmdvApplyTheme"), "{page}");
+        assert!(page.contains("html[data-theme=\"amoled\"]"), "{page}");
+        assert!(
+            page.contains("html[data-wrap=\"1\"] pre.qmdv-code code"),
+            "{page}"
+        );
+        assert!(page.contains("scroll-margin-top: 44px"), "{page}");
+        assert!(page.contains("qmdv-chapter"), "{page}");
+        assert!(page.contains("qmdvSetChapterBadge"), "{page}");
+    }
+
+    #[test]
+    fn mermaid_pages_bundle_the_lightbox_and_its_controls() {
+        // Plain documents still get the (inert) lightbox script but never the
+        // 5.5 MB Mermaid bundle.
+        let plain = html("plain text\n");
+        assert!(!plain.contains("mermaid/mermaid.min.js"), "{plain}");
+        assert!(plain.contains("qmdv-lightbox"), "{plain}");
+
+        let page = html("```mermaid\nflowchart TD\n  A --> B\n```\n");
+        assert!(page.contains("mermaid/mermaid.min.js"), "{page}");
+        assert!(page.contains(".qmdv-lightbox"), "{page}");
+        assert!(page.contains("pointerdown"), "{page}");
+        assert!(page.contains("pointermove"), "{page}");
+        assert!(page.contains("Escape"), "{page}");
+        assert!(page.contains("data-action=\"close\""), "{page}");
+        assert!(page.contains("data-action=\"reset\""), "{page}");
+        assert!(page.contains("data-action=\"zoom-in\""), "{page}");
+        assert!(page.contains("data-action=\"zoom-out\""), "{page}");
+        assert!(page.contains("QMDV_MIN_SCALE = 0.5"), "{page}");
+        assert!(page.contains("QMDV_MAX_SCALE = 5"), "{page}");
+        assert!(page.contains("document.body.style.overflow"), "{page}");
+        assert!(page.contains("bindDiagramLightbox"), "{page}");
+        // No CDN: the lightbox only uses the bundled Mermaid script.
+        assert!(!page.contains("cdn.jsdelivr.net"), "{page}");
+        // Long-press selection inside code must stay possible while the copy
+        // control never captures a selection.
+        assert!(page.contains("-webkit-user-select: text"), "{page}");
+        // Wide tables keep the scroll fade and touch panning.
+        assert!(page.contains("touch-action: pan-x pan-y"), "{page}");
+    }
+
+    #[test]
+    fn code_page_gutter_width_follows_the_line_count() {
+        let page = render_code("a\nb\n", "x.txt", false);
+        assert!(page.contains("--ln-ch: 1ch"), "{page}");
+        let many = "line\n".repeat(120);
+        let page = render_code(&many, "x.txt", false);
+        assert!(page.contains("--ln-ch: 3ch"), "{page}");
     }
 
     #[test]

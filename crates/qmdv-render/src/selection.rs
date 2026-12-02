@@ -247,6 +247,29 @@ pub fn selection_span(
     }
 }
 
+/// Whether joining `line` onto `out` needs a restored space.
+///
+/// Only used for prose soft wraps: if the wrap split between two ASCII
+/// alphanumerics, the original space was consumed by shaping. CJK text and
+/// code rows must join without an inserted space.
+fn needs_space(out: &str, line: &Line) -> bool {
+    let Some(last) = out.chars().next_back() else {
+        return false;
+    };
+    if !last.is_ascii_alphanumeric() {
+        return false;
+    }
+    let Some(next) = line
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.text.chars())
+        .next()
+    else {
+        return false;
+    };
+    next.is_ascii_alphanumeric()
+}
+
 /// Extract the selected text from a layout snapshot.
 pub fn text_for(lines: &[Line], selection: &Selection) -> String {
     let (start, end) = selection.ordered();
@@ -255,15 +278,28 @@ pub fn text_for(lines: &[Line], selection: &Selection) -> String {
     }
     let last_line = end.line.min(lines.len() - 1);
     let mut out = String::new();
+    let mut previous: Option<&Line> = None;
     for (line_index, line) in lines
         .iter()
         .enumerate()
         .take(last_line + 1)
         .skip(start.line)
     {
-        if line_index > start.line {
-            out.push('\n');
+        if let Some(prev) = previous {
+            // Soft-wrapped rows of one logical line join without a line break;
+            // a Latin word broken at the wrap point gets its space back.
+            let continuation =
+                prev.block == line.block && prev.logical != 0 && prev.logical == line.logical;
+            if continuation {
+                if prev.source_row.is_none() && line.source_row.is_none() && needs_space(&out, line)
+                {
+                    out.push(' ');
+                }
+            } else {
+                out.push('\n');
+            }
         }
+        previous = Some(line);
         if line.fragments.is_empty() {
             continue;
         }
@@ -405,30 +441,74 @@ pub fn word_at(lines: &[Line], pos: TextPos) -> Option<(TextPos, TextPos)> {
     ))
 }
 
-/// Whole visual line under a click (triple-click selection).
+/// Whole logical line under a click (triple-click selection).
+///
+/// Visual rows that share a [`Line::logical`] group (a soft-wrapped paragraph,
+/// list item, table cell or one code line) are selected together, so the
+/// selection follows the original text rather than the display rows. Lines
+/// with no group (`logical == 0`) select only themselves.
 pub fn line_range(lines: &[Line], line_index: usize) -> Option<(TextPos, TextPos)> {
     let line = lines.get(line_index)?;
-    let first = line
+    let (first_line, last_line) = logical_bounds(lines, line_index, line);
+    let start_index = (first_line..=last_line).find(|&index| {
+        lines[index]
+            .fragments
+            .iter()
+            .any(|fragment| !fragment.text.is_empty())
+    })?;
+    let end_index = (first_line..=last_line).rev().find(|&index| {
+        lines[index]
+            .fragments
+            .iter()
+            .any(|fragment| !fragment.text.is_empty())
+    })?;
+    let start_frag = lines[start_index]
         .fragments
         .iter()
         .position(|fragment| !fragment.text.is_empty())?;
-    let last = line
+    let end_frag = lines[end_index]
         .fragments
         .iter()
-        .rposition(|fragment| !fragment.text.is_empty())
-        .unwrap_or(first);
+        .rposition(|fragment| !fragment.text.is_empty())?;
     Some((
         TextPos {
-            line: line_index,
-            frag: first,
+            line: start_index,
+            frag: start_frag,
             byte: 0,
         },
         TextPos {
-            line: line_index,
-            frag: last,
-            byte: line.fragments[last].text.len(),
+            line: end_index,
+            frag: end_frag,
+            byte: lines[end_index].fragments[end_frag].text.len(),
         },
     ))
+}
+
+/// Contiguous visual rows that belong to the same logical group as `line`.
+fn logical_bounds(lines: &[Line], index: usize, line: &Line) -> (usize, usize) {
+    if line.logical == 0 {
+        return (index, index);
+    }
+    let key = (line.block, line.logical);
+    let mut first = index;
+    while first > 0 {
+        let previous = &lines[first - 1];
+        if previous.block == key.0 && previous.logical == key.1 {
+            first -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut last = index;
+    while last + 1 < lines.len() {
+        let next = &lines[last + 1];
+        if next.block == key.0 && next.logical == key.1 {
+            last += 1;
+        } else {
+            break;
+        }
+    }
+    (first, last)
 }
 
 /// Resolve a scroll-stable document selection against the visible lines.
@@ -660,6 +740,121 @@ mod tests {
     #[test]
     fn hit_test_outside_lines_returns_none() {
         assert!(hit_test(&[], 0.0, 0.0).is_none());
+    }
+
+    /// Minimal selectable line for the logical-grouping tests (no shaping).
+    fn plain_line(
+        block: usize,
+        logical: u32,
+        source_row: Option<usize>,
+        y: f32,
+        text: &str,
+    ) -> Line {
+        Line {
+            y,
+            height: 10.0,
+            x: 0.0,
+            block,
+            source_row,
+            logical,
+            x_range: None,
+            fragments: vec![Fragment {
+                text: text.to_owned(),
+                byte_range: 0..text.len(),
+                style: Default::default(),
+                link: None,
+                glyphs: Vec::new(),
+            }],
+            background: None,
+            left_bars: Vec::new(),
+            rule: false,
+            marker: None,
+            decorations: Vec::new(),
+            details: None,
+            image: None,
+            maths: Vec::new(),
+            code_copy: None,
+        }
+    }
+
+    #[test]
+    fn triple_click_groups_soft_wrapped_rows_of_one_paragraph() {
+        // One Latin paragraph wrapped over two display rows; the wrap space is
+        // restored so the copied text matches the original sentence.
+        let lines = [
+            plain_line(0, 1, None, 0.0, "alpha"),
+            plain_line(0, 1, None, 10.0, "beta"),
+        ];
+        let (start, end) = line_range(&lines, 1).expect("range");
+        assert_eq!(start.line, 0);
+        assert_eq!(end.line, 1);
+        assert_eq!(text_for(&lines, &Selection::new(start, end)), "alpha beta");
+    }
+
+    #[test]
+    fn triple_click_keeps_hard_break_lines_separate() {
+        // A hard break starts a new logical group, so the newline is kept.
+        let lines = [
+            plain_line(0, 1, None, 0.0, "first line"),
+            plain_line(0, 2, None, 10.0, "second line"),
+        ];
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!(start.line, 0);
+        assert_eq!(end.line, 0, "must not swallow the next hard-break line");
+        let selection = Selection::new(
+            start,
+            TextPos {
+                line: 1,
+                frag: 0,
+                byte: lines[1].fragments[0].text.len(),
+            },
+        );
+        assert_eq!(text_for(&lines, &selection), "first line\nsecond line");
+    }
+
+    #[test]
+    fn triple_click_selects_every_wrapped_row_of_one_code_line() {
+        // Soft-wrapped code: same source row, so no newline or space is added.
+        let lines = [
+            plain_line(0, 1, Some(0), 0.0, "let value = "),
+            plain_line(0, 1, Some(0), 10.0, "1234567890;"),
+        ];
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!(end.line, 1);
+        assert_eq!(
+            text_for(&lines, &Selection::new(start, end)),
+            "let value = 1234567890;"
+        );
+    }
+
+    #[test]
+    fn triple_click_does_not_merge_separate_list_items() {
+        let lines = [
+            plain_line(0, 1, None, 0.0, "item one"),
+            plain_line(0, 2, None, 10.0, "item two"),
+        ];
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!(end.line, 0);
+        let selection = Selection::new(
+            start,
+            TextPos {
+                line: 1,
+                frag: 0,
+                byte: lines[1].fragments[0].text.len(),
+            },
+        );
+        assert_eq!(text_for(&lines, &selection), "item one\nitem two");
+    }
+
+    #[test]
+    fn triple_click_on_ungrouped_line_selects_only_that_line() {
+        let lines = [
+            plain_line(0, 0, None, 0.0, "rule"),
+            plain_line(0, 0, None, 10.0, "other"),
+        ];
+        let (start, end) = line_range(&lines, 0).expect("range");
+        assert_eq!((start.line, end.line), (0, 0));
+        assert_eq!(text_for(&lines, &Selection::new(start, end)), "rule");
     }
 
     #[test]

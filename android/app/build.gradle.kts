@@ -65,9 +65,14 @@ android {
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = false
-            // No shrinking rules are needed: everything is either Kotlin or a
-            // JNI entry point referenced from `NativeBridge`.
+            // R8 keeps the APK small enough for low-storage devices. The JNI
+            // entry points and the single exposed JS interface are protected by
+            // `proguard-rules.pro`.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            // Personal distribution: sign the optimised release build with the
+            // auto-generated debug keystore so it installs without extra setup.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -94,7 +99,6 @@ android {
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.webkit:webkit:1.11.0")

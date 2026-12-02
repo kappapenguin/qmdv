@@ -288,6 +288,7 @@ pub fn draw_sidebar(
     show_toggle: bool,
     theme: &Theme,
     style: SidebarStyle,
+    empty_text: &str,
 ) {
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
@@ -309,6 +310,27 @@ pub fn draw_sidebar(
     );
 
     let text_height = (style.font_size * 1.4).max(1.0);
+    if rows.is_empty() {
+        let y = rect.y + style.padding;
+        draw_text(
+            fonts,
+            pixmap,
+            UiText {
+                text: empty_text,
+                x: rect.x + style.padding,
+                y,
+                font_size: style.font_size,
+                color: theme.sidebar_dir,
+                clip: Rect::new(
+                    rect.x + style.padding,
+                    y,
+                    (rect.width - style.padding * 2.0).max(1.0),
+                    text_height,
+                ),
+            },
+        );
+    }
+
     for (index, row) in rows.iter().enumerate() {
         let top = rect.y + index as f32 * style.row_height - scroll_y;
         if top + style.row_height < rect.y || top > rect.y + rect.height {
@@ -600,6 +622,7 @@ mod tests {
             false,
             &theme,
             SidebarStyle::default(),
+            "フォルダを開いていません",
         );
         for y in 0..60u32 {
             for x in 40..120u32 {
@@ -608,6 +631,42 @@ mod tests {
                 assert_eq!(px, [0, 255, 0, 255], "pixel ({x},{y}) leaked outside");
             }
         }
+    }
+
+    #[test]
+    fn empty_tree_draws_a_placeholder_instead_of_a_blank_panel() {
+        let mut fonts = Fonts::new();
+        fonts.load_system_fonts();
+        if fonts.db().is_empty() {
+            return;
+        }
+        let theme = Theme::light();
+        let mut pixmap = Pixmap::new(120, 80).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        draw_sidebar(
+            &mut fonts,
+            &mut pixmap,
+            &[],
+            None,
+            0.0,
+            Rect::new(0.0, 0.0, 60.0, 60.0),
+            SidebarMode::Tree,
+            true,
+            &theme,
+            SidebarStyle::default(),
+            "フォルダを開いていません",
+        );
+        // Outside the sidebar rect stays untouched; the inside is painted.
+        for y in 0..80u32 {
+            for x in 60..120u32 {
+                let idx = (y * 120 + x) as usize * 4;
+                assert_eq!(&pixmap.data()[idx..idx + 4], [0, 255, 0, 255]);
+            }
+        }
+        assert!(pixmap
+            .data()
+            .chunks_exact(4)
+            .any(|px| px[0] != 0 || px[1] != 255 || px[2] != 0));
     }
 
     #[test]

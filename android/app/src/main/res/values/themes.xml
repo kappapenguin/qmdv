@@ -1,13 +1,118 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Qmdv" parent="Theme.AppCompat.DayNight.NoActionBar">
-        <item name="colorPrimary">@color/qmdv_surface</item>
-        <item name="colorPrimaryDark">@color/qmdv_surface</item>
-        <item name="colorAccent">@color/qmdv_accent</item>
+    <!-- Material 3 chrome with the neutral GitHub-like palette. -->
+    <style name="Theme.Qmdv" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/qmdv_accent</item>
+        <item name="colorOnPrimary">@color/qmdv_on_accent</item>
+        <item name="colorPrimaryContainer">@color/qmdv_surface_alt</item>
+        <item name="colorOnPrimaryContainer">@color/qmdv_text</item>
+        <item name="colorSecondary">@color/qmdv_accent</item>
+        <item name="colorOnSecondary">@color/qmdv_on_accent</item>
+        <item name="colorSurface">@color/qmdv_surface</item>
+        <item name="colorOnSurface">@color/qmdv_text</item>
+        <item name="colorSurfaceVariant">@color/qmdv_surface_alt</item>
+        <item name="colorOnSurfaceVariant">@color/qmdv_muted</item>
+        <item name="colorOutline">@color/qmdv_border</item>
+        <item name="colorOutlineVariant">@color/qmdv_border</item>
+        <item name="colorControlNormal">@color/qmdv_muted</item>
+        <item name="colorControlActivated">@color/qmdv_accent</item>
+
         <item name="android:colorBackground">@color/qmdv_surface</item>
         <item name="android:windowBackground">@color/qmdv_surface</item>
+        <!-- Edge-to-edge: the app draws behind both system bars. -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <!-- The surface is light, so the status/navigation bars need dark icons. -->
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <!-- Fixed palette overlays used by the bottom sheets. They do not follow
+         the OS night mode so the in-app theme picker (light / dark / AMOLED)
+         stays consistent even when it differs from the system setting. -->
+    <style name="ThemeOverlay.Qmdv.Light" parent="ThemeOverlay.Material3.Light">
+        <item name="colorPrimary">@color/qmdv_light_accent</item>
+        <item name="colorOnPrimary">@color/qmdv_on_accent</item>
+        <item name="colorSurface">@color/qmdv_light_surface</item>
+        <item name="colorOnSurface">@color/qmdv_light_text</item>
+        <item name="colorSurfaceVariant">@color/qmdv_light_surface_alt</item>
+        <item name="colorOnSurfaceVariant">@color/qmdv_light_muted</item>
+        <item name="colorOutline">@color/qmdv_light_border</item>
+        <item name="colorOutlineVariant">@color/qmdv_light_border</item>
+        <item name="colorSurfaceContainerLow">@color/qmdv_light_surface</item>
+        <item name="colorSurfaceContainer">@color/qmdv_light_surface_alt</item>
+        <item name="colorSurfaceContainerHigh">@color/qmdv_light_surface_alt</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.Qmdv.BottomSheet.Light</item>
+    </style>
+
+    <style name="ThemeOverlay.Qmdv.BottomSheet.Light"
+        parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="colorPrimary">@color/qmdv_light_accent</item>
+        <item name="colorOnPrimary">@color/qmdv_on_accent</item>
+        <item name="colorSurface">@color/qmdv_light_surface</item>
+        <item name="colorOnSurface">@color/qmdv_light_text</item>
+        <item name="colorSurfaceVariant">@color/qmdv_light_surface_alt</item>
+        <item name="colorOnSurfaceVariant">@color/qmdv_light_muted</item>
+        <item name="colorOutline">@color/qmdv_light_border</item>
+        <item name="colorOutlineVariant">@color/qmdv_light_border</item>
+        <item name="colorSurfaceContainerLow">@color/qmdv_light_surface</item>
+        <item name="colorSurfaceContainer">@color/qmdv_light_surface_alt</item>
+    </style>
+
+    <style name="ThemeOverlay.Qmdv.Dark" parent="ThemeOverlay.Material3.Dark">
+        <item name="colorPrimary">@color/qmdv_dark_accent</item>
+        <item name="colorOnPrimary">@color/qmdv_on_accent</item>
+        <item name="colorSurface">@color/qmdv_dark_surface</item>
+        <item name="colorOnSurface">@color/qmdv_dark_text</item>
+        <item name="colorSurfaceVariant">@color/qmdv_dark_surface_alt</item>
+        <item name="colorOnSurfaceVariant">@color/qmdv_dark_muted</item>
+        <item name="colorOutline">@color/qmdv_dark_border</item>
+        <item name="colorOutlineVariant">@color/qmdv_dark_border</item>
+        <item name="colorSurfaceContainerLow">@color/qmdv_dark_surface</item>
+        <item name="colorSurfaceContainer">@color/qmdv_dark_surface_alt</item>
+        <item name="colorSurfaceContainerHigh">@color/qmdv_dark_surface_alt</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.Qmdv.BottomSheet.Dark</item>
+    </style>
+
+    <style name="ThemeOverlay.Qmdv.BottomSheet.Dark"
+        parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="colorPrimary">@color/qmdv_dark_accent</item>
+        <item name="colorOnPrimary">@color/qmdv_on_accent</item>
+        <item name="colorSurface">@color/qmdv_dark_surface</item>
+        <item name="colorOnSurface">@color/qmdv_dark_text</item>
+        <item name="colorSurfaceVariant">@color/qmdv_dark_surface_alt</item>
+        <item name="colorOnSurfaceVariant">@color/qmdv_dark_muted</item>
+        <item name="colorOutline">@color/qmdv_dark_border</item>
+        <item name="colorOutlineVariant">@color/qmdv_dark_border</item>
+        <item name="colorSurfaceContainerLow">@color/qmdv_dark_surface</item>
+        <item name="colorSurfaceContainer">@color/qmdv_dark_surface_alt</item>
+    </style>
+
+    <style name="ThemeOverlay.Qmdv.Amoled" parent="ThemeOverlay.Material3.Dark">
+        <item name="colorPrimary">@color/qmdv_amoled_accent</item>
+        <item name="colorOnPrimary">@color/qmdv_on_accent</item>
+        <item name="colorSurface">@color/qmdv_amoled_surface</item>
+        <item name="colorOnSurface">@color/qmdv_amoled_text</item>
+        <item name="colorSurfaceVariant">@color/qmdv_amoled_surface_alt</item>
+        <item name="colorOnSurfaceVariant">@color/qmdv_amoled_muted</item>
+        <item name="colorOutline">@color/qmdv_amoled_border</item>
+        <item name="colorOutlineVariant">@color/qmdv_amoled_border</item>
+        <item name="colorSurfaceContainerLow">@color/qmdv_amoled_surface</item>
+        <item name="colorSurfaceContainer">@color/qmdv_amoled_surface_alt</item>
+        <item name="colorSurfaceContainerHigh">@color/qmdv_amoled_surface_alt</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.Qmdv.BottomSheet.Amoled</item>
+    </style>
+
+    <style name="ThemeOverlay.Qmdv.BottomSheet.Amoled"
+        parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="colorPrimary">@color/qmdv_amoled_accent</item>
+        <item name="colorOnPrimary">@color/qmdv_on_accent</item>
+        <item name="colorSurface">@color/qmdv_amoled_surface</item>
+        <item name="colorOnSurface">@color/qmdv_amoled_text</item>
+        <item name="colorSurfaceVariant">@color/qmdv_amoled_surface_alt</item>
+        <item name="colorOnSurfaceVariant">@color/qmdv_amoled_muted</item>
+        <item name="colorOutline">@color/qmdv_amoled_border</item>
+        <item name="colorOutlineVariant">@color/qmdv_amoled_border</item>
+        <item name="colorSurfaceContainerLow">@color/qmdv_amoled_surface</item>
+        <item name="colorSurfaceContainer">@color/qmdv_amoled_surface_alt</item>
     </style>
 </resources>

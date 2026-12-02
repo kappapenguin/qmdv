@@ -446,6 +446,24 @@ pub(crate) fn draw_cached_glyph(
     color: Color,
     clip: &Clip,
 ) {
+    // Account for newly rasterised glyphs once, then borrow the image again
+    // (a cache hit) for drawing. `SwashCache` has no public size accounting.
+    let new_bytes = {
+        let Fonts {
+            font_system,
+            swash_cache,
+            seen_glyphs,
+            ..
+        } = fonts;
+        match swash_cache.get_image(font_system, cache_key) {
+            Some(image) if seen_glyphs.insert(cache_key) => image.data.len() + 64,
+            _ => 0,
+        }
+    };
+    if new_bytes > 0 {
+        fonts.note_glyph_bytes(new_bytes);
+    }
+
     let Fonts {
         font_system,
         swash_cache,
@@ -695,6 +713,27 @@ pub(crate) fn fill_rect(
     let y0 = (y.floor() as i32).max(clip.y0);
     let x1 = ((x + w).ceil() as i32).min(clip.x1);
     let y1 = ((y + h).ceil() as i32).min(clip.y1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    // Fully opaque fills are by far the most common case (backgrounds, bars,
+    // code panels). Writing straight RGBA is valid for premultiplied data when
+    // alpha is 255, and lets the compiler vectorise the row copy instead of
+    // running the per-pixel blend.
+    if color.a == 255 {
+        let pixel = [color.r, color.g, color.b, 255u8];
+        let width = pixmap.width() as usize;
+        let data = pixmap.data_mut();
+        for yy in y0..y1 {
+            let row = yy as usize * width;
+            let start = (row + x0 as usize) * 4;
+            let end = (row + x1 as usize) * 4;
+            for chunk in data[start..end].chunks_exact_mut(4) {
+                chunk.copy_from_slice(&pixel);
+            }
+        }
+        return;
+    }
     for yy in y0..y1 {
         for xx in x0..x1 {
             blend_pixel(pixmap, xx, yy, clip, color, 255);
@@ -779,6 +818,7 @@ mod tests {
             x: 0.0,
             block: 0,
             source_row: Some(0),
+            logical: 1,
             x_range: None,
             fragments: vec![
                 Fragment {

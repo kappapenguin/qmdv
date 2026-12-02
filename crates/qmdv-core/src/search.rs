@@ -95,16 +95,20 @@ impl TextIndex {
 
     /// Index of the top-level block containing `offset`, if any.
     pub fn block_at(&self, offset: usize) -> Option<usize> {
-        self.block_spans
-            .iter()
-            .position(|span| span.start <= offset && offset < span.end)
-            .or_else(|| {
-                // Matches at the very end of the text (e.g. the final newline)
-                // still belong to the last block.
-                self.block_spans
-                    .iter()
-                    .rposition(|span| span.start <= offset && offset <= span.end)
-            })
+        // `block_spans` is sorted by start offset and non-overlapping, so the
+        // candidate is the last span that starts at or before `offset`.
+        let index = self
+            .block_spans
+            .partition_point(|span| span.start <= offset)
+            .checked_sub(1)?;
+        let span = self.block_spans.get(index)?;
+        // The last block also owns the final offset (e.g. the trailing
+        // newline), while a gap between blocks has no owner.
+        if offset <= span.end {
+            Some(index)
+        } else {
+            None
+        }
     }
 
     /// All occurrences of `query` in the original text, non-overlapping.
@@ -241,11 +245,11 @@ fn append_inline_text(inlines: &[Inline], out: &mut String) {
             | Inline::Kbd(children)
             | Inline::Superscript(children)
             | Inline::Subscript(children) => append_inline_text(children, out),
-            Inline::Link { children, .. } => append_inline_text(children, out),
-            Inline::Image { alt, .. } => out.push_str(alt),
-            Inline::Math { tex, .. } => out.push_str(tex),
-            Inline::FootnoteReference { number, .. } => {
-                out.push_str(&number.to_string());
+            Inline::Link(link) => append_inline_text(&link.children, out),
+            Inline::Image(image) => out.push_str(&image.alt),
+            Inline::Math(math) => out.push_str(&math.tex),
+            Inline::FootnoteReference(reference) => {
+                out.push_str(&reference.number.to_string());
             }
             Inline::SoftBreak | Inline::HardBreak => out.push(' '),
         }

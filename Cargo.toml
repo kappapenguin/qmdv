@@ -28,3 +28,11 @@ lto = "thin"
 strip = true
 codegen-units = 1
 opt-level = 3
+
+# Desktop distribution profile: `panic = "abort"` trims unwind tables from the
+# shipped executable. The normal `release` profile keeps `unwind` because the
+# Android JNI bridge relies on `std::panic::catch_unwind` to return error JSON
+# instead of aborting the process.
+[profile.release-dist]
+inherits = "release"
+panic = "abort"

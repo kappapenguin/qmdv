@@ -24,18 +24,19 @@
 //! Family lists are matched against a fixed known list (not substrings) so
 //! e.g. "Noto Sans" or "Yu Gothic" are never dropped by accident.
 
-use cosmic_text::{FontSystem, SwashCache};
+use std::collections::HashSet;
 
-/// Default upper bound on rendered frames before the glyph raster cache is
-/// dropped. `SwashCache` has no public entry count or byte accounting, so a
-/// simple frame-count bound keeps memory flat without an intrusive LRU.
-///
-/// This is the adopted policy (not a placeholder): a periodic clear every 600
-/// frames plus an immediate clear on zoom/font changes keeps the measured
-/// working set at 26-40 MB across the benchmark fixtures. Replacing it with a
-/// custom byte-budgeted raster cache would duplicate `SwashCache`'s rasterizer
-/// for no measurable gain.
-const SWASH_CACHE_MAX_FRAMES: u32 = 600;
+use cosmic_text::{CacheKey, FontSystem, SwashCache};
+
+/// Upper bound on the estimated bytes held by the glyph raster cache. New
+/// rasterisations are accounted for as they happen; when the budget is
+/// exceeded the cache is dropped on the next frame (never mid-frame, so the
+/// glyph being drawn stays valid).
+const SWASH_GLYPH_BUDGET_BYTES: usize = 6 * 1024 * 1024;
+
+/// Secondary safety net: clear after this many frames even if the byte
+/// estimate stays under budget (guards against accounting drift).
+const SWASH_CACHE_MAX_FRAMES: u32 = 3600;
 
 /// Locale used for CJK shaping. Han-unification glyph selection follows this
 /// (fixed to Japanese; no user setting is planned).
@@ -274,8 +275,14 @@ fn set_generic_families(db: &mut fontdb::Database) {
     }
 }
 
-/// Build a Japanese-first system font database (`fontdb` + generic families).
+/// `fontdb` database type used to build the shaping font system.
 ///
+/// Re-exported through `qmdv_render` so the app layer can hand a database that
+/// was scanned on a worker thread back to [`Fonts`] without depending on
+/// `fontdb` directly.
+pub type FontDatabase = fontdb::Database;
+
+/// Build a Japanese-first system font database (`fontdb` + generic families).
 /// Chinese-only faces are dropped **only when a Japanese font remains**: on a
 /// machine without any Japanese font dropping them would leave nothing to
 /// shape CJK with (tofu), so the filter is skipped instead.
@@ -294,6 +301,12 @@ pub fn system_font_database() -> fontdb::Database {
 pub struct Fonts {
     pub(crate) font_system: FontSystem,
     pub(crate) swash_cache: SwashCache,
+    /// Cache keys seen since the last clear, for byte accounting.
+    pub(crate) seen_glyphs: HashSet<CacheKey>,
+    /// Estimated bytes of rasterised glyph data (pixels + per-entry overhead).
+    glyph_bytes: usize,
+    /// Set when the byte budget was exceeded; applied on the next frame.
+    glyph_budget_exceeded: bool,
     system_loaded: bool,
     frames_since_cache_clear: u32,
 }
@@ -313,17 +326,28 @@ impl Fonts {
         Self {
             font_system,
             swash_cache: SwashCache::new(),
+            seen_glyphs: HashSet::new(),
+            glyph_bytes: 0,
+            glyph_budget_exceeded: false,
             system_loaded: false,
             frames_since_cache_clear: 0,
         }
     }
 
-    /// Call once per drawn frame. Clears the glyph raster cache after a fixed
-    /// number of frames so zooming/scrolling through large documents cannot
-    /// grow it without bound.
+    /// Estimate the memory of one newly rasterised glyph and arm the budget
+    /// clear when it is exceeded.
+    pub(crate) fn note_glyph_bytes(&mut self, bytes: usize) {
+        self.glyph_bytes = self.glyph_bytes.saturating_add(bytes);
+        if self.glyph_bytes >= SWASH_GLYPH_BUDGET_BYTES {
+            self.glyph_budget_exceeded = true;
+        }
+    }
+
+    /// Call once per drawn frame. Drops the glyph raster cache when the byte
+    /// budget or the frame safety net is exceeded.
     pub fn tick_frame(&mut self) {
         self.frames_since_cache_clear = self.frames_since_cache_clear.saturating_add(1);
-        if self.frames_since_cache_clear >= SWASH_CACHE_MAX_FRAMES {
+        if self.glyph_budget_exceeded || self.frames_since_cache_clear >= SWASH_CACHE_MAX_FRAMES {
             self.clear_glyph_cache();
         }
     }
@@ -331,6 +355,9 @@ impl Fonts {
     /// Drop every rasterized glyph. Font IDs and shaping buffers are kept.
     pub fn clear_glyph_cache(&mut self) {
         self.swash_cache = SwashCache::new();
+        self.seen_glyphs.clear();
+        self.glyph_bytes = 0;
+        self.glyph_budget_exceeded = false;
         self.frames_since_cache_clear = 0;
     }
 
@@ -344,6 +371,18 @@ impl Fonts {
             return;
         }
         let db = system_font_database();
+        self.font_system = FontSystem::new_with_locale_and_db(LOCALE.to_owned(), db);
+        // Font IDs change after the scan; drop any cached glyphs.
+        self.clear_glyph_cache();
+        self.system_loaded = true;
+    }
+
+    /// Install a system font database that was scanned on a worker thread.
+    ///
+    /// Equivalent to [`Fonts::load_system_fonts`] but reuses an already built
+    /// database, so the (slow) system scan can overlap window creation and the
+    /// first frame instead of blocking the UI thread.
+    pub fn install_database(&mut self, db: fontdb::Database) {
         self.font_system = FontSystem::new_with_locale_and_db(LOCALE.to_owned(), db);
         // Font IDs change after the scan; drop any cached glyphs.
         self.clear_glyph_cache();
@@ -376,16 +415,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glyph_cache_is_cleared_after_the_frame_budget() {
+    fn glyph_cache_is_cleared_when_the_byte_budget_is_exceeded() {
+        let mut fonts = Fonts::new();
+        fonts.note_glyph_bytes(SWASH_GLYPH_BUDGET_BYTES);
+        fonts.tick_frame();
+        assert_eq!(fonts.glyph_bytes, 0, "budget clear must reset accounting");
+        assert!(fonts.seen_glyphs.is_empty());
+        fonts.tick_frame();
+        assert_eq!(fonts.frames_since_cache_clear, 1);
+    }
+
+    #[test]
+    fn glyph_cache_is_cleared_after_the_frame_safety_net() {
         let mut fonts = Fonts::new();
         fonts.frames_since_cache_clear = SWASH_CACHE_MAX_FRAMES - 1;
         fonts.tick_frame();
-        assert_eq!(
-            fonts.frames_since_cache_clear, 0,
-            "cache should be dropped at the budget"
-        );
-        fonts.tick_frame();
-        assert_eq!(fonts.frames_since_cache_clear, 1);
+        assert_eq!(fonts.frames_since_cache_clear, 0);
     }
 
     #[test]

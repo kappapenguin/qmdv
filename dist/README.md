@@ -5,12 +5,12 @@
 | ファイル | 対象 | 備考 |
 | --- | --- | --- |
 | `qmdv.exe` | Windows 10/11 (x64) | 単体で実行可能。Mermaid / KaTeX は WebView2 を使用（無い場合は Pure Rust フォールバック） |
-| `qmdv-android-0.1.0-debug.apk` | Android 8.0+ (arm64-v8a) | debug 署名。完全オフライン（`INTERNET` 権限なし） |
+| `qmdv-android-0.1.0.apk` | Android 8.0+ (arm64-v8a) | R8 最適化 release ビルド。debug 鍵で署名（完全オフライン・`INTERNET` 権限なし） |
 
 ## 使い方
 
 - **Windows**: `qmdv.exe` を任意のフォルダに置いて実行します。
-- **Android**: USB デバッグを有効にした端末で `adb install -r qmdv-android-0.1.0-debug.apk` を実行するか、端末に転送してインストールします（「提供元不明のアプリ」の許可が必要）。
+- **Android**: USB デバッグを有効にした端末で `adb install -r qmdv-android-0.1.0.apk` を実行するか、端末に転送してインストールします（「提供元不明のアプリ」の許可が必要）。
 
 ツールバーは **ファイルを開く / フォルダを開く / ウィンドウ複製 / 設定** の 4 ボタンです。サイドバーは「ファイル / 目次」ストリップ右端のボタンで閉じ、閉じた後はタブバー左端のボタンで開きます。ショートカットは README を参照してください。
 

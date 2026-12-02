@@ -7,112 +7,178 @@ import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.Editable
-import android.text.TextUtils
 import android.text.TextWatcher
-import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.PopupMenu
+import android.widget.ProgressBar
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
-import android.widget.Button
 import android.widget.EditText
-import android.widget.HorizontalScrollView
-import android.widget.ImageView
+import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.ActionBarDrawerToggle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
-import androidx.appcompat.widget.Toolbar
+import androidx.appcompat.view.ContextThemeWrapper
 import androidx.core.content.ContextCompat
-import androidx.core.view.GravityCompat
+import androidx.core.graphics.drawable.DrawableCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.ImageViewCompat
 import androidx.core.widget.TextViewCompat
 import androidx.documentfile.provider.DocumentFile
-import androidx.drawerlayout.widget.DrawerLayout
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
+import com.google.android.material.appbar.AppBarLayout
+import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.slider.Slider
+import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.switchmaterial.SwitchMaterial
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
  * qmdv for Android: tabbed, read-only Markdown/code viewer backed by the Rust
  * renderer and an offline WebView (bundled Mermaid + KaTeX).
+ *
+ * The phone UI is a Material 3 edge-to-edge shell: a toolbar, the document
+ * WebView, and a bottom operation bar that can be swapped for a search field.
+ * Navigation, display settings, and the open-tab list live in bottom sheets.
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var toolbar: Toolbar
-    private lateinit var drawerLayout: DrawerLayout
+    private lateinit var rootLayout: View
     private lateinit var mainContent: LinearLayout
-    private lateinit var drawerPanel: LinearLayout
-    private lateinit var drawerToggle: ActionBarDrawerToggle
+    private lateinit var appBarLayout: AppBarLayout
+    private lateinit var toolbar: MaterialToolbar
+    private lateinit var appBarDivider: View
     private lateinit var webView: WebView
-    private lateinit var tabScroll: HorizontalScrollView
-    private lateinit var tabBar: LinearLayout
+    private lateinit var loadingProgress: ProgressBar
+    private lateinit var bottomChrome: View
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var bottomNavButton: TextView
+    private lateinit var bottomOpenButton: TextView
+    private lateinit var bottomSearchButton: TextView
+    private lateinit var bottomDisplayButton: TextView
+    private lateinit var bottomTabsButton: TextView
     private lateinit var searchBar: LinearLayout
     private lateinit var searchInput: EditText
     private lateinit var searchCount: TextView
     private lateinit var searchDivider: View
-    private lateinit var treeList: RecyclerView
-    private lateinit var outlineList: RecyclerView
-    private lateinit var drawerHint: TextView
-    private lateinit var drawerTitle: TextView
-    private lateinit var drawerSubtitle: TextView
-    private lateinit var treeModeButton: Button
-    private lateinit var outlineModeButton: Button
-    private lateinit var treeAdapter: TreeAdapter
-    private lateinit var outlineAdapter: OutlineAdapter
+    private lateinit var searchClear: ImageButton
+    private lateinit var searchPrev: ImageButton
+    private lateinit var searchNext: ImageButton
+    private lateinit var searchClose: ImageButton
 
     private val tabs = mutableListOf<DocTab>()
     private var activeIndex = -1
     private var nextTabId = 1L
     private var darkTheme = false
-    private var manualTheme = false
-    /** Lightweight persisted settings (theme + WebView text zoom). */
+    private var themeMode = ThemeMode.SYSTEM
+
+    /** Lightweight persisted settings (theme, text zoom, toggles, recent). */
     private val preferences: SharedPreferences by lazy {
         getSharedPreferences("qmdv_settings", MODE_PRIVATE)
     }
     private var textZoomPercent = 100
+    private var wordWrap = false
+    private var keepScreenOn = false
+    /** Floating "current chapter" badge at the top of the reading area. */
+    private var chapterBadge = true
+    private var hideBarsOnScroll = true
     private var pendingScroll = 0
     private var pendingSearch = ""
     private var suppressSearchWatcher = false
     private var backCallback: OnBackPressedCallback? = null
+
+    private var chromeHidden = false
+    private var barScrollAccum = 0
 
     private val renderExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var searchDebounce: Runnable? = null
 
+    /** Delayed indeterminate loading bar shared by all render jobs. */
+    private var loadingRunnable: Runnable? = null
+    private var loadingToken = 0
+
+    /** Current local query for the outline / tree filter field. */
+    private var navFilterQuery = ""
+
     private var treeRoot: DocumentFile? = null
     private val expandedTreeKeys = mutableSetOf<String>()
-    private var drawerMode = DrawerMode.TREE
+
+    /**
+     * SAF directory listings keyed by directory URI. Listing one folder costs a
+     * Binder round-trip plus one IPC per child; without this every expand /
+     * collapse rebuilt the whole tree from the root. Cleared explicitly on a
+     * folder change or the "更新" button.
+     */
+    private val dirCache = ConcurrentHashMap<String, List<CachedEntry>>()
+
+    /** In-memory mirror of the persisted "最近" list (see [SessionStore]). */
+    private var recentEntries: List<SavedRecent> = emptyList()
+    private var sessionSave: Runnable? = null
+
+    private var navMode = DrawerMode.OUTLINE
+    private var navSheet: BottomSheetDialog? = null
+    private var navTreeAdapter: TreeAdapter? = null
+    private var navOutlineAdapter: OutlineAdapter? = null
+    private var navRecentAdapter: RecentAdapter? = null
+
+    private var tabsSheet: BottomSheetDialog? = null
+    private var tabsAdapter: TabsAdapter? = null
+    private var pendingClose: PendingClose? = null
+
+    private data class PendingClose(val tab: DocTab, val index: Int)
+
+    private data class Palette(
+        val surface: Int,
+        val surfaceAlt: Int,
+        val border: Int,
+        val text: Int,
+        val muted: Int,
+        val accent: Int,
+        val page: Int,
+        val isDark: Boolean
+    )
 
     private val assetLoader: WebViewAssetLoader by lazy {
         WebViewAssetLoader.Builder()
@@ -138,68 +204,81 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Apply the saved light/dark choice before the first inflation so the
-        // neutral chrome uses the matching color resources immediately.
-        val savedTheme = preferences.getString("theme", "system")
-        AppCompatDelegate.setDefaultNightMode(
-            when (savedTheme) {
-                "light" -> AppCompatDelegate.MODE_NIGHT_NO
-                "dark" -> AppCompatDelegate.MODE_NIGHT_YES
-                else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        themeMode = loadThemeMode()
+        // Align the resource configuration with the saved palette before the
+        // first inflation; the in-app picker repaints in place afterwards.
+        AppCompatDelegate.setDefaultNightMode(nightModeFor(themeMode))
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // Punch-hole camera: draw into the cutout and apply the safe
+            // displayCutout insets ourselves in `setupInsets`.
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
-        )
+        }
         setContentView(R.layout.activity_main)
 
-        toolbar = findViewById(R.id.toolbar)
-        drawerLayout = findViewById(R.id.drawerLayout)
-        mainContent = findViewById(R.id.mainContent)
-        drawerPanel = findViewById(R.id.drawerPanel)
-        webView = findViewById(R.id.webView)
-        tabScroll = findViewById(R.id.tabScroll)
-        tabBar = findViewById(R.id.tabBar)
-        searchBar = findViewById(R.id.searchBar)
-        searchInput = findViewById(R.id.searchInput)
-        searchCount = findViewById(R.id.searchCount)
-        searchDivider = findViewById(R.id.searchDivider)
-        treeList = findViewById(R.id.treeList)
-        outlineList = findViewById(R.id.outlineList)
-        drawerHint = findViewById(R.id.drawerHint)
-        drawerTitle = findViewById(R.id.drawerTitle)
-        drawerSubtitle = findViewById(R.id.drawerSubtitle)
-        treeModeButton = findViewById(R.id.treeModeButton)
-        outlineModeButton = findViewById(R.id.outlineModeButton)
-
-        darkTheme = isSystemDark()
-        if (savedTheme == "light" || savedTheme == "dark") {
-            darkTheme = savedTheme == "dark"
-            manualTheme = true
-        }
+        bindViews()
+        darkTheme = isDarkFor(themeMode)
         textZoomPercent = preferences.getInt("text_zoom", 100).coerceIn(80, 200)
+        wordWrap = preferences.getBoolean("word_wrap", false)
+        keepScreenOn = preferences.getBoolean("keep_screen_on", false)
+        chapterBadge = preferences.getBoolean("chapter_badge", true)
+        hideBarsOnScroll = preferences.getBoolean("hide_bars_on_scroll", true)
+
         setSupportActionBar(toolbar)
         setupInsets()
         setupWebView()
         setupSearch()
-        setupDrawer()
+        setupBottomBar()
         setupBackNavigation()
+        toolbar.setOnClickListener { showTabsSheet() }
 
-        drawerToggle = ActionBarDrawerToggle(
-            this,
-            drawerLayout,
-            toolbar,
-            R.string.drawer_open,
-            R.string.drawer_close
-        )
-        drawerLayout.addDrawerListener(drawerToggle)
-        drawerToggle.syncState()
-
+        val restored = savedInstanceState == null && restoreSession()
         if (savedInstanceState == null) {
             handleIntent(intent)
         }
         if (tabs.isEmpty()) {
             ensureWelcomeTab()
+        } else if (restored && tabs.getOrNull(activeIndex)?.html == null) {
+            // No launch intent replaced the restored tab: display it now. Tabs
+            // opened from an intent already have their placeholder page.
+            showTab(tabs[activeIndex])
+        }
+        if (recentEntries.isEmpty() && !sessionFile().isFile) {
+            recentEntries = legacyRecent()
         }
         refreshUi()
         applyChromeTheme()
+        applyKeepScreenOn()
+        applyWordWrap()
+        applyChapterBadge()
+    }
+
+    private fun bindViews() {
+        rootLayout = findViewById(R.id.rootLayout)
+        mainContent = findViewById(R.id.mainContent)
+        appBarLayout = findViewById(R.id.appBarLayout)
+        toolbar = findViewById(R.id.toolbar)
+        appBarDivider = findViewById(R.id.appBarDivider)
+        webView = findViewById(R.id.webView)
+        loadingProgress = findViewById(R.id.loadingProgress)
+        bottomChrome = findViewById(R.id.bottomChrome)
+        bottomBar = findViewById(R.id.bottomBar)
+        bottomNavButton = findViewById(R.id.bottomNavButton)
+        bottomOpenButton = findViewById(R.id.bottomOpenButton)
+        bottomSearchButton = findViewById(R.id.bottomSearchButton)
+        bottomDisplayButton = findViewById(R.id.bottomDisplayButton)
+        bottomTabsButton = findViewById(R.id.bottomTabsButton)
+        searchBar = findViewById(R.id.searchBar)
+        searchInput = findViewById(R.id.searchInput)
+        searchCount = findViewById(R.id.searchCount)
+        searchDivider = findViewById(R.id.searchDivider)
+        searchClear = findViewById(R.id.searchClear)
+        searchPrev = findViewById(R.id.searchPrev)
+        searchNext = findViewById(R.id.searchNext)
+        searchClose = findViewById(R.id.searchClose)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -211,15 +290,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        backCallback?.isEnabled = true
+        updateBackCallback()
+        // Only verify that the SAF tree grant is still held. Re-scanning here
+        // would undo the directory cache on every unlock / app switch.
+        verifyTreeAccess()
     }
 
     override fun onPause() {
         saveActiveScroll()
+        flushSessionSave()
         super.onPause()
     }
 
     override fun onDestroy() {
+        navSheet?.dismiss()
+        tabsSheet?.dismiss()
         renderExecutor.shutdownNow()
         ioExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
@@ -235,17 +320,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (!manualTheme) {
-            val dark = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
-            if (dark != darkTheme) {
-                darkTheme = dark
-                rerenderForTheme()
-            }
+        if (themeMode == ThemeMode.SYSTEM) {
+            darkTheme = isDarkFor(themeMode)
         }
         // `uiMode` is handled in-place (the manifest keeps the Activity), so
         // existing views keep their inflated colors; re-apply the palette.
         applyChromeTheme()
+        applyThemeToPage()
     }
 
     // ------------------------------------------------------------------
@@ -254,54 +335,23 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.main_menu, menu)
+        tintMenuIcons(menu)
         return true
     }
 
+    override fun onPrepareOptionsMenu(menu: Menu): Boolean {
+        tintMenuIcons(menu)
+        return super.onPrepareOptionsMenu(menu)
+    }
+
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        if (::drawerToggle.isInitialized && drawerToggle.onOptionsItemSelected(item)) {
-            return true
-        }
         when (item.itemId) {
-            R.id.action_open_file -> {
-                openDocumentLauncher.launch(arrayOf("*/*"))
-                return true
-            }
-            R.id.action_open_folder -> {
-                openTreeLauncher.launch(null)
-                return true
-            }
             R.id.action_search -> {
                 openSearch()
                 return true
             }
-            R.id.action_theme -> {
-                toggleTheme()
-                return true
-            }
-            R.id.action_theme_system -> {
-                useSystemTheme()
-                return true
-            }
-            R.id.action_zoom_in -> {
-                changeTextZoom(10)
-                return true
-            }
-            R.id.action_zoom_out -> {
-                changeTextZoom(-10)
-                return true
-            }
             R.id.action_reload -> {
                 reloadActive()
-                return true
-            }
-            R.id.action_close_tab -> {
-                closeTab(activeIndex)
-                return true
-            }
-            R.id.action_toggle_sidebar -> {
-                val next = if (drawerMode == DrawerMode.TREE) DrawerMode.OUTLINE else DrawerMode.TREE
-                setDrawerMode(next)
-                drawerLayout.openDrawer(GravityCompat.START)
                 return true
             }
             R.id.action_about -> {
@@ -313,18 +363,57 @@ class MainActivity : AppCompatActivity() {
         return super.onOptionsItemSelected(item)
     }
 
+    private fun tintMenuIcons(menu: Menu) {
+        if (!::toolbar.isInitialized) {
+            return
+        }
+        val color = currentPalette().text
+        for (index in 0 until menu.size()) {
+            val item = menu.getItem(index)
+            val icon = item.icon ?: continue
+            val wrapped = DrawableCompat.wrap(icon.mutate())
+            DrawableCompat.setTint(wrapped, color)
+            item.icon = wrapped
+        }
+        toolbar.overflowIcon?.let { overflow ->
+            val wrapped = DrawableCompat.wrap(overflow.mutate())
+            DrawableCompat.setTint(wrapped, color)
+            toolbar.overflowIcon = wrapped
+        }
+    }
+
     // ------------------------------------------------------------------
     // Setup
     // ------------------------------------------------------------------
 
     private fun setupInsets() {
-        ViewCompat.setOnApplyWindowInsetsListener(drawerLayout) { _, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, insets ->
+            val barInsets = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            mainContent.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
-            drawerPanel.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            // Keep the chrome clear of the punch-hole in landscape while the
+            // window itself still draws edge-to-edge.
+            mainContent.setPadding(
+                maxOf(barInsets.left, cutout.left),
+                0,
+                maxOf(barInsets.right, cutout.right),
+                0
+            )
+            appBarLayout.setPadding(
+                0,
+                maxOf(barInsets.top, cutout.top),
+                0,
+                0
+            )
+            bottomChrome.setPadding(
+                0,
+                0,
+                0,
+                maxOf(barInsets.bottom, ime.bottom)
+            )
             insets
         }
+        ViewCompat.requestApplyInsets(rootLayout)
     }
 
     private fun setupWebView() {
@@ -357,6 +446,9 @@ class MainActivity : AppCompatActivity() {
         webView.isLongClickable = true
         webView.isFocusable = true
         webView.webViewClient = QmdvWebViewClient()
+        webView.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+            handleScrollForChrome(scrollY, oldScrollY)
+        }
         webView.setFindListener(WebView.FindListener { activeMatch, total, _ ->
             // `activeMatch` is 0-based (-1 when nothing is active).
             searchCount.text = when {
@@ -367,17 +459,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupSearch() {
-        findViewById<View>(R.id.searchPrev).setOnClickListener {
+        searchPrev.setOnClickListener {
             if (pendingSearch.isNotEmpty()) {
                 webView.findNext(false)
             }
         }
-        findViewById<View>(R.id.searchNext).setOnClickListener {
+        searchNext.setOnClickListener {
             if (pendingSearch.isNotEmpty()) {
                 webView.findNext(true)
             }
         }
-        findViewById<View>(R.id.searchClose).setOnClickListener { closeSearch() }
+        searchClear.setOnClickListener {
+            setSearchTextSilently("")
+            pendingSearch = ""
+            runSearch("")
+            searchInput.requestFocus()
+        }
+        searchClose.setOnClickListener { closeSearch() }
         searchInput.setOnEditorActionListener { _, actionId, event ->
             val submitted = actionId == EditorInfo.IME_ACTION_SEARCH ||
                 (event != null && event.action == KeyEvent.ACTION_DOWN &&
@@ -411,63 +509,37 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    /** Set the search field without letting the watcher fire a search. */
-    private fun setSearchTextSilently(query: String) {
-        if (searchInput.text.toString() == query) {
-            return
+    private fun setupBottomBar() {
+        bottomNavButton.setOnClickListener { showNavigationSheet(navMode) }
+        bottomOpenButton.setOnClickListener {
+            openDocumentLauncher.launch(arrayOf("*/*"))
         }
-        suppressSearchWatcher = true
-        try {
-            searchInput.setText(query)
-        } finally {
-            suppressSearchWatcher = false
-        }
-    }
-
-    private fun setupDrawer() {
-        treeAdapter = TreeAdapter { row ->
-            if (row.isDirectory) {
-                toggleTree(row.key)
-            } else {
-                drawerLayout.closeDrawers()
-                openUri(row.uri)
-            }
-        }
-        treeList.layoutManager = LinearLayoutManager(this)
-        treeList.adapter = treeAdapter
-
-        outlineAdapter = OutlineAdapter { item -> scrollToOutline(item) }
-        outlineList.layoutManager = LinearLayoutManager(this)
-        outlineList.adapter = outlineAdapter
-
-        findViewById<View>(R.id.treeModeButton).setOnClickListener {
-            setDrawerMode(DrawerMode.TREE)
-        }
-        findViewById<View>(R.id.outlineModeButton).setOnClickListener {
-            setDrawerMode(DrawerMode.OUTLINE)
-        }
-        findViewById<View>(R.id.drawerClose).setOnClickListener {
-            drawerLayout.closeDrawers()
-        }
-        setDrawerMode(DrawerMode.TREE)
+        bottomSearchButton.setOnClickListener { openSearch() }
+        bottomDisplayButton.setOnClickListener { showDisplaySettingsSheet() }
+        bottomTabsButton.setOnClickListener { showTabsSheet() }
     }
 
     private fun setupBackNavigation() {
-        val callback = object : OnBackPressedCallback(true) {
+        // Disabled by default: the system owns the back gesture unless a
+        // transient UI (the search field) needs to consume it first.
+        val callback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
-                when {
-                    drawerLayout.isDrawerOpen(GravityCompat.START) -> drawerLayout.closeDrawers()
-                    searchBar.visibility == View.VISIBLE -> closeSearch()
-                    tabs.size > 1 -> closeTab(activeIndex)
-                    else -> {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
-                    }
+                if (searchBar.visibility == View.VISIBLE) {
+                    closeSearch()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
                 }
             }
         }
         backCallback = callback
         onBackPressedDispatcher.addCallback(this, callback)
+    }
+
+    private fun updateBackCallback() {
+        // Never intercept back just because a document is open: closing tabs
+        // is an explicit action in the tab sheet, not a side effect of back.
+        backCallback?.isEnabled = searchBar.visibility == View.VISIBLE
     }
 
     // ------------------------------------------------------------------
@@ -507,12 +579,15 @@ class MainActivity : AppCompatActivity() {
             ).show()
             return
         }
+        saveActiveScroll()
+        val name = displayName(uri) ?: "document"
+        recordRecent(uri, name)
         val existing = tabs.indexOfFirst { it.uri == uri }
         if (existing >= 0) {
             selectTab(existing)
+            scheduleSessionSave()
             return
         }
-        val name = displayName(uri) ?: "document"
         val tab = DocTab(
             id = nextTabId++,
             uri = uri,
@@ -527,10 +602,10 @@ class MainActivity : AppCompatActivity() {
         )
         tabs.add(tab)
         activeIndex = tabs.lastIndex
-        rebuildTabBar(scrollToEnd = true)
         supportActionBar?.title = name
         showTab(tab)
-        updateOutline()
+        refreshUi()
+        scheduleSessionSave()
     }
 
     private fun selectTab(index: Int) {
@@ -540,135 +615,154 @@ class MainActivity : AppCompatActivity() {
         if (index != activeIndex) {
             saveActiveScroll()
             activeIndex = index
-            val tab = tabs[index]
-            rebuildTabBar()
-            supportActionBar?.title = tab.name
-            showTab(tab)
-            updateOutline()
+            showTab(tabs[index])
         }
-        drawerLayout.closeDrawers()
+        refreshUi()
+        scheduleSessionSave()
     }
 
-    private fun closeTab(index: Int) {
+    private fun closeTab(index: Int, allowUndo: Boolean = false) {
         if (index !in tabs.indices) {
+            return
+        }
+        if (tabs.size <= 1) {
+            Toast.makeText(this, R.string.last_tab_cannot_close, Toast.LENGTH_SHORT).show()
             return
         }
         val wasActive = index == activeIndex
         if (wasActive) {
             saveActiveScroll()
         }
-        tabs.removeAt(index)
-        if (tabs.isEmpty()) {
-            activeIndex = -1
-            ensureWelcomeTab()
-            rebuildTabBar()
-            return
-        }
+        val removed = tabs.removeAt(index)
         when {
             index < activeIndex -> activeIndex -= 1
-            index == activeIndex -> activeIndex = activeIndex.coerceAtMost(tabs.size - 1)
+            index == activeIndex -> activeIndex = activeIndex.coerceAtMost(tabs.lastIndex)
         }
-        rebuildTabBar()
+        pendingClose = PendingClose(removed, index)
+        refreshUi()
         if (wasActive) {
-            val tab = tabs[activeIndex]
-            supportActionBar?.title = tab.name
-            showTab(tab)
-            updateOutline()
+            showTab(tabs[activeIndex])
         }
+        if (allowUndo) {
+            showUndoTabSnackbar()
+        }
+        scheduleSessionSave()
     }
 
-    private fun rebuildTabBar(scrollToEnd: Boolean = false) {
-        tabBar.removeAllViews()
-        val surface = ContextCompat.getColor(this, R.color.qmdv_surface)
-        val border = ContextCompat.getColor(this, R.color.qmdv_border)
-        val muted = ContextCompat.getColor(this, R.color.qmdv_muted)
-        val accent = ContextCompat.getColor(this, R.color.qmdv_accent)
-        val tabCornerRadius = dp(this, 8).toFloat()
-        val tabBorderWidth = dp(this, 1).coerceAtLeast(1)
-        tabs.forEachIndexed { index, tab ->
-            val isActive = index == activeIndex
-            val tabView = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(this@MainActivity, 10), 0, dp(this@MainActivity, 2), 0)
-                background = GradientDrawable().apply {
-                    setColor(if (isActive) surface else Color.TRANSPARENT)
-                    cornerRadius = tabCornerRadius
-                    if (isActive) {
-                        setStroke(tabBorderWidth, border)
-                    }
+    private fun restoreClosedTab() {
+        val pending = pendingClose ?: return
+        pendingClose = null
+        if (tabs.any { it.id == pending.tab.id }) {
+            return
+        }
+        val index = pending.index.coerceIn(0, tabs.size)
+        tabs.add(index, pending.tab)
+        activeIndex = index
+        refreshUi()
+        showTab(pending.tab)
+        scheduleSessionSave()
+    }
+
+    private fun closeOtherTabs() {
+        closeOtherTabsKeeping(activeIndex)
+    }
+
+    /** Close every tab except [index], which becomes the active tab. */
+    private fun closeOtherTabsKeeping(index: Int) {
+        val keep = tabs.getOrNull(index) ?: return
+        if (tabs.size <= 1) {
+            return
+        }
+        saveActiveScroll()
+        tabs.clear()
+        tabs.add(keep)
+        activeIndex = 0
+        pendingClose = null
+        refreshUi()
+        showTab(keep)
+        scheduleSessionSave()
+    }
+
+    private fun reloadTab(index: Int) {
+        if (index !in tabs.indices) {
+            return
+        }
+        if (index != activeIndex) {
+            selectTab(index)
+        }
+        reloadActive()
+    }
+
+    private fun copyTabName(index: Int) {
+        val name = tabs.getOrNull(index)?.name ?: return
+        ClipboardBridge.copyToClipboard(this, name)
+    }
+
+    /**
+     * Long-press menu on a tab row. The pressed tab is tracked by id, so an
+     * action still targets the right tab if the list changed while the popup
+     * was open.
+     */
+    private fun showTabRowMenu(anchor: View, index: Int) {
+        val tab = tabs.getOrNull(index) ?: return
+        val tabId = tab.id
+        val popup = PopupMenu(anchor.context, anchor)
+        popup.menuInflater.inflate(R.menu.tab_row_menu, popup.menu)
+        popup.setOnMenuItemClickListener { item ->
+            val current = tabs.indexOfFirst { it.id == tabId }
+            if (current < 0) {
+                return@setOnMenuItemClickListener false
+            }
+            when (item.itemId) {
+                R.id.tabMenuClose -> {
+                    closeTab(current, allowUndo = true)
+                    true
                 }
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                ).apply { marginEnd = dp(this@MainActivity, 4) }
-                isClickable = true
-                setOnClickListener { selectTab(index) }
+                R.id.tabMenuCloseOthers -> {
+                    closeOtherTabsKeeping(current)
+                    true
+                }
+                R.id.tabMenuCopyName -> {
+                    copyTabName(current)
+                    true
+                }
+                R.id.tabMenuReload -> {
+                    reloadTab(current)
+                    true
+                }
+                else -> false
             }
-            val title = TextView(this).apply {
-                text = tab.name
-                maxWidth = dp(this@MainActivity, 160)
-                isSingleLine = true
-                ellipsize = TextUtils.TruncateAt.END
-                setTextColor(if (isActive) accent else muted)
-                textSize = 13f
-            }
-            val close = ImageView(this).apply {
-                setImageResource(R.drawable.ic_lucide_x)
-                ImageViewCompat.setImageTintList(this, ColorStateList.valueOf(muted))
-                contentDescription = getString(R.string.tab_close)
-                setPadding(
-                    dp(this@MainActivity, 8),
-                    dp(this@MainActivity, 8),
-                    dp(this@MainActivity, 8),
-                    dp(this@MainActivity, 8)
-                )
-                isClickable = true
-                setOnClickListener { closeTab(index) }
-            }
-            tabView.addView(title)
-            tabView.addView(
-                close,
-                LinearLayout.LayoutParams(
-                    dp(this@MainActivity, 32),
-                    dp(this@MainActivity, 32)
-                )
-            )
-            tabBar.addView(tabView)
         }
-        val add = ImageView(this).apply {
-            setImageResource(R.drawable.ic_lucide_copy_plus)
-            ImageViewCompat.setImageTintList(this, ColorStateList.valueOf(accent))
-            contentDescription = getString(R.string.new_tab)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(
-                dp(this@MainActivity, 10),
-                dp(this@MainActivity, 6),
-                dp(this@MainActivity, 10),
-                dp(this@MainActivity, 6)
-            )
-            isClickable = true
-            setOnClickListener { openDocumentLauncher.launch(arrayOf("*/*")) }
-            layoutParams = LinearLayout.LayoutParams(
-                dp(this@MainActivity, 40),
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        tabBar.addView(add)
-        if (scrollToEnd) {
-            tabScroll.post { tabScroll.fullScroll(View.FOCUS_RIGHT) }
+        popup.show()
+    }
+
+    private fun showUndoTabSnackbar() {
+        val dialog = tabsSheet ?: return
+        val root = dialog.findViewById<View>(R.id.tabsSheetRoot) ?: return
+        Snackbar.make(root, R.string.tab_closed, Snackbar.LENGTH_LONG)
+            .setAction(R.string.undo) { restoreClosedTab() }
+            .show()
+    }
+
+    private fun refreshUi() {
+        supportActionBar?.title =
+            tabs.getOrNull(activeIndex)?.name ?: getString(R.string.app_name)
+        updateTabsLabel()
+        updateOutline()
+        refreshTabsSheet()
+    }
+
+    private fun updateTabsLabel() {
+        if (::bottomTabsButton.isInitialized) {
+            bottomTabsButton.text = getString(R.string.bottom_tabs, tabs.size)
         }
     }
 
     private fun showTab(tab: DocTab) {
-        if (tab.renderedDark != darkTheme) {
-            // Syntax highlight colours are baked into the HTML, so a theme
-            // change invalidates the cached page.
-            tab.html = null
-        }
+        showChrome()
         if (tab.html == null) {
             tab.renderedDark = darkTheme
-            val placeholder = placeholderHtml("読み込み中…", tab.name, darkTheme)
+            val placeholder = placeholderHtml("読み込み中…", tab.name, jsThemeName())
             tab.html = placeholder
             pendingScroll = tab.scrollY
             pendingSearch = tab.searchQuery
@@ -678,6 +772,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val cached = tab.html ?: return
+        // A cached page is ready immediately: never leave a stale loading bar.
+        finishLoading()
         pendingScroll = tab.scrollY
         pendingSearch = tab.searchQuery
         setSearchTextSilently(tab.searchQuery)
@@ -699,32 +795,59 @@ class MainActivity : AppCompatActivity() {
         cached.drop(MAX_CACHED_TAB_HTML).forEach { it.html = null }
     }
 
-    private fun refreshUi() {
-        rebuildTabBar()
-        supportActionBar?.title = tabs.getOrNull(activeIndex)?.name ?: getString(R.string.app_name)
-        updateOutline()
-        setDrawerMode(drawerMode)
-    }
-
     // ------------------------------------------------------------------
     // Rendering
     // ------------------------------------------------------------------
 
+    /**
+     * Show the thin loading bar only when a render is still running after
+     * [LOADING_BAR_DELAY_MS]; cached pages and small files never flash it.
+     */
+    private fun beginLoading() {
+        cancelLoadingTimer()
+        val token = ++loadingToken
+        val runnable = Runnable {
+            if (token != loadingToken || isFinishing || isDestroyed) {
+                return@Runnable
+            }
+            loadingRunnable = null
+            loadingProgress.visibility = View.VISIBLE
+        }
+        loadingRunnable = runnable
+        mainHandler.postDelayed(runnable, LOADING_BAR_DELAY_MS)
+    }
+
+    private fun finishLoading() {
+        loadingToken++
+        cancelLoadingTimer()
+        if (::loadingProgress.isInitialized) {
+            loadingProgress.visibility = View.GONE
+        }
+    }
+
+    private fun cancelLoadingTimer() {
+        loadingRunnable?.let { mainHandler.removeCallbacks(it) }
+        loadingRunnable = null
+    }
+
     private fun renderTab(tab: DocTab) {
+        beginLoading()
         val token = ++tab.renderToken
-        val dark = darkTheme
+        val themeName = jsThemeName()
+        val dark = themeName != "light"
         val name = tab.name
         renderExecutor.execute {
             var html: String
             var toc: List<TocItem> = emptyList()
             try {
-                val bytes = readTabBytes(tab)
+                val read = readTabBytes(tab)
                     ?: throw IllegalStateException("ファイルを読み込めませんでした")
+                val bytes = read.bytes
                 if (isProbablyBinary(bytes)) {
                     html = messagePage(
                         "バイナリファイル",
                         "${name}（${bytes.size} バイト）は表示できません",
-                        dark
+                        themeName
                     )
                 } else {
                     var text = String(bytes, Charsets.UTF_8)
@@ -745,15 +868,19 @@ class MainActivity : AppCompatActivity() {
                             html = body
                             toc = parseToc(rendered)
                         } else {
-                            html = plainPage(text, name, dark)
+                            html = plainPage(text, name, themeName, read.truncated)
                         }
                     } else {
                         html = NativeBridge.renderCodeHtmlOrNull(text, name, dark)
-                            ?: plainPage(text, name, dark)
+                            ?: plainPage(text, name, themeName, read.truncated)
                     }
                 }
             } catch (error: Throwable) {
-                html = messagePage("表示できませんでした", error.message ?: name, dark)
+                html = messagePage(
+                    "表示できませんでした",
+                    error.message ?: name,
+                    themeName
+                )
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) {
@@ -767,13 +894,15 @@ class MainActivity : AppCompatActivity() {
                 tab.renderedDark = dark
                 trimTabHtmlCache()
                 if (tabs.getOrNull(activeIndex)?.id == tab.id) {
+                    // Only the visible tab owns the loading bar; a background
+                    // render finishing must not hide the active tab's spinner.
+                    finishLoading()
                     pendingScroll = tab.scrollY
                     pendingSearch = tab.searchQuery
                     setSearchTextSilently(tab.searchQuery)
                     webView.loadDataWithBaseURL(BASE_URL, html, "text/html", "utf-8", null)
                 }
-                rebuildTabBar()
-                updateOutline()
+                refreshUi()
             }
         }
     }
@@ -784,7 +913,7 @@ class MainActivity : AppCompatActivity() {
         renderTab(tab)
     }
 
-    private fun readTabBytes(tab: DocTab): ByteArray? {
+    private fun readTabBytes(tab: DocTab): LimitedRead? {
         val asset = tab.assetName
         if (asset != null) {
             return assets.open(asset).use { readLimited(it) }
@@ -793,22 +922,37 @@ class MainActivity : AppCompatActivity() {
         return contentResolver.openInputStream(uri)?.use { readLimited(it) }
     }
 
-    private fun readLimited(input: InputStream): ByteArray {
+    /**
+     * Read at most [MAX_FILE_BYTES] (plus a few bytes so the Rust-side
+     * truncation banner can detect the overflow). UTF-8 boundaries are fixed
+     * by the native `clamp_source`, so a plain byte limit is safe here.
+     */
+    private fun readLimited(input: InputStream): LimitedRead {
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(64 * 1024)
+        val limit = MAX_FILE_BYTES + 4
         var total = 0
+        var truncated = false
         while (true) {
             val read = input.read(buffer)
             if (read <= 0) {
                 break
             }
-            total += read
-            if (total > MAX_FILE_BYTES) {
-                throw IllegalStateException("ファイルが大きすぎます（最大 4MB）")
+            if (total + read > limit) {
+                val allowed = limit - total
+                if (allowed > 0) {
+                    output.write(buffer, 0, allowed)
+                }
+                truncated = true
+                break
             }
             output.write(buffer, 0, read)
+            total += read
+            if (total > MAX_FILE_BYTES) {
+                truncated = true
+            }
         }
-        return output.toByteArray()
+        return LimitedRead(output.toByteArray(), truncated)
     }
 
     private fun parseToc(json: JSONObject?): List<TocItem> {
@@ -834,127 +978,360 @@ class MainActivity : AppCompatActivity() {
     // Theme
     // ------------------------------------------------------------------
 
-    private fun toggleTheme() {
-        darkTheme = !darkTheme
-        manualTheme = true
-        AppCompatDelegate.setDefaultNightMode(
-            if (darkTheme) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
-        )
-        preferences.edit()
-            .putString("theme", if (darkTheme) "dark" else "light")
-            .apply()
-        rerenderForTheme()
-        applyChromeTheme()
+    private fun loadThemeMode(): ThemeMode {
+        val saved = preferences.getString("theme_mode", null)
+        if (saved != null) {
+            return ThemeMode.fromKey(saved)
+        }
+        // Migrate the old two-way "theme" preference.
+        return when (preferences.getString("theme", "system")) {
+            "light" -> ThemeMode.LIGHT
+            "dark" -> ThemeMode.DARK
+            else -> ThemeMode.SYSTEM
+        }
     }
 
-    /** Follow the OS light/dark preference again. */
-    private fun useSystemTheme() {
-        manualTheme = false
-        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
-        preferences.edit().putString("theme", "system").apply()
-        val dark = isSystemDark()
-        if (dark != darkTheme) {
-            darkTheme = dark
-            rerenderForTheme()
+    private fun nightModeFor(mode: ThemeMode): Int = when (mode) {
+        ThemeMode.LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
+        ThemeMode.DARK, ThemeMode.AMOLED -> AppCompatDelegate.MODE_NIGHT_YES
+        ThemeMode.SYSTEM -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+    }
+
+    private fun isDarkFor(mode: ThemeMode): Boolean = when (mode) {
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK, ThemeMode.AMOLED -> true
+        ThemeMode.SYSTEM -> isSystemDark()
+    }
+
+    private fun isSystemDark(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+    private fun jsThemeName(): String = when {
+        themeMode == ThemeMode.AMOLED -> "amoled"
+        darkTheme -> "dark"
+        else -> "light"
+    }
+
+    private fun color(id: Int): Int = ContextCompat.getColor(this, id)
+
+    private fun currentPalette(): Palette {
+        if (themeMode == ThemeMode.AMOLED) {
+            val surface = color(R.color.qmdv_amoled_surface)
+            return Palette(
+                surface = surface,
+                surfaceAlt = color(R.color.qmdv_amoled_surface_alt),
+                border = color(R.color.qmdv_amoled_border),
+                text = color(R.color.qmdv_amoled_text),
+                muted = color(R.color.qmdv_amoled_muted),
+                accent = color(R.color.qmdv_amoled_accent),
+                page = surface,
+                isDark = true
+            )
         }
-        applyChromeTheme()
+        return if (darkTheme) {
+            Palette(
+                surface = color(R.color.qmdv_dark_surface),
+                surfaceAlt = color(R.color.qmdv_dark_surface_alt),
+                border = color(R.color.qmdv_dark_border),
+                text = color(R.color.qmdv_dark_text),
+                muted = color(R.color.qmdv_dark_muted),
+                accent = color(R.color.qmdv_dark_accent),
+                page = color(R.color.qmdv_dark_surface),
+                isDark = true
+            )
+        } else {
+            Palette(
+                surface = color(R.color.qmdv_light_surface),
+                surfaceAlt = color(R.color.qmdv_light_surface_alt),
+                border = color(R.color.qmdv_light_border),
+                text = color(R.color.qmdv_light_text),
+                muted = color(R.color.qmdv_light_muted),
+                accent = color(R.color.qmdv_light_accent),
+                page = color(R.color.qmdv_light_surface),
+                isDark = false
+            )
+        }
+    }
+
+    private fun sheetContext(): Context {
+        val overlay = when (themeMode) {
+            ThemeMode.AMOLED -> R.style.ThemeOverlay_Qmdv_Amoled
+            ThemeMode.DARK -> R.style.ThemeOverlay_Qmdv_Dark
+            ThemeMode.LIGHT -> R.style.ThemeOverlay_Qmdv_Light
+            ThemeMode.SYSTEM ->
+                if (darkTheme) R.style.ThemeOverlay_Qmdv_Dark else R.style.ThemeOverlay_Qmdv_Light
+        }
+        return ContextThemeWrapper(this, overlay)
     }
 
     /**
-     * Re-apply the neutral chrome palette to already-inflated views. `uiMode`
-     * config changes are handled in-place, so resource colors are not
-     * re-resolved automatically for existing backgrounds/text.
+     * Repaint the already-inflated chrome. Unlike the old implementation this
+     * does not rebuild tabs or reload the WebView, so switching to AMOLED in
+     * direct sunlight is instant and never flashes a white page.
      */
     private fun applyChromeTheme() {
         if (!::toolbar.isInitialized) {
             return
         }
-        val surface = ContextCompat.getColor(this, R.color.qmdv_surface)
-        val surfaceAlt = ContextCompat.getColor(this, R.color.qmdv_surface_alt)
-        val text = ContextCompat.getColor(this, R.color.qmdv_text)
-        val muted = ContextCompat.getColor(this, R.color.qmdv_muted)
-        val border = ContextCompat.getColor(this, R.color.qmdv_border)
-        window.decorView.setBackgroundColor(surface)
-        drawerLayout.setBackgroundColor(surface)
-        toolbar.setBackgroundColor(surface)
-        toolbar.setTitleTextColor(text)
-        tabScroll.setBackgroundColor(surfaceAlt)
-        tabBar.setBackgroundColor(surfaceAlt)
-        searchBar.setBackgroundColor(surface)
-        searchDivider.setBackgroundColor(border)
-        drawerPanel.setBackgroundColor(surface)
-        drawerTitle.setTextColor(text)
-        drawerSubtitle.setTextColor(muted)
-        webView.setBackgroundColor(pageBackground())
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = !darkTheme
-            isAppearanceLightNavigationBars = !darkTheme
+        val p = currentPalette()
+        window.decorView.setBackgroundColor(p.surface)
+        mainContent.setBackgroundColor(p.surface)
+        appBarLayout.setBackgroundColor(p.surface)
+        toolbar.setBackgroundColor(p.surface)
+        toolbar.setTitleTextColor(p.text)
+        // The XML default follows the OS night mode; keep the overflow popup
+        // consistent with the in-app light / dark / AMOLED choice instead.
+        toolbar.popupTheme = if (p.isDark) {
+            androidx.appcompat.R.style.ThemeOverlay_AppCompat_Dark
+        } else {
+            androidx.appcompat.R.style.ThemeOverlay_AppCompat_Light
         }
-        setDrawerMode(drawerMode)
-        rebuildTabBar()
+        appBarDivider.setBackgroundColor(p.border)
+        bottomChrome.setBackgroundColor(p.surface)
+        bottomBar.setBackgroundColor(p.surface)
+        searchBar.setBackgroundColor(p.surface)
+        searchDivider.setBackgroundColor(p.border)
+
+        val inactiveTint = ColorStateList.valueOf(p.muted)
+        for (button in listOf(
+            bottomNavButton,
+            bottomOpenButton,
+            bottomSearchButton,
+            bottomDisplayButton
+        )) {
+            button.setTextColor(p.muted)
+            TextViewCompat.setCompoundDrawableTintList(button, inactiveTint)
+        }
+        val tabsColor = if (tabs.size > 1) p.accent else p.muted
+        bottomTabsButton.setTextColor(tabsColor)
+        TextViewCompat.setCompoundDrawableTintList(
+            bottomTabsButton,
+            ColorStateList.valueOf(tabsColor)
+        )
+        updateTabsLabel()
+
+        searchInput.setTextColor(p.text)
+        searchInput.setHintTextColor(p.muted)
+        searchCount.setTextColor(p.muted)
+        val searchTint = ColorStateList.valueOf(p.muted)
+        for (button in listOf(searchClear, searchPrev, searchNext, searchClose)) {
+            ImageViewCompat.setImageTintList(button, searchTint)
+        }
+
+        webView.setBackgroundColor(p.page)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !p.isDark
+            isAppearanceLightNavigationBars = !p.isDark
+        }
         invalidateOptionsMenu()
     }
 
-    /** WebView text zoom (80%..200%) persisted across launches. */
-    private fun changeTextZoom(delta: Int) {
-        textZoomPercent = (textZoomPercent + delta).coerceIn(80, 200)
-        webView.settings.textZoom = textZoomPercent
-        preferences.edit().putInt("text_zoom", textZoomPercent).apply()
-    }
-
     /**
-     * Re-render the active tab for the current theme and drop stale cached
-     * pages so inactive tabs re-render on selection. The reading position is
-     * preserved (`saveActiveScroll` + `pendingScroll`).
+     * Switch light / dark / AMOLED in place. The page itself is recoloured via
+     * the Rust-provided `window.qmdvApplyTheme` hook; the WebView is not
+     * reloaded.
      */
-    private fun rerenderForTheme() {
-        saveActiveScroll()
-        webView.setBackgroundColor(pageBackground())
-        val tab = tabs.getOrNull(activeIndex) ?: return
-        tab.html = null
-        tab.renderedDark = !darkTheme
-        showTab(tab)
+    private fun applyThemeMode(mode: ThemeMode) {
+        if (mode == themeMode) {
+            return
+        }
+        themeMode = mode
+        darkTheme = isDarkFor(mode)
+        preferences.edit()
+            .putString("theme_mode", mode.key)
+            .remove("theme")
+            .apply()
+        applyChromeTheme()
+        applyThemeToPage()
     }
 
     private fun applyThemeToPage() {
         webView.setBackgroundColor(pageBackground())
+        val theme = JSONObject.quote(jsThemeName())
+        // `qmdvApplyTheme` is being added to the Rust page; an older page
+        // without it must not throw inside the WebView.
         webView.evaluateJavascript(
-            "(function(){try{if(window.qmdvApplyTheme){window.qmdvApplyTheme($darkTheme);}}catch(e){}})()",
+            "(function(){try{if(window.qmdvApplyTheme){window.qmdvApplyTheme($theme);}}catch(e){}})()",
             null
         )
     }
 
-    private fun pageBackground(): Int =
-        if (darkTheme) Color.rgb(0x0d, 0x11, 0x17) else Color.WHITE
+    private fun pageBackground(): Int = currentPalette().page
 
-    private fun isSystemDark(): Boolean =
-        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
+    private fun setTextZoom(percent: Int) {
+        textZoomPercent = percent.coerceIn(80, 200)
+        webView.settings.textZoom = textZoomPercent
+        preferences.edit().putInt("text_zoom", textZoomPercent).apply()
+    }
+
+    private fun setWordWrap(enabled: Boolean) {
+        wordWrap = enabled
+        preferences.edit().putBoolean("word_wrap", enabled).apply()
+        applyWordWrap()
+    }
+
+    private fun applyWordWrap() {
+        val js = if (wordWrap) "true" else "false"
+        webView.evaluateJavascript(
+            "(function(){try{if(window.qmdvSetWordWrap){window.qmdvSetWordWrap($js);}}catch(e){}})()",
+            null
+        )
+    }
+
+    private fun setKeepScreenOn(enabled: Boolean) {
+        keepScreenOn = enabled
+        preferences.edit().putBoolean("keep_screen_on", enabled).apply()
+        applyKeepScreenOn()
+    }
+
+    private fun setChapterBadge(enabled: Boolean) {
+        chapterBadge = enabled
+        preferences.edit().putBoolean("chapter_badge", enabled).apply()
+        applyChapterBadge()
+    }
+
+    /**
+     * Show/hide the floating current-chapter badge. The Rust page implements
+     * `qmdvSetChapterBadge`; older pages simply ignore the call.
+     */
+    private fun applyChapterBadge() {
+        val js = if (chapterBadge) "true" else "false"
+        webView.evaluateJavascript(
+            "(function(){try{if(window.qmdvSetChapterBadge){window.qmdvSetChapterBadge($js);}}catch(e){}})()",
+            null
+        )
+    }
+
+    private fun applyKeepScreenOn() {
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun setHideBarsOnScroll(enabled: Boolean) {
+        hideBarsOnScroll = enabled
+        preferences.edit().putBoolean("hide_bars_on_scroll", enabled).apply()
+        barScrollAccum = 0
+        showChrome()
+    }
+
+    // ------------------------------------------------------------------
+    // Scroll-linked chrome hiding
+    // ------------------------------------------------------------------
+
+    private fun handleScrollForChrome(scrollY: Int, oldScrollY: Int) {
+        if (!hideBarsOnScroll || searchBar.visibility == View.VISIBLE) {
+            return
+        }
+        val dy = scrollY - oldScrollY
+        if (scrollY <= 0) {
+            barScrollAccum = 0
+            showChrome()
+            return
+        }
+        barScrollAccum = (barScrollAccum + dy)
+            .coerceIn(-dp(this, 24), dp(this, 24))
+        if (dy > 0 && barScrollAccum > dp(this, 8)) {
+            hideChrome()
+        } else if (dy < 0 && barScrollAccum < -dp(this, 4)) {
+            showChrome()
+        }
+    }
+
+    private fun hideChrome() {
+        if (chromeHidden) {
+            return
+        }
+        chromeHidden = true
+        val appBarHeight = if (appBarLayout.height > 0) {
+            appBarLayout.height
+        } else {
+            dp(this, 57)
+        }
+        val bottomHeight = if (bottomChrome.height > 0) {
+            bottomChrome.height
+        } else {
+            dp(this, 56)
+        }
+        appBarLayout.animate()
+            .translationY(-appBarHeight.toFloat())
+            .setDuration(CHROME_ANIM_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        bottomChrome.animate()
+            .translationY(bottomHeight.toFloat())
+            .setDuration(CHROME_ANIM_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun showChrome() {
+        chromeHidden = false
+        appBarLayout.animate()
+            .translationY(0f)
+            .setDuration(CHROME_ANIM_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        bottomChrome.animate()
+            .translationY(0f)
+            .setDuration(CHROME_ANIM_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
 
     // ------------------------------------------------------------------
     // Search
     // ------------------------------------------------------------------
 
     private fun openSearch() {
-        searchBar.visibility = View.VISIBLE
+        if (searchBar.visibility == View.VISIBLE) {
+            searchInput.requestFocus()
+            showKeyboard(searchInput)
+            return
+        }
+        showChrome()
+        barScrollAccum = 0
+        bottomBar.visibility = View.GONE
         searchDivider.visibility = View.VISIBLE
+        searchBar.visibility = View.VISIBLE
         val tab = tabs.getOrNull(activeIndex)
         pendingSearch = tab?.searchQuery.orEmpty()
         setSearchTextSilently(pendingSearch)
         searchInput.setSelection(searchInput.text.length)
         searchInput.requestFocus()
         showKeyboard(searchInput)
+        updateBackCallback()
     }
 
     private fun closeSearch() {
         searchDebounce?.let { mainHandler.removeCallbacks(it) }
         searchBar.visibility = View.GONE
         searchDivider.visibility = View.GONE
+        bottomBar.visibility = View.VISIBLE
         pendingSearch = ""
         searchCount.text = ""
         tabs.getOrNull(activeIndex)?.searchQuery = ""
         webView.clearMatches()
         hideKeyboard()
+        updateBackCallback()
+    }
+
+    private fun setSearchTextSilently(query: String) {
+        if (searchInput.text.toString() == query) {
+            return
+        }
+        suppressSearchWatcher = true
+        try {
+            searchInput.setText(query)
+        } finally {
+            suppressSearchWatcher = false
+        }
     }
 
     private fun runSearch(query: String) {
@@ -979,54 +1356,244 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------
-    // Navigation drawer (SAF tree + outline)
+    // Bottom sheets
     // ------------------------------------------------------------------
 
-    private fun setDrawerMode(mode: DrawerMode) {
-        drawerMode = mode
-        val accent = ContextCompat.getColor(this, R.color.qmdv_accent)
-        val muted = ContextCompat.getColor(this, R.color.qmdv_muted)
-        styleSegmentButton(treeModeButton, mode == DrawerMode.TREE, accent, muted)
-        styleSegmentButton(outlineModeButton, mode == DrawerMode.OUTLINE, accent, muted)
-        treeList.visibility = if (mode == DrawerMode.TREE) View.VISIBLE else View.GONE
-        outlineList.visibility = if (mode == DrawerMode.OUTLINE) View.VISIBLE else View.GONE
-        drawerHint.text = when (mode) {
-            DrawerMode.TREE -> if (treeRoot == null) {
-                "メニューの「フォルダを開く」からツリーを開始できます"
+    private fun showNavigationSheet(initialMode: DrawerMode = navMode) {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+        if (navSheet?.isShowing == true) {
+            return
+        }
+        showChrome()
+        val context = sheetContext()
+        val dialog = BottomSheetDialog(context)
+        val view = LayoutInflater.from(context).inflate(R.layout.sheet_navigation, null)
+        dialog.setContentView(view)
+
+        val treeList = view.findViewById<RecyclerView>(R.id.navTreeList)
+        val outlineList = view.findViewById<RecyclerView>(R.id.navOutlineList)
+        val recentList = view.findViewById<RecyclerView>(R.id.navRecentList)
+        treeList.layoutManager = LinearLayoutManager(context)
+        outlineList.layoutManager = LinearLayoutManager(context)
+        recentList.layoutManager = LinearLayoutManager(context)
+
+        val treeAdapter = TreeAdapter { row ->
+            if (row.isDirectory) {
+                toggleTree(row.key)
             } else {
-                "フォルダ内のファイルをタップで開きます"
+                dialog.dismiss()
+                openUri(row.uri)
             }
-            DrawerMode.OUTLINE -> "見出しをタップするとその位置へスクロールします"
         }
-        if (mode == DrawerMode.OUTLINE) {
-            updateOutline()
+        val outlineAdapter = OutlineAdapter { item ->
+            scrollToOutline(item)
+            dialog.dismiss()
         }
+        val recentAdapter = RecentAdapter { entry ->
+            dialog.dismiss()
+            if (entry.isFolder) {
+                setTreeRoot(entry.uri)
+            } else {
+                openUri(entry.uri)
+            }
+        }
+        treeList.adapter = treeAdapter
+        outlineList.adapter = outlineAdapter
+        recentList.adapter = recentAdapter
+
+        navSheet = dialog
+        navTreeAdapter = treeAdapter
+        navOutlineAdapter = outlineAdapter
+        navRecentAdapter = recentAdapter
+
+        // The filter is per-sheet; reopening starts unfiltered so the tree is
+        // never mysteriously empty because of an old query.
+        navFilterQuery = ""
+        val filterInput = view.findViewById<EditText>(R.id.navFilterInput)
+        val filterClear = view.findViewById<ImageButton>(R.id.navFilterClear)
+        filterClear.visibility = View.GONE
+        filterInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                applyNavFilter(s?.toString().orEmpty())
+            }
+        })
+        filterClear.setOnClickListener { filterInput.setText("") }
+
+        view.findViewById<View>(R.id.navOutlineButton).setOnClickListener {
+            setNavMode(DrawerMode.OUTLINE)
+        }
+        view.findViewById<View>(R.id.navTreeButton).setOnClickListener {
+            setNavMode(DrawerMode.TREE)
+        }
+        view.findViewById<View>(R.id.navRecentButton).setOnClickListener {
+            setNavMode(DrawerMode.RECENT)
+        }
+        view.findViewById<MaterialButton>(R.id.navOpenFolder).setOnClickListener {
+            dialog.dismiss()
+            openTreeLauncher.launch(null)
+        }
+        view.findViewById<MaterialButton>(R.id.navRefresh).setOnClickListener {
+            // Manual refresh is the only way to see external changes; the
+            // cached listings otherwise survive expand / collapse.
+            dirCache.clear()
+            rebuildTreeAsync()
+        }
+        dialog.setOnDismissListener {
+            if (navSheet === dialog) {
+                navSheet = null
+                navTreeAdapter = null
+                navOutlineAdapter = null
+                navRecentAdapter = null
+            }
+        }
+
+        navMode = initialMode
+        setNavMode(initialMode)
+        dialog.show()
+        if (initialMode == DrawerMode.OUTLINE) {
+            syncOutlineScrollSpy(outlineAdapter)
+        }
+    }
+
+    /** Apply the local outline / tree filter and refresh the hint line. */
+    private fun applyNavFilter(query: String) {
+        navFilterQuery = query
+        navTreeAdapter?.setFilter(query)
+        navOutlineAdapter?.setFilter(query)
+        navSheet?.findViewById<ImageButton>(R.id.navFilterClear)?.visibility =
+            if (query.isEmpty()) View.GONE else View.VISIBLE
+        updateNavHint()
+    }
+
+    /**
+     * Context-sensitive empty-state / hint text. A non-empty filter that hides
+     * everything reports "一致なし" instead of the normal empty-state message.
+     */
+    private fun updateNavHint() {
+        val hint = navSheet?.findViewById<TextView>(R.id.navHint) ?: return
+        hint.text = when (navMode) {
+            DrawerMode.OUTLINE -> {
+                val total = tabs.getOrNull(activeIndex)?.toc.orEmpty()
+                when {
+                    total.isEmpty() -> getString(R.string.outline_empty)
+                    navOutlineAdapter?.itemCount == 0 -> getString(R.string.nav_no_match)
+                    else -> getString(R.string.outline_hint)
+                }
+            }
+            DrawerMode.TREE -> when {
+                treeRoot == null -> getString(R.string.tree_no_folder)
+                navTreeAdapter?.itemCount == 0 && navFilterQuery.isNotEmpty() ->
+                    getString(R.string.nav_no_match)
+                else -> getString(R.string.tree_hint)
+            }
+            DrawerMode.RECENT -> if (recentEntries.isEmpty()) {
+                getString(R.string.recent_empty)
+            } else {
+                getString(R.string.recent_hint)
+            }
+        }
+    }
+
+    private fun setNavMode(mode: DrawerMode) {
+        navMode = mode
+        val dialog = navSheet ?: return
+        val p = currentPalette()
+        val accent = p.accent
+        val muted = p.muted
+        val segments = listOf(
+            requireNotNull(dialog.findViewById<TextView>(R.id.navOutlineButton)) to
+                DrawerMode.OUTLINE,
+            requireNotNull(dialog.findViewById<TextView>(R.id.navTreeButton)) to
+                DrawerMode.TREE,
+            requireNotNull(dialog.findViewById<TextView>(R.id.navRecentButton)) to
+                DrawerMode.RECENT
+        )
+        for ((button, segment) in segments) {
+            styleSegmentButton(button, segment == mode, accent, muted)
+        }
+        requireNotNull(dialog.findViewById<RecyclerView>(R.id.navOutlineList)).visibility =
+            if (mode == DrawerMode.OUTLINE) View.VISIBLE else View.GONE
+        requireNotNull(dialog.findViewById<RecyclerView>(R.id.navTreeList)).visibility =
+            if (mode == DrawerMode.TREE) View.VISIBLE else View.GONE
+        requireNotNull(dialog.findViewById<RecyclerView>(R.id.navRecentList)).visibility =
+            if (mode == DrawerMode.RECENT) View.VISIBLE else View.GONE
+
+        when (mode) {
+            DrawerMode.OUTLINE -> {
+                updateOutline()
+                if (dialog.isShowing) {
+                    navOutlineAdapter?.let { syncOutlineScrollSpy(it) }
+                }
+            }
+            DrawerMode.TREE -> {
+                rebuildTreeAsync()
+            }
+            DrawerMode.RECENT -> updateRecent()
+        }
+        updateNavHint()
     }
 
     /** Segmented-control styling: accent text + pill when active, muted when not. */
     private fun styleSegmentButton(
-        button: Button,
+        button: TextView,
         active: Boolean,
         activeColor: Int,
         inactiveColor: Int
     ) {
-        val color = if (active) activeColor else inactiveColor
-        button.setTextColor(color)
+        val target = if (active) activeColor else inactiveColor
+        button.setTextColor(target)
         if (active) {
-            button.setBackgroundResource(R.drawable.bg_segment_active)
+            button.setBackgroundResource(R.drawable.bg_segment_active_m3)
         } else {
             button.setBackgroundColor(Color.TRANSPARENT)
         }
-        // Tint via the compound-drawable tint list so the shared vector's
-        // constant state is not mutated (the toolbar uses the same drawable).
-        TextViewCompat.setCompoundDrawableTintList(button, ColorStateList.valueOf(color))
     }
 
     private fun updateOutline() {
-        if (!::outlineAdapter.isInitialized) {
-            return
+        val tab = tabs.getOrNull(activeIndex)
+        val toc = tab?.toc.orEmpty()
+        navOutlineAdapter?.submit(toc)
+        if (navMode == DrawerMode.OUTLINE) {
+            updateNavHint()
         }
-        outlineAdapter.submit(tabs.getOrNull(activeIndex)?.toc.orEmpty())
+    }
+
+    /**
+     * Scroll spy: ask the page which heading sits at the viewport edge once
+     * (when the outline sheet opens or the outline segment is selected), then
+     * highlight and reveal that row. Deliberately not polled on scroll.
+     */
+    private fun syncOutlineScrollSpy(adapter: OutlineAdapter) {
+        webView.evaluateJavascript(
+            "(function(){try{return window.qmdvCurrentHeading?window.qmdvCurrentHeading():null}" +
+                "catch(e){return null}})()"
+        ) { raw ->
+            if (isFinishing || isDestroyed) {
+                return@evaluateJavascript
+            }
+            if (navOutlineAdapter !== adapter || navSheet?.isShowing != true) {
+                return@evaluateJavascript
+            }
+            val index = adapter.setActiveSlug(parseJsString(raw))
+            if (index >= 0) {
+                navSheet?.findViewById<RecyclerView>(R.id.navOutlineList)
+                    ?.scrollToPosition(index)
+            }
+        }
+    }
+
+    /** `evaluateJavascript` returns JSON: `"slug"`, `""` or `null`. */
+    private fun parseJsString(raw: String?): String? {
+        if (raw.isNullOrEmpty() || raw == "null") {
+            return null
+        }
+        return runCatching { JSONTokener(raw).nextValue() as? String }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
     }
 
     private fun scrollToOutline(item: TocItem) {
@@ -1035,16 +1602,158 @@ class MainActivity : AppCompatActivity() {
             "(function(){try{return !!(window.qmdvScrollToAnchor && window.qmdvScrollToAnchor($slug));}catch(e){return false;}})()",
             null
         )
-        drawerLayout.closeDrawers()
     }
+
+    private fun showDisplaySettingsSheet() {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+        showChrome()
+        val context = sheetContext()
+        val dialog = BottomSheetDialog(context)
+        val view = LayoutInflater.from(context).inflate(R.layout.sheet_display_settings, null)
+        dialog.setContentView(view)
+
+        val slider = view.findViewById<Slider>(R.id.displayZoomSlider)
+        val valueLabel = view.findViewById<TextView>(R.id.displayZoomValue)
+        val initialZoom = (textZoomPercent.coerceIn(80, 200) / 10 * 10)
+        if (initialZoom != textZoomPercent) {
+            setTextZoom(initialZoom)
+        }
+        valueLabel.text = "$initialZoom%"
+        slider.value = initialZoom.toFloat()
+        slider.addOnChangeListener { _, value, fromUser ->
+            val percent = value.toInt().coerceIn(80, 200)
+            valueLabel.text = "$percent%"
+            if (fromUser) {
+                setTextZoom(percent)
+            }
+        }
+        view.findViewById<MaterialButton>(R.id.displayZoomReset).setOnClickListener {
+            setTextZoom(100)
+            slider.value = 100f
+            valueLabel.text = "100%"
+        }
+
+        val themeGroup = view.findViewById<RadioGroup>(R.id.displayThemeGroup)
+        val checked = when (themeMode) {
+            ThemeMode.SYSTEM -> R.id.displayThemeSystem
+            ThemeMode.LIGHT -> R.id.displayThemeLight
+            ThemeMode.DARK -> R.id.displayThemeDark
+            ThemeMode.AMOLED -> R.id.displayThemeAmoled
+        }
+        themeGroup.check(checked)
+        themeGroup.setOnCheckedChangeListener { _, id ->
+            val mode = when (id) {
+                R.id.displayThemeLight -> ThemeMode.LIGHT
+                R.id.displayThemeDark -> ThemeMode.DARK
+                R.id.displayThemeAmoled -> ThemeMode.AMOLED
+                else -> ThemeMode.SYSTEM
+            }
+            applyThemeMode(mode)
+            // Re-inflate the sheet so its Material overlay matches the new
+            // palette, without touching the document WebView.
+            dialog.dismiss()
+            // Let the old window finish dismissing before presenting the
+            // re-themed sheet.
+            mainHandler.post { showDisplaySettingsSheet() }
+        }
+
+        val wrapSwitch = view.findViewById<SwitchMaterial>(R.id.displayWordWrap)
+        wrapSwitch.isChecked = wordWrap
+        wrapSwitch.setOnCheckedChangeListener { _, checkedNow ->
+            setWordWrap(checkedNow)
+        }
+
+        val keepSwitch = view.findViewById<SwitchMaterial>(R.id.displayKeepScreenOn)
+        keepSwitch.isChecked = keepScreenOn
+        keepSwitch.setOnCheckedChangeListener { _, checkedNow ->
+            setKeepScreenOn(checkedNow)
+        }
+
+        val chapterSwitch = view.findViewById<SwitchMaterial>(R.id.displayChapterBadge)
+        chapterSwitch.isChecked = chapterBadge
+        chapterSwitch.setOnCheckedChangeListener { _, checkedNow ->
+            setChapterBadge(checkedNow)
+        }
+
+        val hideSwitch = view.findViewById<SwitchMaterial>(R.id.displayHideBars)
+        hideSwitch.isChecked = hideBarsOnScroll
+        hideSwitch.setOnCheckedChangeListener { _, checkedNow ->
+            setHideBarsOnScroll(checkedNow)
+        }
+
+        dialog.show()
+    }
+
+    private fun showTabsSheet() {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+        if (tabsSheet?.isShowing == true) {
+            return
+        }
+        showChrome()
+        val context = sheetContext()
+        val dialog = BottomSheetDialog(context)
+        val view = LayoutInflater.from(context).inflate(R.layout.sheet_tabs, null)
+        dialog.setContentView(view)
+
+        val recycler = view.findViewById<RecyclerView>(R.id.tabsList)
+        recycler.layoutManager = LinearLayoutManager(context)
+        val adapter = TabsAdapter(
+            onSelect = { index ->
+                selectTab(index)
+                dialog.dismiss()
+            },
+            onClose = { index -> closeTab(index, allowUndo = true) },
+            onLongClick = { anchor, index -> showTabRowMenu(anchor, index) }
+        )
+        recycler.adapter = adapter
+
+        tabsSheet = dialog
+        tabsAdapter = adapter
+        view.findViewById<MaterialButton>(R.id.tabsOpenFile).setOnClickListener {
+            dialog.dismiss()
+            openDocumentLauncher.launch(arrayOf("*/*"))
+        }
+        view.findViewById<MaterialButton>(R.id.tabsCloseOthers).setOnClickListener {
+            closeOtherTabs()
+        }
+        dialog.setOnDismissListener {
+            if (tabsSheet === dialog) {
+                tabsSheet = null
+                tabsAdapter = null
+            }
+        }
+
+        refreshTabsSheet()
+        dialog.show()
+    }
+
+    private fun refreshTabsSheet() {
+        tabsAdapter?.submit(tabs.toList(), activeIndex)
+        tabsSheet?.findViewById<TextView>(R.id.tabsSheetTitle)?.text =
+            getString(R.string.sheet_tabs_count, tabs.size)
+    }
+
+    // ------------------------------------------------------------------
+    // SAF folder tree + recent files
+    // ------------------------------------------------------------------
 
     private fun setTreeRoot(uri: Uri) {
         persistRead(uri)
+        dirCache.clear()
         treeRoot = DocumentFile.fromTreeUri(this, uri)
         expandedTreeKeys.clear()
-        setDrawerMode(DrawerMode.TREE)
-        rebuildTreeAsync()
-        drawerLayout.openDrawer(GravityCompat.START)
+        recordRecent(uri, displayName(uri) ?: getString(R.string.recent_folder), isFolder = true)
+        navMode = DrawerMode.TREE
+        if (navSheet?.isShowing == true) {
+            setNavMode(DrawerMode.TREE)
+        } else {
+            showNavigationSheet(DrawerMode.TREE)
+        }
+        scheduleSessionSave()
     }
 
     private fun toggleTree(key: String) {
@@ -1052,12 +1761,31 @@ class MainActivity : AppCompatActivity() {
             expandedTreeKeys.add(key)
         }
         rebuildTreeAsync()
+        scheduleSessionSave()
+    }
+
+    /** Drop the tree when its persisted SAF grant has been revoked. */
+    private fun verifyTreeAccess() {
+        val root = treeRoot ?: return
+        if (hasPersistedRead(root.uri)) {
+            return
+        }
+        treeRoot = null
+        expandedTreeKeys.clear()
+        dirCache.clear()
+        navTreeAdapter?.submit(emptyList())
+        if (navMode == DrawerMode.TREE) {
+            navSheet?.findViewById<TextView>(R.id.navHint)?.text =
+                getString(R.string.tree_access_lost)
+        }
+        scheduleSessionSave()
     }
 
     private fun rebuildTreeAsync() {
         val root = treeRoot
+        val adapter = navTreeAdapter ?: return
         if (root == null) {
-            treeAdapter.submit(emptyList())
+            adapter.submit(emptyList())
             return
         }
         val expanded = expandedTreeKeys.toSet()
@@ -1073,7 +1801,12 @@ class MainActivity : AppCompatActivity() {
                 if (isFinishing || isDestroyed) {
                     return@runOnUiThread
                 }
-                treeAdapter.submit(rows)
+                if (navTreeAdapter === adapter) {
+                    adapter.submit(rows)
+                    if (navMode == DrawerMode.TREE) {
+                        updateNavHint()
+                    }
+                }
             }
         }
     }
@@ -1084,42 +1817,250 @@ class MainActivity : AppCompatActivity() {
         expanded: Set<String>,
         out: MutableList<TreeRow>
     ) {
-        if (depth > 24 || out.size > 4000) {
+        if (depth > TREE_MAX_DEPTH || out.size > TREE_MAX_ENTRIES) {
             return
         }
-        val children = try {
-            dir.listFiles()
-        } catch (_: Throwable) {
-            return
-        }
-        // Cache the Binder-backed metadata once per child: sorting used to call
-        // `isDirectory` / `name` O(N log N) times over IPC.
-        val entries = children
-            .map { Triple(it, it.isDirectory, it.name ?: "") }
-            .sortedWith(
-                compareByDescending<Triple<DocumentFile, Boolean, String>> { it.second }
-                    .thenBy { it.third.lowercase(Locale.ROOT) }
-            )
-        for ((child, isDirectory, name) in entries) {
-            if (out.size > 4000) {
+        val entries = cachedEntries(dir) ?: return
+        for (entry in entries) {
+            if (out.size > TREE_MAX_ENTRIES) {
                 return
             }
-            val key = child.uri.toString()
+            val key = entry.uri.toString()
             val isExpanded = expanded.contains(key)
             out.add(
                 TreeRow(
-                    uri = child.uri,
-                    name = name.ifEmpty { "(無名)" },
+                    uri = entry.uri,
+                    name = entry.name.ifEmpty { "(無名)" },
                     depth = depth,
-                    isDirectory = isDirectory,
+                    isDirectory = entry.isDirectory,
                     expanded = isExpanded,
                     key = key
                 )
             )
-            if (isDirectory && isExpanded) {
+            if (entry.isDirectory && isExpanded) {
+                // Child directories are represented by tree-scoped document
+                // URIs; `fromTreeUri` rebuilds a TreeDocumentFile so the next
+                // `listFiles()` can query its children over SAF.
+                val child = runCatching { DocumentFile.fromTreeUri(this, entry.uri) }
+                    .getOrNull() ?: continue
                 collectTreeRows(child, depth + 1, expanded, out)
             }
         }
+    }
+
+    /**
+     * Return one directory's child entries from [dirCache], listing it once
+     * with `listFiles()` on a miss. Metadata (`name` / `isDirectory`) is read
+     * once per child and stored, so sorting / expanding never repeats IPC.
+     */
+    private fun cachedEntries(dir: DocumentFile): List<CachedEntry>? {
+        val cacheKey = dir.uri.toString()
+        dirCache[cacheKey]?.let { return it }
+        val children = try {
+            dir.listFiles()
+        } catch (_: Throwable) {
+            // Revoked permission / unreadable folder: do not cache the failure.
+            return null
+        }
+        val entries = children
+            .map { child ->
+                CachedEntry(
+                    uri = child.uri,
+                    name = child.name ?: "",
+                    isDirectory = child.isDirectory
+                )
+            }
+            .sortedWith(
+                compareByDescending<CachedEntry> { it.isDirectory }
+                    .thenBy { it.name.lowercase(Locale.ROOT) }
+            )
+        dirCache[cacheKey] = entries
+        return entries
+    }
+
+    private fun updateRecent() {
+        val rows = recentEntries.map { entry ->
+            RecentEntry(name = entry.name, uri = Uri.parse(entry.uri), isFolder = entry.isFolder)
+        }
+        navRecentAdapter?.submit(rows)
+        if (navMode == DrawerMode.RECENT) {
+            updateNavHint()
+        }
+    }
+
+    private fun recordRecent(uri: Uri, name: String, isFolder: Boolean = false) {
+        if (uri.scheme?.lowercase(Locale.ROOT) != "content") {
+            return
+        }
+        recentEntries = SessionStore.addRecent(
+            recentEntries,
+            SavedRecent(
+                uri = uri.toString(),
+                name = name,
+                isFolder = isFolder,
+                openedAtMs = System.currentTimeMillis()
+            )
+        )
+        if (navMode == DrawerMode.RECENT) {
+            updateRecent()
+        }
+        scheduleSessionSave()
+    }
+
+    /** One-time import of the pre-session SharedPreferences history. */
+    private fun legacyRecent(): List<SavedRecent> {
+        val raw = preferences.getString("recent_json", null) ?: return emptyList()
+        val allowed = persistedReadUris()
+        val entries = runCatching {
+            val array = JSONArray(raw)
+            val rows = ArrayList<SavedRecent>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val uri = item.optString("uri")
+                if (uri.isEmpty() || uri !in allowed) {
+                    continue
+                }
+                rows.add(
+                    SavedRecent(
+                        uri = uri,
+                        name = item.optString("name").ifEmpty { uri },
+                        isFolder = false,
+                        openedAtMs = 0L
+                    )
+                )
+            }
+            rows
+        }.getOrDefault(emptyList())
+        return SessionStore.normalizeRecent(entries)
+    }
+
+    // ------------------------------------------------------------------
+    // Session persistence
+    // ------------------------------------------------------------------
+
+    private fun sessionFile(): File = File(filesDir, SessionStore.FILE_NAME)
+
+    /**
+     * Reopen the previous tabs / tree / recent list. Only URIs whose persisted
+     * SAF read grant is still held are considered, and a tab whose document no
+     * longer exists is skipped silently. Returns whether any tab was restored.
+     */
+    private fun restoreSession(): Boolean {
+        val file = sessionFile()
+        if (!file.isFile) {
+            return false
+        }
+        val allowed = persistedReadUris()
+        val state = SessionStore.load(file) { allowed.contains(it) } ?: return false
+
+        recentEntries = state.recent
+        state.treeRootUri?.let { text ->
+            val uri = Uri.parse(text)
+            val doc = runCatching { DocumentFile.fromTreeUri(this, uri) }.getOrNull()
+            if (doc != null && runCatching { doc.exists() }.getOrDefault(false)) {
+                treeRoot = doc
+                expandedTreeKeys.clear()
+                expandedTreeKeys.addAll(state.expandedTreeKeys)
+            }
+        }
+
+        val activeUri = state.tabs.getOrNull(state.activeIndex)?.uri
+        val restored = ArrayList<DocTab>(state.tabs.size)
+        for (saved in state.tabs) {
+            if (!uriExists(saved.uri)) {
+                continue
+            }
+            restored.add(
+                DocTab(
+                    id = nextTabId++,
+                    uri = Uri.parse(saved.uri),
+                    assetName = null,
+                    name = saved.name,
+                    html = null,
+                    toc = emptyList(),
+                    scrollY = saved.scrollY,
+                    searchQuery = "",
+                    renderToken = 0,
+                    renderedDark = darkTheme
+                )
+            )
+        }
+        tabs.clear()
+        tabs.addAll(restored)
+        activeIndex = restored.indexOfFirst { it.uri.toString() == activeUri }
+            .coerceAtLeast(0)
+        return restored.isNotEmpty()
+    }
+
+    private fun snapshotSession(): SessionState {
+        val savedTabs = ArrayList<SavedTab>(tabs.size)
+        for (tab in tabs) {
+            val uri = tab.uri ?: continue
+            savedTabs.add(
+                SavedTab(
+                    uri = uri.toString(),
+                    name = tab.name,
+                    scrollY = tab.scrollY.coerceAtLeast(0)
+                )
+            )
+        }
+        val activeTab = tabs.getOrNull(activeIndex)
+        val savedActive = if (activeTab?.uri == null) {
+            0
+        } else {
+            savedTabs.indexOfFirst { it.uri == activeTab.uri.toString() }.coerceAtLeast(0)
+        }
+        return SessionState(
+            tabs = savedTabs,
+            activeIndex = savedActive,
+            treeRootUri = treeRoot?.uri?.toString(),
+            expandedTreeKeys = expandedTreeKeys.toList(),
+            recent = recentEntries
+        )
+    }
+
+    /**
+     * Debounce background writes triggered by tab / tree changes. The actual
+     * JSON serialisation and file write happen on [ioExecutor].
+     */
+    private fun scheduleSessionSave() {
+        sessionSave?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable { writeSessionAsync() }
+        sessionSave = runnable
+        mainHandler.postDelayed(runnable, SESSION_SAVE_DEBOUNCE_MS)
+    }
+
+    /** Write immediately (used by `onPause`, where the process may be killed). */
+    private fun flushSessionSave() {
+        sessionSave?.let { mainHandler.removeCallbacks(it) }
+        sessionSave = null
+        writeSessionAsync()
+    }
+
+    private fun writeSessionAsync() {
+        val state = snapshotSession()
+        val file = sessionFile()
+        runCatching {
+            ioExecutor.execute {
+                runCatching { SessionStore.save(file, state) }
+            }
+        }
+    }
+
+    private fun persistedReadUris(): Set<String> =
+        contentResolver.persistedUriPermissions
+            .asSequence()
+            .filter { it.isReadPermission }
+            .mapTo(HashSet()) { it.uri.toString() }
+
+    private fun hasPersistedRead(uri: Uri): Boolean =
+        contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri == uri }
+
+    private fun uriExists(uriText: String): Boolean {
+        val uri = runCatching { Uri.parse(uriText) }.getOrNull() ?: return false
+        return runCatching {
+            DocumentFile.fromSingleUri(this, uri)?.exists() == true
+        }.getOrDefault(false)
     }
 
     // ------------------------------------------------------------------
@@ -1209,8 +2150,8 @@ class MainActivity : AppCompatActivity() {
     // Static HTML helpers (loading / error / fallback pages)
     // ------------------------------------------------------------------
 
-    private fun messagePage(title: String, body: String, dark: Boolean): String {
-        return "<!DOCTYPE html><html data-theme=\"${if (dark) "dark" else "light"}\">" +
+    private fun messagePage(title: String, body: String, theme: String): String {
+        return "<!DOCTYPE html><html data-theme=\"$theme\">" +
             "<head><meta charset=\"utf-8\">" +
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
             "<style>${pageStyleVars()}" +
@@ -1220,8 +2161,8 @@ class MainActivity : AppCompatActivity() {
             "<body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p></body></html>"
     }
 
-    private fun placeholderHtml(label: String, name: String, dark: Boolean): String {
-        return "<!DOCTYPE html><html data-theme=\"${if (dark) "dark" else "light"}\">" +
+    private fun placeholderHtml(label: String, name: String, theme: String): String {
+        return "<!DOCTYPE html><html data-theme=\"$theme\">" +
             "<head><meta charset=\"utf-8\">" +
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
             "<style>${pageStyleVars()}" +
@@ -1230,8 +2171,19 @@ class MainActivity : AppCompatActivity() {
             "<body><p>${escapeHtml(label)} ${escapeHtml(name)}</p></body></html>"
     }
 
-    private fun plainPage(text: String, name: String, dark: Boolean): String {
-        return "<!DOCTYPE html><html data-theme=\"${if (dark) "dark" else "light"}\">" +
+    private fun plainPage(
+        text: String,
+        name: String,
+        theme: String,
+        truncated: Boolean
+    ): String {
+        val notice = if (truncated) {
+            "<p style=\"color:var(--muted)\">入力が大きすぎるため先頭 " +
+                "${MAX_FILE_BYTES / (1024 * 1024)} MiB のみ表示します</p>"
+        } else {
+            ""
+        }
+        return "<!DOCTYPE html><html data-theme=\"$theme\">" +
             "<head><meta charset=\"utf-8\">" +
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
             "<style>${pageStyleVars()}" +
@@ -1240,8 +2192,8 @@ class MainActivity : AppCompatActivity() {
             "color:var(--muted);margin:0 0 12px}pre{white-space:pre-wrap;word-break:break-word;" +
             "font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5}" +
             "code{background:var(--code-bg);border-radius:4px}</style>" +
-            "</head><body><h1>${escapeHtml(name)}</h1><pre>${escapeHtml(text.take(200_000))}</pre>" +
-            "</body></html>"
+            "</head><body><h1>${escapeHtml(name)}</h1>$notice" +
+            "<pre>${escapeHtml(text.take(200_000))}</pre></body></html>"
     }
 
     /**
@@ -1251,7 +2203,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun pageStyleVars(): String =
         ":root{--bg:#ffffff;--fg:#1f2328;--muted:#59636e;--code-bg:#f6f8fa}" +
-            "html[data-theme=\"dark\"]{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--code-bg:#151b23}"
+            "html[data-theme=\"dark\"]{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--code-bg:#151b23}" +
+            "html[data-theme=\"amoled\"]{--bg:#000000;--fg:#e6edf3;--muted:#8b949e;--code-bg:#0a0d12}"
 
     private fun escapeHtml(text: String): String {
         val builder = StringBuilder(text.length + 16)
@@ -1331,12 +2284,11 @@ class MainActivity : AppCompatActivity() {
                 view.post { view.scrollTo(0, target) }
             }
             pendingScroll = 0
-            // The page is rendered with the current theme in its `data-theme`
-            // attribute; only ask JS to switch when it actually differs.
-            val tab = tabs.getOrNull(activeIndex)
-            if (tab != null && tab.renderedDark != darkTheme) {
-                applyThemeToPage()
-            }
+            // Apply the picker's theme / code-wrap choice again because a
+            // freshly loaded page starts with its baked-in defaults.
+            applyThemeToPage()
+            applyWordWrap()
+            applyChapterBadge()
             if (pendingSearch.isNotEmpty()) {
                 view.findAllAsync(pendingSearch)
             } else {
@@ -1375,6 +2327,11 @@ class MainActivity : AppCompatActivity() {
         private const val BASE_URL = "https://$ASSET_HOST/assets/"
         private const val MAX_FILE_BYTES = 4 * 1024 * 1024
         private const val MAX_CACHED_TAB_HTML = 3
+        private const val TREE_MAX_DEPTH = 24
+        private const val TREE_MAX_ENTRIES = 4000
+        private const val SESSION_SAVE_DEBOUNCE_MS = 300L
+        private const val CHROME_ANIM_MS = 180L
+        private const val LOADING_BAR_DELAY_MS = 120L
     }
 }
 
@@ -1385,10 +2342,40 @@ class MainActivity : AppCompatActivity() {
 class ClipboardBridge(private val context: Context) {
     @android.webkit.JavascriptInterface
     fun copy(text: String) {
-        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        manager.setPrimaryClip(android.content.ClipData.newPlainText("qmdv", text))
-        (context as? android.app.Activity)?.runOnUiThread {
-            android.widget.Toast.makeText(context, "コピーしました", android.widget.Toast.LENGTH_SHORT).show()
+        copyToClipboard(context, text)
+    }
+
+    companion object {
+        /**
+         * Copy [text] and give the user feedback that matches the platform:
+         * a confirm haptic on API 30+, plus a toast only up to API 32 because
+         * Android 13's system clipboard overlay already confirms the copy.
+         */
+        fun copyToClipboard(context: Context, text: String) {
+            val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            manager.setPrimaryClip(android.content.ClipData.newPlainText("qmdv", text))
+            val activity = context as? android.app.Activity
+            val feedback = Runnable {
+                activity?.window?.decorView?.performHapticFeedback(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        HapticFeedbackConstants.CONFIRM
+                    } else {
+                        HapticFeedbackConstants.KEYBOARD_TAP
+                    }
+                )
+                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+                    android.widget.Toast.makeText(
+                        context,
+                        "コピーしました",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            if (activity != null) {
+                activity.runOnUiThread(feedback)
+            } else {
+                feedback.run()
+            }
         }
     }
 }

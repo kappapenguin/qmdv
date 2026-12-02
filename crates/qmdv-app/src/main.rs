@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -48,8 +49,8 @@ use qmdv_render::tabs::{draw_tab_bar_at, TabBarItem, TabBarLayout, TabBarStyle, 
 use qmdv_render::toolbar::{draw_toolbar, ToolbarAction, ToolbarLayout, ToolbarStyle};
 use qmdv_render::tooltip::{compute as compute_tooltip, draw_tooltip, TooltipStyle};
 use qmdv_render::{
-    fill_area, CodeFrame, DecodeScheduler, DecodedImage, Fonts, Frame, Highlights, ImageKey,
-    ImageRequest, MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection,
+    fill_area, CodeFrame, DecodeScheduler, DecodedImage, FontDatabase, Fonts, Frame, Highlights,
+    ImageKey, ImageRequest, MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection,
     SharedImages, Theme, TAB_WIDTH,
 };
 use tiny_skia::Pixmap;
@@ -60,7 +61,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Theme as WindowTheme, Window, WindowId};
 
-const USAGE: &str = "usage: qmdv [<file>|<dir> ...] [--bench-startup <file>] [--help] [--version]
+const USAGE: &str = "usage: qmdv [<file>|<dir> ...] [--bench-startup <file>] [--bench-steady <file>] [--help] [--version]
        qmdv (no arguments): starts with the settings startup mode (recent | empty)";
 /// Built-in Markdown shown when qmdv starts without a file.
 const WELCOME_MD: &str = r#"# qmdv へようこそ
@@ -361,8 +362,21 @@ enum UserEvent {
     FileChanged(PathBuf),
     /// The syntax/theme dumps finished loading; plain text can be recoloured.
     HighlighterReady,
+    /// The background system-font scan finished.
+    FontsReady(Box<FontDatabase>),
+    /// The steady-state delay elapsed in a `--bench-steady` run.
+    BenchSteady,
     /// A code file's highlight job (full or checkpointed) is ready.
     HighlightReady(HighlightReady),
+    /// A background read of a large file finished.
+    ///
+    /// `generation` guards against a stale job (the file was closed/reopened
+    /// while the reader ran): only the newest request for a path is applied.
+    DocumentReady {
+        path: PathBuf,
+        generation: u64,
+        result: Result<String, String>,
+    },
     /// A background image decode finished.
     ImageReady {
         key: ImageKey,
@@ -381,8 +395,10 @@ enum UserEvent {
 struct Cli {
     /// Positional arguments: files and/or directories, in command-line order.
     paths: Vec<PathBuf>,
-    /// `--bench-startup` was given.
+    /// `--bench-startup` / `--bench-steady` was given.
     bench: bool,
+    /// `--bench-steady`: also report RAM after the steady-state delay.
+    steady: bool,
     /// The file following `--bench-startup`, when present.
     bench_path: Option<PathBuf>,
     help: bool,
@@ -404,8 +420,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 cli.version = true;
                 i += 1;
             }
-            "--bench-startup" => {
+            "--bench-startup" | "--bench-steady" => {
                 cli.bench = true;
+                cli.steady |= arg == "--bench-steady";
                 // The file may follow the flag (`--bench-startup a.md`) or be
                 // given positionally (`a.md --bench-startup`).
                 match args.get(i + 1) {
@@ -581,6 +598,7 @@ fn print_help() {
     println!("  (no arguments)      use the startup mode from settings:");
     println!("                      recent (最近のアクセス) or empty (ツリーなし)");
     println!("  --bench-startup <f> measure startup for <f> and exit");
+    println!("  --bench-steady <f>  also report steady-state RAM after 2.5 s");
     println!("  --help              show this help and exit");
     println!("  --version           show the version and exit");
 }
@@ -634,13 +652,20 @@ fn main() {
     let tree_root = launch.root.as_deref().map(canonical_path);
 
     // Load every initial file into a tab. A read failure becomes an error tab
-    // so the user still gets a window instead of a silent exit.
+    // so the user still gets a window instead of a silent exit. Large files are
+    // opened as loading placeholders and read on workers once the proxy exists.
     let mut initial_tabs = TabSet::new();
+    let mut initial_async = Vec::new();
     for path in &launch.files {
         let path = canonical_path(path);
+        if is_large_file(&path) {
+            initial_tabs.open_loading(path.clone());
+            initial_async.push(path);
+            continue;
+        }
         match read_text(&path) {
             Ok(text) => {
-                initial_tabs.open_text(Some(path), &text);
+                initial_tabs.open_owned_text(Some(path), text);
             }
             Err(e) => {
                 initial_tabs.open_error(Some(path), e.to_string());
@@ -669,16 +694,49 @@ fn main() {
         tree_root,
         launch.show_recent,
         cli.bench,
+        cli.steady,
         started,
         proxy,
         settings,
         settings_warning,
         settings_path,
     );
+    // Start the background readers only after the event loop proxy exists; the
+    // initial window is created by `resumed` and shows the placeholders first.
+    for path in initial_async {
+        app.spawn_document_load(path);
+    }
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("qmdv: event loop error: {e}");
         std::process::exit(1);
     }
+}
+
+/// Files larger than this are read on a worker thread so the first frame and
+/// window creation never block on I/O/decoding (P2-1).
+const ASYNC_LOAD_BYTES: u64 = 256 * 1024;
+
+/// Delay before the `--bench-steady` memory snapshot (lets fonts, document
+/// loads and paint settle).
+const BENCH_STEADY_MS: u64 = 2500;
+
+/// Whether opening `path` should go through the background loader.
+///
+/// A metadata failure (missing file, permission error) returns `false`: the
+/// synchronous path already turns that into an error tab without reading.
+fn is_large_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.len() > ASYNC_LOAD_BYTES)
+        .unwrap_or(false)
+}
+
+/// Whether `generation` is still the newest background load requested for
+/// `path`. Results from older jobs are dropped instead of overwriting newer
+/// content (e.g. the tab was closed and the file reopened).
+fn is_current_load(pending: &HashMap<String, u64>, path: &Path, generation: u64) -> bool {
+    pending
+        .get(&normalize_path_key(path))
+        .is_some_and(|&current| current == generation)
 }
 
 fn read_text(path: &Path) -> std::io::Result<String> {
@@ -687,12 +745,24 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 }
 
 /// Decode the embedded 256x256 brand icon for the window icon.
+///
+/// The PNG is decoded once per process; duplicated windows reuse the cached
+/// RGBA pixels instead of paying for another PNG decode.
 fn window_icon() -> Option<winit::window::Icon> {
-    static ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/icon-256.png");
-    let image = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png).ok()?;
-    let rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    winit::window::Icon::from_rgba(rgba.into_raw(), width, height).ok()
+    static ICON: OnceLock<Option<(Vec<u8>, u32, u32)>> = OnceLock::new();
+    let (rgba, width, height) = ICON
+        .get_or_init(|| {
+            static ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/icon-256.png");
+            image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png)
+                .ok()
+                .map(|image| {
+                    let rgba = image.to_rgba8();
+                    let (width, height) = rgba.dimensions();
+                    (rgba.into_raw(), width, height)
+                })
+        })
+        .as_ref()?;
+    winit::window::Icon::from_rgba(rgba.clone(), *width, *height).ok()
 }
 
 fn canonical_path(path: &Path) -> PathBuf {
@@ -1585,22 +1655,28 @@ impl WindowState {
         let theme = build_theme(settings, dark, 1.0, scale);
         // An explicit launch root (directory argument / current dir) wins,
         // then the active file's parent, then the process working directory.
-        // `tree_root` is kept as the flag that enables the sidebar at all.
-        let root = tree_root
-            .clone()
-            .or_else(|| {
-                tabs.active()
-                    .and_then(|tab| tab.path.as_deref())
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf)
-            })
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default();
+        // `tree_root` is kept as the flag that enables the file tree; without
+        // one the drawer only offers the outline, so no directory is scanned.
         let sidebar_open = tree_root.is_some();
-        let mut sidebar = TreeState::new(root);
-        if let Some(path) = tabs.active().and_then(|tab| tab.path.clone()) {
-            sidebar.focus_path(&path);
-        }
+        let sidebar = if tree_root.is_some() {
+            let root = tree_root
+                .clone()
+                .or_else(|| {
+                    tabs.active()
+                        .and_then(|tab| tab.path.as_deref())
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                })
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            let mut sidebar = TreeState::new(root);
+            if let Some(path) = tabs.active().and_then(|tab| tab.path.clone()) {
+                sidebar.focus_path(&path);
+            }
+            sidebar
+        } else {
+            TreeState::default()
+        };
         // IME is only needed while the search bar is open; enabling it for the
         // read-only document would intercept composition keys needlessly.
         window.set_ime_allowed(false);
@@ -1746,7 +1822,7 @@ impl WindowState {
 
     /// Width reserved at the left of the tab bar for the "open sidebar" button.
     fn tab_bar_inset(&self) -> f32 {
-        if self.tree_root.is_some() && !self.sidebar_open {
+        if self.sidebar_available() && !self.sidebar_open {
             SIDEBAR_TOGGLE_WIDTH * self.scale
         } else {
             0.0
@@ -1800,7 +1876,7 @@ impl WindowState {
             }
         }
         // Sidebar close toggle (only while the drawer is visible).
-        if self.tree_root.is_some() && self.sidebar_open {
+        if self.sidebar_visible_width() > 0.0 {
             let rect = self.sidebar_rect();
             if sidebar_toggle_hit(x, y, rect, self.sidebar_style) {
                 return Some(HoverTarget {
@@ -1956,12 +2032,29 @@ impl WindowState {
         }
     }
 
-    /// Open/close the drawer. Inert when no tree root is configured.
+    /// Whether the drawer has anything to show: a directory tree or the
+    /// active Markdown document's outline. Opening a single file (or starting
+    /// with the welcome tab) must still allow the outline to be opened even
+    /// when no folder root is configured.
+    fn sidebar_available(&self) -> bool {
+        self.tree_root.is_some()
+            || self
+                .tabs
+                .active()
+                .is_some_and(|tab| tab.kind == TabKind::Markdown)
+    }
+
+    /// Open/close the drawer. Inert when there is neither a tree nor an
+    /// outline to show.
     fn toggle_sidebar(&mut self) {
-        if self.tree_root.is_none() {
+        if !self.sidebar_available() {
             return;
         }
         self.sidebar_open = !self.sidebar_open;
+        // Opening without a folder root can only show the outline.
+        if self.sidebar_open && self.tree_root.is_none() {
+            self.sidebar_mode = SidebarMode::Outline;
+        }
         self.splitter_drag = false;
         self.context_menu = None;
         self.hover = None;
@@ -1971,9 +2064,9 @@ impl WindowState {
         self.clamp_tree_scroll();
     }
 
-    /// Width actually occupied by the drawer (0 while closed / without a tree).
+    /// Width actually occupied by the drawer (0 while closed / unavailable).
     fn sidebar_visible_width(&self) -> f32 {
-        if self.tree_root.is_some() && self.sidebar_open {
+        if self.sidebar_available() && self.sidebar_open {
             self.clamped_sidebar_width()
         } else {
             0.0
@@ -1991,7 +2084,7 @@ impl WindowState {
     fn content_rect(&self) -> Rect {
         let (width, height) = (self.ui_width(), self.ui_height());
         let sidebar = self.sidebar_visible_width();
-        let splitter = if self.tree_root.is_some() && self.sidebar_open {
+        let splitter = if self.sidebar_available() && self.sidebar_open {
             self.splitter_width()
         } else {
             0.0
@@ -2018,7 +2111,7 @@ impl WindowState {
         let height = self.ui_height();
         let y = self.body_top();
         let x = self.sidebar_visible_width();
-        let width = if self.tree_root.is_some() && self.sidebar_open {
+        let width = if self.sidebar_available() && self.sidebar_open {
             self.splitter_width()
         } else {
             0.0
@@ -2324,29 +2417,65 @@ impl WindowState {
     }
 
     /// Switch the sidebar between the file tree and the document outline.
+    /// When the drawer is closed, the outline command opens it directly.
     fn toggle_sidebar_mode(&mut self) {
-        self.sidebar_mode = match self.sidebar_mode {
-            SidebarMode::Tree => SidebarMode::Outline,
-            SidebarMode::Outline => SidebarMode::Tree,
-        };
+        if !self.sidebar_available() {
+            return;
+        }
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.sidebar_mode = SidebarMode::Outline;
+        } else {
+            self.sidebar_mode = match self.sidebar_mode {
+                SidebarMode::Tree => SidebarMode::Outline,
+                SidebarMode::Outline => SidebarMode::Tree,
+            };
+        }
         self.tree_scroll = 0.0;
+        self.clamp_tree_scroll();
     }
 
     /// Outline rows for the active tab (empty for code/error tabs).
-    fn outline_rows(&self) -> Vec<OutlineRow> {
-        let Some(tab) = self.tabs.active() else {
+    ///
+    /// The row of the heading that contains the current reading position is
+    /// marked `active`, so the table of contents doubles as a position
+    /// indicator while scrolling.
+    fn outline_rows(&mut self) -> Vec<OutlineRow> {
+        let Some(id) = self.tabs.active_id() else {
+            return Vec::new();
+        };
+        let width = self.content_size().0;
+        let Some(tab) = self.tabs.tab(id) else {
             return Vec::new();
         };
         if tab.kind != TabKind::Markdown {
             return Vec::new();
         }
-        tab.document
-            .outline()
-            .into_iter()
+        let outline = tab.document.outline();
+        if outline.is_empty() {
+            return Vec::new();
+        }
+        let target = tab.scroll_y + SCROLL_MARGIN * self.scale;
+        let offsets = match self.renderers.get_mut(&id) {
+            Some(renderer) => renderer.block_offsets(&tab.document, width, &self.theme),
+            None => Vec::new(),
+        };
+        let mut active_block = None;
+        for item in outline {
+            match offsets.get(item.block) {
+                Some(top) if *top <= target => active_block = Some(item.block),
+                // Offsets are increasing with the outline: nothing after the
+                // viewport can be active.
+                Some(_) => break,
+                None => {}
+            }
+        }
+        outline
+            .iter()
             .map(|item| OutlineRow {
-                text: item.text,
+                text: item.text.clone(),
                 depth: item.level.saturating_sub(1),
-                active: false,
+                active: Some(item.block) == active_block,
             })
             .collect()
     }
@@ -2487,8 +2616,12 @@ impl WindowState {
     }
 
     fn sync_tree_selection(&mut self) {
-        if let Some(path) = self.tabs.active().and_then(|tab| tab.path.clone()) {
-            self.sidebar.focus_path(&path);
+        // Without a tree root the drawer only shows the outline; focusing the
+        // active file would scan (and root) a directory the user never opened.
+        if self.tree_root.is_some() {
+            if let Some(path) = self.tabs.active().and_then(|tab| tab.path.clone()) {
+                self.sidebar.focus_path(&path);
+            }
         }
         self.clamp_tree_scroll();
     }
@@ -3237,6 +3370,16 @@ impl WindowState {
         self.clamp_scroll();
         self.clamp_tree_scroll();
 
+        // Compute the outline (with the current-chapter highlight) before any
+        // other document borrow is taken; it needs mutable access to the
+        // renderer to know the heading offsets.
+        let sidebar_mode = self.sidebar_mode;
+        let outline_rows = if sidebar_mode == SidebarMode::Outline {
+            self.outline_rows()
+        } else {
+            Vec::new()
+        };
+
         let content_rect = self.content_rect();
         let content_w = content_rect.width;
         let content_h = content_rect.height;
@@ -3280,12 +3423,6 @@ impl WindowState {
         let search_rect = self.search_rect();
         let sidebar_selected = self.sidebar.selected().map(Path::to_path_buf);
         let tree_scroll = self.tree_scroll;
-        let sidebar_mode = self.sidebar_mode;
-        let outline_rows = if sidebar_mode == SidebarMode::Outline {
-            self.outline_rows()
-        } else {
-            Vec::new()
-        };
         let search_status = self.search.status();
         let search_text = self.search.query();
         let preedit = self.search.preedit.as_str();
@@ -3316,6 +3453,7 @@ impl WindowState {
 
         // Overlay scrollbar visibility for this frame.
         let scrollbar_visible = self.scrollbar_visible();
+        let sidebar_available = self.sidebar_available();
         self.scrollbar_drawn = scrollbar_visible && scrollbar_geometry.is_some();
         let toolbar_layout = self.toolbar_layout();
         let tab_bar_top = self.body_top() - self.tab_bar_height();
@@ -3482,7 +3620,7 @@ impl WindowState {
                 draw_recent_view(fonts, pixmap, view, &self.theme, self.recent_hover);
             }
 
-            if self.tree_root.is_some() && self.sidebar_open {
+            if sidebar_available && self.sidebar_open {
                 fill_area(
                     pixmap,
                     splitter_rect.x,
@@ -3491,9 +3629,9 @@ impl WindowState {
                     splitter_rect.height,
                     self.theme.splitter,
                 );
-                let show_toggle = self.tree_root.is_some();
+                let show_toggle = true;
                 match sidebar_mode {
-                    SidebarMode::Tree => draw_sidebar(
+                    SidebarMode::Tree if self.tree_root.is_some() => draw_sidebar(
                         fonts,
                         pixmap,
                         self.sidebar.rows(),
@@ -3504,6 +3642,19 @@ impl WindowState {
                         show_toggle,
                         &self.theme,
                         self.sidebar_style,
+                        "フォルダを開いていません",
+                    ),
+                    SidebarMode::Tree => draw_outline(
+                        fonts,
+                        pixmap,
+                        &[],
+                        tree_scroll,
+                        sidebar_rect,
+                        sidebar_mode,
+                        show_toggle,
+                        &self.theme,
+                        self.sidebar_style,
+                        "フォルダを開いていません",
                     ),
                     SidebarMode::Outline => draw_outline(
                         fonts,
@@ -3675,11 +3826,20 @@ struct App {
     /// Where [`RecentHistory`] is persisted (`recent.json`).
     recent_path: Option<PathBuf>,
     bench: bool,
+    /// `--bench-steady`: wait and report memory after the steady-state delay.
+    bench_steady: bool,
+    bench_steady_scheduled: bool,
+    bench_steady_done: bool,
     bench_window: Option<WindowId>,
     bench_startup_ms: Option<f64>,
     bench_finished: bool,
     started: Instant,
     proxy: EventLoopProxy<UserEvent>,
+    /// Monotonic generation for background document loads (P2-1).
+    doc_generation: Arc<AtomicU64>,
+    /// Newest generation requested per normalized path; older results are
+    /// discarded in `on_document_ready`.
+    pending_loads: HashMap<String, u64>,
     watcher: Option<FileWatcher>,
     pending_reloads: Vec<PendingReload>,
     /// Normalized keys of every open tab path, refreshed with the watches so
@@ -3739,6 +3899,7 @@ impl App {
         initial_root: Option<PathBuf>,
         initial_show_recent: bool,
         bench: bool,
+        bench_steady: bool,
         started: Instant,
         proxy: EventLoopProxy<UserEvent>,
         settings: Settings,
@@ -3746,6 +3907,15 @@ impl App {
         settings_path: Option<PathBuf>,
     ) -> Self {
         let image_senders = Self::spawn_image_workers(&proxy);
+        // Scan system fonts on a worker thread so window creation and the first
+        // (background-only) frame overlap with the expensive font discovery.
+        {
+            let font_proxy = proxy.clone();
+            std::thread::spawn(move || {
+                let db = qmdv_render::system_font_database();
+                let _ = font_proxy.send_event(UserEvent::FontsReady(Box::new(db)));
+            });
+        }
         let shortcut_index = build_shortcut_index(&settings);
         let settings_load_warning = settings_load_error.map(|error| settings_load_notice(&error));
         let settings_status = settings_notices(
@@ -3791,11 +3961,16 @@ impl App {
             recent,
             recent_path,
             bench,
+            bench_steady,
+            bench_steady_scheduled: false,
+            bench_steady_done: false,
             bench_window: None,
             bench_startup_ms: None,
             bench_finished: false,
             started,
             proxy,
+            doc_generation: Arc::new(AtomicU64::new(0)),
+            pending_loads: HashMap::new(),
             watcher: None,
             pending_reloads: Vec::new(),
             open_path_keys: HashSet::new(),
@@ -4687,38 +4862,70 @@ impl App {
             if self.bench && self.bench_window == Some(id) {
                 self.bench_startup_ms = Some(elapsed_ms);
             }
-            // Defer the (relatively expensive) system-font scan until after
-            // the first frame, then redraw every window with text.
-            self.fonts.load_system_fonts();
-            self.fonts_loaded = true;
-            for state in self.windows.values_mut() {
-                for renderer in state.renderers.values_mut() {
-                    renderer.reset();
-                }
-            }
-            self.request_redraw_all();
+            // The system-font scan runs on a worker thread; this first frame is
+            // background-only and `UserEvent::FontsReady` triggers the text
+            // frame once the database arrives.
         } else if self.bench && self.bench_window == Some(id) && !self.bench_finished {
+            // With a background document load, the text frame only counts once
+            // the active tab actually shows the file (P2-1). A loading
+            // placeholder is still the first/text-free frame.
+            let active_loading = self
+                .windows
+                .get(&id)
+                .and_then(|state| state.tabs.active())
+                .is_some_and(|tab| tab.loading);
+            if active_loading {
+                return;
+            }
             self.bench_finished = true;
             let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
             let startup = self.bench_startup_ms.unwrap_or(elapsed_ms);
-            let rss = bench::process_rss_bytes();
-            if rss == 0 {
+            let usage = bench::process_memory_usage();
+            if usage.is_empty() {
                 println!(
                     "startup_frame: {startup:.2} ms | text_frame: {elapsed_ms:.2} ms | RAM: N/A"
                 );
             } else {
                 println!(
-                    "startup_frame: {startup:.2} ms | text_frame: {elapsed_ms:.2} ms | RAM: {:.2} MB",
-                    rss as f64 / 1_048_576.0
+                    "startup_frame: {startup:.2} ms | text_frame: {elapsed_ms:.2} ms | RAM: {:.2} MB | Private: {:.2} MB",
+                    usage.working_set as f64 / 1_048_576.0,
+                    usage.private_bytes as f64 / 1_048_576.0
                 );
             }
+            if self.bench_steady && !self.bench_steady_scheduled {
+                self.bench_steady_scheduled = true;
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(BENCH_STEADY_MS));
+                    let _ = proxy.send_event(UserEvent::BenchSteady);
+                });
+            }
         }
-
         // Keep syntect's dumps (and code highlighting) off the startup and
-        // benchmark path; load them once on a worker thread instead.
-        if self.fonts_loaded && !self.bench && !self.highlight_started {
+        // benchmark path; load them once on a worker thread instead. Only warm
+        // them up when an open tab can actually use the highlighter.
+        if self.fonts_loaded
+            && !self.bench
+            && !self.highlight_started
+            && self.any_tab_wants_highlighting()
+        {
             self.start_highlighter();
         }
+    }
+
+    fn bench_should_exit(&self) -> bool {
+        if self.bench_steady {
+            self.bench_steady_done
+        } else {
+            self.bench_finished
+        }
+    }
+
+    /// Whether any open tab (in any window) can use the syntax highlighter.
+    fn any_tab_wants_highlighting(&self) -> bool {
+        self.windows
+            .values()
+            .any(|state| state.tabs.tabs().iter().any(|tab| tab.wants_highlighting()))
     }
 
     fn request_redraw_all(&self) {
@@ -4870,7 +5077,7 @@ impl App {
         };
         if let Some(new_state) = self.windows.get_mut(&new_id) {
             new_state.sidebar_mode = sidebar_mode;
-            new_state.sidebar_open = sidebar_open && new_state.tree_root.is_some();
+            new_state.sidebar_open = sidebar_open && new_state.sidebar_available();
             new_state.show_recent = show_recent;
             new_state.update_title();
             new_state.request_redraw();
@@ -4942,6 +5149,86 @@ impl App {
         self.record_recent(&root);
     }
 
+    /// Read `path` on a worker thread and deliver [`UserEvent::DocumentReady`].
+    ///
+    /// The request gets a fresh generation so an older in-flight read for the
+    /// same path (closed/reopened tab) cannot overwrite the newer content.
+    fn spawn_document_load(&mut self, path: PathBuf) {
+        let generation = self.doc_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.pending_loads
+            .insert(normalize_path_key(&path), generation);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = read_text(&path).map_err(|e| e.to_string());
+            let _ = proxy.send_event(UserEvent::DocumentReady {
+                path,
+                generation,
+                result,
+            });
+        });
+    }
+
+    /// Install a background-loaded file into every matching loading tab.
+    ///
+    /// Tabs are matched by path (a duplicated window may hold the same file),
+    /// and only tabs still in the loading state are touched. Stale generations
+    /// are dropped before any tab is modified.
+    fn on_document_ready(
+        &mut self,
+        path: PathBuf,
+        generation: u64,
+        result: Result<String, String>,
+    ) {
+        if !is_current_load(&self.pending_loads, &path, generation) {
+            return;
+        }
+        self.pending_loads.remove(&normalize_path_key(&path));
+
+        let mut finished = false;
+        for state in self.windows.values_mut() {
+            let ids: Vec<TabId> = state
+                .tabs
+                .tabs()
+                .iter()
+                .filter(|tab| {
+                    tab.loading
+                        && tab
+                            .path
+                            .as_deref()
+                            .is_some_and(|open| same_path(open, &path))
+                })
+                .map(|tab| tab.id)
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let active_id = state.tabs.active_id();
+            for id in ids {
+                let installed = match &result {
+                    Ok(text) => state.tabs.finish_loading(id, text.clone()),
+                    Err(message) => state.tabs.fail_loading(id, message.clone()),
+                };
+                if !installed {
+                    continue;
+                }
+                finished = true;
+                if let Some(renderer) = state.renderers.get_mut(&id) {
+                    renderer.reset();
+                }
+                state.code_highlights.remove(&id);
+                if active_id == Some(id) {
+                    state.on_active_changed();
+                }
+            }
+            state.update_title();
+            state.request_redraw();
+        }
+        if finished {
+            self.sync_watches();
+            self.request_redraw_all();
+        }
+    }
+
     fn open_path_in_window(&mut self, window_id: WindowId, path: PathBuf) {
         let path = canonical_path(&path);
         // Explicit opens are what the recent history remembers (missing paths
@@ -4949,6 +5236,7 @@ impl App {
         self.record_recent(&path);
         // Reuse an already-open tab for the same file instead of piling up
         // duplicates (sidebar clicks use this path too).
+        let mut async_reopen = None;
         if let Some(state) = self.windows.get_mut(&window_id) {
             let existing = state
                 .tabs
@@ -4963,8 +5251,18 @@ impl App {
             if let Some(id) = existing {
                 // An error tab may recover now that the file exists again.
                 let errored = state.tabs.tab(id).is_some_and(|tab| tab.error.is_some());
+                let mut background = false;
                 if errored {
-                    if let Ok(text) = read_text(&path) {
+                    if is_large_file(&path) {
+                        // Re-reading a huge file must not block the UI either.
+                        background = state.tabs.begin_loading(id);
+                        if background {
+                            if let Some(renderer) = state.renderers.get_mut(&id) {
+                                renderer.reset();
+                            }
+                            state.code_highlights.remove(&id);
+                        }
+                    } else if let Ok(text) = read_text(&path) {
                         if state.tabs.reload(id, &text) {
                             if let Some(renderer) = state.renderers.get_mut(&id) {
                                 renderer.reset();
@@ -4981,13 +5279,26 @@ impl App {
                 // even when the tab was already active behind it.
                 state.show_recent = false;
                 state.request_redraw();
-                return;
+                async_reopen = Some(background);
             }
         }
+        if let Some(background) = async_reopen {
+            if background {
+                self.spawn_document_load(path);
+            }
+            return;
+        }
 
-        let loaded = match read_text(&path) {
-            Ok(text) => Ok(text),
-            Err(e) => Err(e.to_string()),
+        // Large files get a placeholder tab first; the worker delivers the
+        // contents through `UserEvent::DocumentReady` (P2-1).
+        let async_load = is_large_file(&path);
+        let loaded = if async_load {
+            None
+        } else {
+            Some(match read_text(&path) {
+                Ok(text) => Ok(text),
+                Err(e) => Err(e.to_string()),
+            })
         };
         {
             let Some(state) = self.windows.get_mut(&window_id) else {
@@ -5000,8 +5311,9 @@ impl App {
                 .filter(|tab| tab.placeholder)
                 .map(|tab| tab.id);
             let tab_id = match loaded {
-                Ok(text) => state.tabs.open_text(Some(path), &text),
-                Err(message) => state.tabs.open_error(Some(path), message),
+                Some(Ok(text)) => state.tabs.open_owned_text(Some(path.clone()), text),
+                Some(Err(message)) => state.tabs.open_error(Some(path.clone()), message),
+                None => state.tabs.open_loading(path.clone()),
             };
             state.renderers.insert(tab_id, Renderer::new());
             state.show_recent = false;
@@ -5014,6 +5326,9 @@ impl App {
             state.on_active_changed();
             state.update_title();
             state.request_redraw();
+        }
+        if async_load {
+            self.spawn_document_load(path);
         }
         self.sync_watches();
     }
@@ -5380,7 +5695,7 @@ impl App {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return;
             };
-            if state.tree_root.is_some() && state.sidebar_open {
+            if state.sidebar_visible_width() > 0.0 {
                 let rect = state.sidebar_rect();
                 if sidebar_toggle_hit(x, y, rect, state.sidebar_style) {
                     state.toggle_sidebar();
@@ -5521,14 +5836,14 @@ impl App {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return;
             };
-            let has_tree = state.tree_root.is_some();
+            let has_sidebar = state.sidebar_visible_width() > 0.0;
             let sidebar_width = state.sidebar_visible_width();
-            let splitter_width = if has_tree && state.sidebar_open {
+            let splitter_width = if has_sidebar {
                 state.splitter_width()
             } else {
                 0.0
             };
-            if has_tree && state.sidebar_open && x < sidebar_width {
+            if has_sidebar && x < sidebar_width {
                 match state.sidebar_mode {
                     SidebarMode::Tree => {
                         open_path = state.sidebar_click(y);
@@ -5541,7 +5856,7 @@ impl App {
                         }
                     }
                 }
-            } else if has_tree && state.sidebar_open && x < sidebar_width + splitter_width {
+            } else if has_sidebar && x < sidebar_width + splitter_width {
                 state.splitter_drag = true;
             } else if state.search.open && y >= state.ui_height() - state.search_bar_height() {
                 // The search bar consumes clicks inside its strip.
@@ -5604,8 +5919,7 @@ impl App {
             return;
         }
         // Drawer switcher ("ファイル / 目次").
-        if state.tree_root.is_some()
-            && state.sidebar_open
+        if state.sidebar_visible_width() > 0.0
             && sidebar_tab_hit(x, y, state.sidebar_rect(), state.sidebar_style).is_some()
         {
             return;
@@ -5638,8 +5952,7 @@ impl App {
             return;
         }
         // Sidebar / splitter / search bar are not scroll surfaces.
-        if state.tree_root.is_some()
-            && state.sidebar_open
+        if state.sidebar_visible_width() > 0.0
             && x < state.sidebar_visible_width() + state.splitter_width()
         {
             return;
@@ -6245,7 +6558,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => self.close_window(event_loop, id),
             WindowEvent::RedrawRequested => {
                 self.redraw_window(id);
-                if self.bench_finished {
+                if self.bench_should_exit() {
                     event_loop.exit();
                 }
             }
@@ -6501,8 +6814,7 @@ impl ApplicationHandler<UserEvent> for App {
                             || state.details_at(state.cursor.0, state.cursor.1).is_some())
                 };
                 // The splitter handle wins over a clickable target.
-                let over_splitter = state.tree_root.is_some()
-                    && state.sidebar_open
+                let over_splitter = state.sidebar_visible_width() > 0.0
                     && rect_contains(state.splitter_rect(), state.cursor.0, state.cursor.1);
                 let interactive = key.is_some()
                     || recent_hover.is_some()
@@ -6722,8 +7034,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if !state.show_recent {
                         None
                     } else {
-                        let over_sidebar = state.tree_root.is_some()
-                            && state.sidebar_open
+                        let over_sidebar = state.sidebar_visible_width() > 0.0
                             && state.cursor.0 < state.sidebar_visible_width()
                             && state.cursor.1 >= state.body_top();
                         if over_sidebar {
@@ -6753,8 +7064,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // A wheel scroll dismisses the context menu.
                     state.context_menu = None;
                     let cursor_x = state.cursor.0;
-                    let tree = state.tree_root.is_some()
-                        && state.sidebar_open
+                    let tree = state.sidebar_visible_width() > 0.0
                         && cursor_x < state.sidebar_visible_width()
                         && state.cursor.1 >= state.body_top();
                     let line = state.theme.line_height_for(state.theme.base_font_size);
@@ -6798,7 +7108,38 @@ impl ApplicationHandler<UserEvent> for App {
                 // code-tab highlight jobs.
                 self.request_redraw_all();
             }
+            UserEvent::FontsReady(db) => {
+                self.fonts.install_database(*db);
+                self.fonts_loaded = true;
+                // Font ids changed; every renderer must re-shape.
+                for state in self.windows.values_mut() {
+                    for renderer in state.renderers.values_mut() {
+                        renderer.reset();
+                    }
+                }
+                self.request_redraw_all();
+            }
             UserEvent::HighlightReady(ready) => self.on_highlight_ready(ready),
+            UserEvent::DocumentReady {
+                path,
+                generation,
+                result,
+            } => self.on_document_ready(path, generation, result),
+            UserEvent::BenchSteady => {
+                let usage = bench::process_memory_usage();
+                if usage.is_empty() {
+                    println!("steady: RAM: N/A");
+                } else {
+                    println!(
+                        "steady: RAM: {:.2} MB | Private: {:.2} MB",
+                        usage.working_set as f64 / 1_048_576.0,
+                        usage.private_bytes as f64 / 1_048_576.0
+                    );
+                }
+                self.bench_steady_done = true;
+                // Re-enter the redraw path so `bench_should_exit` is observed.
+                self.request_redraw_all();
+            }
             UserEvent::ImageReady { key, result } => {
                 self.images.finish(key, result);
                 self.request_redraw_all();
@@ -6917,8 +7258,14 @@ mod tests {
 
         let cli = parse_args(&args(&["--bench-startup", "sample.md"])).unwrap();
         assert!(cli.bench);
+        assert!(!cli.steady);
         assert_eq!(cli.bench_path, Some(PathBuf::from("sample.md")));
         assert!(cli.paths.is_empty());
+
+        let cli = parse_args(&args(&["--bench-steady", "sample.md"])).unwrap();
+        assert!(cli.bench);
+        assert!(cli.steady);
+        assert_eq!(cli.bench_path, Some(PathBuf::from("sample.md")));
 
         // A positional file before the flag is still the benchmark target.
         let cli = parse_args(&args(&["sample.md", "--bench-startup"])).unwrap();
@@ -7018,6 +7365,35 @@ mod tests {
         assert!(!args_want_console(&args(&[])));
         assert!(!args_want_console(&args(&["a.md"])));
         assert!(!args_want_console(&args(&["."])));
+    }
+
+    #[test]
+    fn document_load_generations_discard_stale_jobs() {
+        let path = PathBuf::from("docs/huge.md");
+        let mut pending = HashMap::new();
+        pending.insert(normalize_path_key(&path), 7);
+        assert!(is_current_load(&pending, &path, 7));
+        // An older job for the same path (tab closed/reopened) is stale.
+        assert!(!is_current_load(&pending, &path, 6));
+        // Another path's generation never matches.
+        assert!(!is_current_load(&pending, Path::new("other.md"), 7));
+        // Once the request was consumed nothing matches.
+        pending.remove(&normalize_path_key(&path));
+        assert!(!is_current_load(&pending, &path, 7));
+    }
+
+    #[test]
+    fn only_files_above_the_async_threshold_use_the_background_loader() {
+        let temp = TempDir::new("async-threshold");
+        let small = temp.path().join("small.md");
+        let large = temp.path().join("large.md");
+        std::fs::write(&small, "# small\n").unwrap();
+        std::fs::write(&large, vec![b'a'; ASYNC_LOAD_BYTES as usize + 1]).unwrap();
+
+        assert!(!is_large_file(&small));
+        assert!(is_large_file(&large));
+        // A missing path is not large: the sync path turns it into an error tab.
+        assert!(!is_large_file(&temp.path().join("missing.md")));
     }
 
     #[test]

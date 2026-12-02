@@ -236,6 +236,11 @@ pub struct Line {
     /// "current search match" highlight on exactly one row even when the same
     /// text appears on several rows.
     pub source_row: Option<usize>,
+    /// Groups the visual rows that came from one logical unit of the source
+    /// (a wrapped paragraph/list item/table cell, or one logical code line).
+    /// `0` means "no group". Triple-click and copy use this so a soft-wrapped
+    /// line is treated as its original text, not as several display rows.
+    pub logical: u32,
     /// Horizontal cell box for table cells (`None` for other lines). Points in
     /// this range hit this line when several lines share the same Y band.
     pub x_range: Option<(f32, f32)>,
@@ -323,14 +328,14 @@ impl HeightCache {
         media: Option<&MediaContext>,
     ) {
         let key = LayoutKey::new(width, theme);
-        if self.key.as_ref() == Some(&key) && self.slots == block_slot_count(doc) && self.slots > 0
-        {
+        let slots = doc.block_slot_count();
+        if self.key.as_ref() == Some(&key) && self.slots == slots && self.slots > 0 {
             return;
         }
         self.key = Some(key);
         self.total = None;
         self.estimates = estimate_all(doc, content_width(width, theme), theme, media);
-        self.slots = block_slot_count(doc);
+        self.slots = slots;
         self.measured = vec![None; self.estimates.len()];
     }
 
@@ -403,6 +408,10 @@ pub struct CodeBlockStyles {
 struct CachedBlock {
     lang: String,
     text_len: usize,
+    /// Identity of the source slice. The AST is immutable while a tab is open,
+    /// so an unchanged pointer + length means the content cannot have changed
+    /// and the full-content hash can be skipped on every frame.
+    text_ptr: usize,
     /// Full content hash; two blocks in the same container can share `lang`
     /// and even the same length, so length alone is not a safe cache key.
     content_hash: u64,
@@ -411,6 +420,11 @@ struct CachedBlock {
     job: Option<Arc<HighlightJob>>,
     attempted: bool,
 }
+
+/// Upper bound on cached code blocks. Each entry keeps a copy of the block
+/// source, so a document full of small fences must not grow the cache without
+/// bound while scrolling.
+const MAX_CACHED_CODE_BLOCKS: usize = 256;
 
 fn content_hash(text: &str) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -432,17 +446,27 @@ impl CodeBlockStyles {
         lang: &str,
         dark: bool,
     ) -> (Arc<LineSource>, Option<Arc<HighlightJob>>) {
-        let content_hash = content_hash(text);
-        let stale_source = self.entries.get(&block_id).map_or(true, |entry| {
-            entry.text_len != text.len() || entry.content_hash != content_hash
-        });
+        let text_ptr = text.as_ptr() as usize;
+        // Only hash the content when the slice actually changed; on the steady
+        // state (same AST, every frame) pointer + length identify it.
+        let stale_source = match self.entries.get(&block_id) {
+            None => true,
+            Some(entry) => {
+                entry.text_len != text.len()
+                    || (entry.text_ptr != text_ptr && entry.content_hash != content_hash(text))
+            }
+        };
         if stale_source {
+            if self.entries.len() >= MAX_CACHED_CODE_BLOCKS {
+                self.entries.clear();
+            }
             self.entries.insert(
                 block_id,
                 CachedBlock {
                     lang: lang.to_owned(),
                     text_len: text.len(),
-                    content_hash,
+                    text_ptr,
+                    content_hash: content_hash(text),
                     dark,
                     source: Arc::new(LineSource::from_text(text)),
                     job: None,
@@ -496,6 +520,21 @@ struct Ctx<'a> {
     /// Ordinal (index into `Document::blocks`) of the top-level block, shared
     /// by every nested line (for search highlighting).
     block: usize,
+    /// Next logical-line group id within the current block (see
+    /// [`Line::logical`]). Starts at 1 so `0` can mean "no group".
+    next_logical: u32,
+}
+
+impl Ctx<'_> {
+    /// Allocate a fresh logical-line group id.
+    fn take_logical(&mut self) -> u32 {
+        let id = self.next_logical;
+        self.next_logical = self.next_logical.wrapping_add(1);
+        if self.next_logical == 0 {
+            self.next_logical = 1;
+        }
+        id
+    }
 }
 
 /// A rectangular layout area in logical document coordinates.
@@ -625,6 +664,7 @@ pub(crate) fn layout_with_heights(
                 mermaid_requests: &mut mermaid_requests,
                 math_requests: &mut math_requests,
                 block: top_index,
+                next_logical: 1,
             };
             layout_block(&mut ctx, block, area, &mut out)
         };
@@ -654,24 +694,6 @@ fn estimate_all(
         estimate_into(block, content_width, theme, media, &mut estimates);
     }
     estimates
-}
-
-/// Total number of blocks (including nested ones). Block ids are dense, so
-/// this also equals `max_id + 1`.
-fn block_slot_count(doc: &Document) -> usize {
-    fn count(block: &Block) -> usize {
-        let children = match &block.kind {
-            BlockKind::List { items, .. } => items
-                .iter()
-                .map(|item| item.blocks.iter().map(count).sum::<usize>())
-                .sum(),
-            BlockKind::Quote { blocks, .. } => blocks.iter().map(count).sum(),
-            BlockKind::Details { blocks, .. } => blocks.iter().map(count).sum(),
-            _ => 0,
-        };
-        1 + children
-    }
-    doc.blocks.iter().map(count).sum()
 }
 
 fn content_width(width: f32, theme: &Theme) -> f32 {
@@ -741,6 +763,7 @@ fn layout_block(ctx: &mut Ctx, block: &Block, area: Area, out: &mut Vec<Line>) -
                     image: None,
                     maths: Vec::new(),
                     source_row: None,
+                    logical: 0,
                     x_range: None,
                     code_copy: None,
                 },
@@ -780,13 +803,7 @@ fn layout_paragraph(
     let mut index = 0usize;
     while index < inlines.len() {
         match &inlines[index] {
-            Inline::Image {
-                url,
-                alt,
-                width,
-                height,
-                ..
-            } => {
+            Inline::Image(image) => {
                 if index > start {
                     let runs = flatten(&inlines[start..index]);
                     y += shape_runs_aligned(
@@ -804,10 +821,10 @@ fn layout_paragraph(
                 }
                 y += layout_image(
                     ctx,
-                    url,
-                    alt,
-                    *width,
-                    *height,
+                    &image.url,
+                    &image.alt,
+                    image.width,
+                    image.height,
                     align,
                     Area {
                         x: area.x,
@@ -819,7 +836,7 @@ fn layout_paragraph(
                 start = index + 1;
                 index += 1;
             }
-            Inline::Math { display: true, tex } => {
+            Inline::Math(math) if math.display => {
                 if index > start {
                     let runs = flatten(&inlines[start..index]);
                     y += shape_runs_aligned(
@@ -837,7 +854,7 @@ fn layout_paragraph(
                 }
                 y += layout_display_math(
                     ctx,
-                    tex,
+                    &math.tex,
                     align,
                     Area {
                         x: area.x,
@@ -849,10 +866,7 @@ fn layout_paragraph(
                 start = index + 1;
                 index += 1;
             }
-            Inline::Math {
-                display: false,
-                tex,
-            } => {
+            Inline::Math(math) => {
                 let had_text = index > start;
                 if had_text {
                     let runs = flatten(&inlines[start..index]);
@@ -871,12 +885,12 @@ fn layout_paragraph(
                 }
                 let next = inlines[index + 1..]
                     .iter()
-                    .position(|inline| matches!(inline, Inline::Image { .. } | Inline::Math { .. }))
+                    .position(|inline| matches!(inline, Inline::Image(_) | Inline::Math(_)))
                     .map(|offset| index + 1 + offset)
                     .unwrap_or(inlines.len());
                 let (advance, consumed) = layout_inline_math(
                     ctx,
-                    tex,
+                    &math.tex,
                     &inlines[index + 1..next],
                     Area {
                         x: area.x,
@@ -932,6 +946,7 @@ fn math_line(ctx: &Ctx, x: f32, y: f32, height: f32, placement: MathPlacement) -
         image: None,
         maths: vec![placement],
         source_row: None,
+        logical: 0,
         x_range: None,
         code_copy: None,
     }
@@ -1209,6 +1224,7 @@ fn layout_mermaid(
         }),
         maths: Vec::new(),
         source_row: None,
+        logical: ctx.take_logical(),
         x_range: None,
         code_copy: None,
     };
@@ -1808,6 +1824,7 @@ fn layout_image(
             image: Some(placement),
             maths: Vec::new(),
             source_row: None,
+            logical: ctx.take_logical(),
             x_range: None,
             code_copy: None,
         },
@@ -2170,6 +2187,7 @@ fn layout_table(
                 image: None,
                 maths: Vec::new(),
                 source_row: None,
+                logical: 0,
                 x_range: None,
                 code_copy: None,
             });
@@ -2500,6 +2518,7 @@ fn layout_code_block(
                 block: block_id,
                 rect: copy_rect,
             }),
+            logical: ctx.take_logical(),
         });
     }
 
@@ -2563,8 +2582,65 @@ fn shape_runs(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec, out: &mut
 
 /// Shape runs without the viewport filter (used by table cells, which are
 /// placed afterwards) and return every produced line.
+///
+/// Explicit hard breaks (`  \n` / `<br>`, represented as `"\n"` runs) split the
+/// input into separate logical groups so triple-click and copy keep the source
+/// line break, while soft-wrapped rows of one paragraph share a group.
 fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (Vec<Line>, f32) {
     let metrics = Metrics::new(spec.font_size, ctx.theme.line_height_for(spec.font_size));
+    let segments = hard_break_segments(runs);
+    let mut lines = Vec::new();
+    let mut total = 0.0;
+    for segment in segments {
+        if segment.is_empty() {
+            // A blank hard-break line still occupies one row.
+            total += metrics.line_height;
+            continue;
+        }
+        let logical = ctx.take_logical();
+        let segment_area = Area {
+            x: area.x,
+            y: area.y + total,
+            width: area.width,
+        };
+        let (mut segment_lines, segment_height) =
+            shape_segment(ctx, &segment, segment_area, spec, metrics, logical);
+        lines.append(&mut segment_lines);
+        total += segment_height;
+    }
+    (lines, total)
+}
+
+/// Split styled runs at explicit hard breaks into logical segments.
+fn hard_break_segments(runs: &[Run]) -> Vec<Vec<Run>> {
+    let mut segments: Vec<Vec<Run>> = vec![Vec::new()];
+    for run in runs {
+        let mut pieces = run.text.split('\n').peekable();
+        while let Some(piece) = pieces.next() {
+            if !piece.is_empty() {
+                segments.last_mut().expect("segment").push(Run {
+                    text: piece.to_owned(),
+                    style: run.style,
+                    link: run.link.clone(),
+                });
+            }
+            if pieces.peek().is_some() {
+                segments.push(Vec::new());
+            }
+        }
+    }
+    segments
+}
+
+/// Shape one hard-break-free segment into visual lines.
+fn shape_segment(
+    ctx: &mut Ctx,
+    runs: &[Run],
+    area: Area,
+    spec: TextSpec,
+    metrics: Metrics,
+    logical: u32,
+) -> (Vec<Line>, f32) {
     let mut spans = Vec::with_capacity(runs.len());
     for (i, run) in runs.iter().enumerate() {
         spans.push((
@@ -2662,6 +2738,7 @@ fn shape_runs_all(ctx: &mut Ctx, runs: &[Run], area: Area, spec: TextSpec) -> (V
             image: None,
             maths: Vec::new(),
             source_row: None,
+            logical,
             x_range: None,
             code_copy: None,
         });
@@ -2959,17 +3036,14 @@ fn estimate_paragraph(
     let mut image_height = 0.0f32;
     for inline in inlines {
         match inline {
-            Inline::Image {
-                url,
-                width: image_width,
-                height: image_height_attr,
-                ..
-            } => {
+            Inline::Image(image) => {
                 let metrics =
-                    image_metrics(media, url, *image_width, *image_height_attr, width, false);
+                    image_metrics(media, &image.url, image.width, image.height, width, false);
                 image_height += metrics.height + IMAGE_PAD * 2.0;
             }
-            Inline::Math { display: true, tex } => image_height += estimate_math_height(tex, theme),
+            Inline::Math(math) if math.display => {
+                image_height += estimate_math_height(&math.tex, theme);
+            }
             other => text_units += inline_units(std::slice::from_ref(other)),
         }
     }
@@ -3149,26 +3223,27 @@ fn flatten_inlines(
                 style.sub = previous;
                 style.sup = previous_sup;
             }
-            Inline::Link { url, children, .. } => {
+            Inline::Link(link_inline) => {
                 let previous = style.link;
-                let previous_url = link.replace(url.clone());
+                let previous_url = link.replace(link_inline.url.to_string());
                 style.link = true;
-                flatten_inlines(children, out, style, link);
+                flatten_inlines(&link_inline.children, out, style, link);
                 style.link = previous;
                 *link = previous_url;
             }
-            Inline::Image { alt, .. } => {
-                push_run(out, alt, *style, link.clone());
+            Inline::Image(image) => {
+                push_run(out, &image.alt, *style, link.clone());
             }
-            Inline::Math { tex, .. } => {
-                push_run(out, tex, *style, link.clone());
+            Inline::Math(math) => {
+                push_run(out, &math.tex, *style, link.clone());
             }
             Inline::SoftBreak => push_run(out, " ", *style, link.clone()),
             Inline::HardBreak => push_run(out, "\n", *style, link.clone()),
-            Inline::FootnoteReference { number, .. } => {
+            Inline::FootnoteReference(reference) => {
+                let number = reference.number;
                 let mut s = *style;
                 s.link = true;
-                let text = superscript_number(*number);
+                let text = superscript_number(number);
                 push_run(out, &text, s, Some(format!("#fn-{number}")));
             }
             Inline::RawHtml(t) => push_run(out, t, *style, link.clone()),
@@ -3230,11 +3305,11 @@ fn inline_units(inlines: &[Inline]) -> usize {
             | Inline::Subscript(c) => {
                 units += inline_units(c);
             }
-            Inline::Link { children, .. } => units += inline_units(children),
-            Inline::Image { alt, .. } => units += text_units(alt),
-            Inline::Math { tex, .. } => units += text_units(tex),
-            Inline::FootnoteReference { number, .. } => {
-                units += number.to_string().chars().count();
+            Inline::Link(link) => units += inline_units(&link.children),
+            Inline::Image(image) => units += text_units(&image.alt),
+            Inline::Math(math) => units += text_units(&math.tex),
+            Inline::FootnoteReference(reference) => {
+                units += reference.number.to_string().chars().count();
             }
             Inline::SoftBreak | Inline::HardBreak => units += 1,
         }

@@ -2,19 +2,8 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
-    <!-- The four primary toolbar actions (Lucide line icons). -->
-    <item
-        android:id="@+id/action_open_file"
-        android:icon="@drawable/ic_lucide_file_text"
-        android:title="ファイルを開く"
-        app:showAsAction="always" />
-
-    <item
-        android:id="@+id/action_open_folder"
-        android:icon="@drawable/ic_lucide_folder_open"
-        android:title="フォルダを開く（ツリー）"
-        app:showAsAction="always" />
-
+    <!-- Only search stays in the toolbar; every other action lives in the
+         bottom operation bar / bottom sheets. -->
     <item
         android:id="@+id/action_search"
         android:icon="@drawable/ic_lucide_search"
@@ -22,41 +11,9 @@
         app:showAsAction="always" />
 
     <item
-        android:id="@+id/action_theme"
-        android:icon="@drawable/ic_lucide_sun_moon"
-        android:title="テーマ切替"
-        app:showAsAction="always" />
-
-    <!-- Kept in the overflow menu. -->
-    <item
         android:id="@+id/action_reload"
         android:icon="@drawable/ic_lucide_refresh_cw"
         android:title="再読み込み"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/action_theme_system"
-        android:title="システムテーマに戻す"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/action_zoom_in"
-        android:title="文字を大きく"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/action_zoom_out"
-        android:title="文字を小さく"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/action_close_tab"
-        android:title="タブを閉じる"
-        app:showAsAction="never" />
-
-    <item
-        android:id="@+id/action_toggle_sidebar"
-        android:title="ツリー / アウトライン切替"
         app:showAsAction="never" />
 
     <item

@@ -55,6 +55,13 @@ pub struct Tab {
     pub content_hash: u64,
     /// True for an empty "Ctrl+T" tab that has no file yet.
     pub placeholder: bool,
+    /// True while the file contents are being read/parsed on a worker thread.
+    ///
+    /// A loading tab shows a small placeholder document; the real content is
+    /// installed later by [`TabSet::finish_loading`]. Opening a huge file must
+    /// not block the first frame, so the app creates the tab with
+    /// [`TabSet::open_loading`] and reads the file in the background.
+    pub loading: bool,
 }
 
 impl Tab {
@@ -70,6 +77,19 @@ impl Tab {
     /// Whether this tab uses the code (line-based) viewer.
     pub fn is_code(&self) -> bool {
         self.kind == TabKind::Code
+    }
+
+    /// Whether rendering this tab can benefit from the syntax highlighter.
+    ///
+    /// Code tabs always do (subject to the caller's size limit); Markdown tabs
+    /// only when they contain a fenced code block. The flag is cached at parse
+    /// time, so this is cheap enough to consult while drawing.
+    pub fn wants_highlighting(&self) -> bool {
+        match self.kind {
+            TabKind::Code => self.code.is_some(),
+            TabKind::Markdown => self.document.has_code,
+            TabKind::Error => false,
+        }
     }
 }
 
@@ -114,6 +134,22 @@ pub struct CloseResult {
     pub closed: bool,
     /// The set no longer contains any tab (the window should close).
     pub empty: bool,
+}
+
+/// Maximum Markdown source size parsed into the full AST (4 MiB).
+///
+/// Larger Markdown files fall back to the virtualised code viewer, which keeps
+/// memory bounded. Remove this guard once chunked Markdown parsing lands.
+pub const MAX_MARKDOWN_PARSE_BYTES: usize = 1024 * 1024;
+
+/// Clamp a classified tab to the code viewer when the Markdown AST would be
+/// too large to keep resident.
+fn bounded_kind(kind: TabKind, text: &str) -> TabKind {
+    if kind == TabKind::Markdown && text.len() > MAX_MARKDOWN_PARSE_BYTES {
+        TabKind::Code
+    } else {
+        kind
+    }
 }
 
 /// Ordered collection of tabs for a single window.
@@ -183,7 +219,7 @@ impl TabSet {
     /// viewer from the path (see [`classify`]). Binary files are opened as an
     /// error tab, exactly like a read failure.
     pub fn open_text(&mut self, path: Option<PathBuf>, text: &str) -> TabId {
-        let kind = classify(path.as_deref(), text);
+        let kind = bounded_kind(classify(path.as_deref(), text), text);
         if kind == TabKind::Error {
             return self.open_error(
                 path,
@@ -206,6 +242,7 @@ impl TabSet {
             error: None,
             content_hash: content_hash(text),
             placeholder: false,
+            loading: false,
         };
         self.push_active(tab);
         id
@@ -230,6 +267,7 @@ impl TabSet {
             error: Some(message),
             content_hash: content_hash(&body),
             placeholder: false,
+            loading: false,
         };
         self.push_active(tab);
         id
@@ -251,6 +289,7 @@ impl TabSet {
             error: None,
             content_hash: content_hash(""),
             placeholder: true,
+            loading: false,
         };
         self.push_active(tab);
         id
@@ -261,11 +300,149 @@ impl TabSet {
     pub fn open_path(&mut self, path: &Path) -> TabId {
         match std::fs::read(path) {
             Ok(bytes) => {
-                let text = LineSource::from_bytes_owned(bytes).into_text();
-                self.open_text(Some(path.to_path_buf()), &text)
+                let text = crate::lines::decode_utf8(bytes);
+                self.open_owned_text(Some(path.to_path_buf()), text)
             }
             Err(e) => self.open_error(Some(path.to_path_buf()), e.to_string()),
         }
+    }
+
+    /// Open a tab from owned text, moving it into the code viewer when needed.
+    ///
+    /// Unlike [`TabSet::open_text`] this never copies the file contents, which
+    /// matters for large source files.
+    pub fn open_owned_text(&mut self, path: Option<PathBuf>, text: String) -> TabId {
+        let kind = bounded_kind(classify(path.as_deref(), &text), &text);
+        if kind == TabKind::Error {
+            return self.open_error(
+                path,
+                "バイナリファイルのため表示できません（NUL バイトを検出）",
+            );
+        }
+        let id = self.alloc_id();
+        let title = title_for(path.as_deref());
+        let hash = content_hash(&text);
+        let (document, code) = content_for_owned(kind, text);
+        let tab = Tab {
+            id,
+            path,
+            title,
+            kind,
+            document,
+            code,
+            wrap: true,
+            scroll_y: 0.0,
+            updated: false,
+            error: None,
+            content_hash: hash,
+            placeholder: false,
+            loading: false,
+        };
+        self.push_active(tab);
+        id
+    }
+
+    /// Open a Markdown tab whose contents are still being read in the
+    /// background (see [`Tab::loading`]).
+    ///
+    /// The tab is active immediately and shows a small "読み込み中…"
+    /// placeholder, so window creation and the first frame never wait for a
+    /// huge file. Call [`TabSet::finish_loading`] when the worker has the text.
+    pub fn open_loading(&mut self, path: PathBuf) -> TabId {
+        let id = self.alloc_id();
+        let title = title_for(Some(&path));
+        let tab = Tab {
+            id,
+            path: Some(path),
+            title,
+            kind: TabKind::Markdown,
+            document: Document::parse(LOADING_PLACEHOLDER),
+            code: None,
+            wrap: true,
+            scroll_y: 0.0,
+            updated: false,
+            error: None,
+            content_hash: content_hash(LOADING_PLACEHOLDER),
+            placeholder: false,
+            loading: true,
+        };
+        self.push_active(tab);
+        id
+    }
+
+    /// Install the background-loaded text into a tab created by
+    /// [`TabSet::open_loading`].
+    ///
+    /// Returns `false` when the tab was closed (or already finished) before the
+    /// worker returned, so stale jobs are harmless. The tab keeps its id, its
+    /// position in the tab bar and its scroll offset (normally 0).
+    pub fn finish_loading(&mut self, id: TabId, text: String) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if !tab.loading {
+            return false;
+        }
+        let path = tab.path.clone();
+        let kind = bounded_kind(classify(path.as_deref(), &text), &text);
+        if kind == TabKind::Error {
+            let message = "バイナリファイルのため表示できません（NUL バイトを検出）";
+            let body = error_document(path.as_deref(), message);
+            tab.kind = TabKind::Error;
+            tab.document = Document::parse(&body);
+            tab.code = None;
+            tab.error = Some(message.to_owned());
+            tab.content_hash = content_hash(&body);
+            tab.loading = false;
+            return true;
+        }
+        let hash = content_hash(&text);
+        let (document, code) = content_for_owned(kind, text);
+        tab.kind = kind;
+        tab.document = document;
+        tab.code = code;
+        tab.content_hash = hash;
+        tab.error = None;
+        tab.loading = false;
+        true
+    }
+
+    /// Fail a background load and turn the tab into an error tab in place.
+    ///
+    /// Returns `false` when the tab was closed before the worker returned.
+    pub fn fail_loading(&mut self, id: TabId, message: impl Into<String>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if !tab.loading {
+            return false;
+        }
+        let message = message.into();
+        let body = error_document(tab.path.as_deref(), &message);
+        tab.kind = TabKind::Error;
+        tab.document = Document::parse(&body);
+        tab.code = None;
+        tab.error = Some(message);
+        tab.content_hash = content_hash(&body);
+        tab.loading = false;
+        true
+    }
+
+    /// Reset an existing tab to the loading placeholder.
+    ///
+    /// Used when a previously failed file is reopened: the tab id, position and
+    /// scroll offset survive while the file is re-read in the background.
+    pub fn begin_loading(&mut self, id: TabId) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.kind = TabKind::Markdown;
+        tab.document = Document::parse(LOADING_PLACEHOLDER);
+        tab.code = None;
+        tab.error = None;
+        tab.content_hash = content_hash(LOADING_PLACEHOLDER);
+        tab.loading = true;
+        true
     }
 
     /// Make `id` the active tab (clearing its "updated" marker).
@@ -372,7 +549,7 @@ impl TabSet {
         if tab.content_hash == hash {
             return false;
         }
-        let kind = classify(tab.path.as_deref(), text);
+        let kind = bounded_kind(classify(tab.path.as_deref(), text), text);
         let (mut document, code) = content_for(kind, text);
         if kind == TabKind::Error {
             let message = "バイナリファイルのため表示できません（NUL バイトを検出）";
@@ -421,8 +598,23 @@ fn content_for(kind: TabKind, text: &str) -> (Document, Option<Arc<LineSource>>)
     }
 }
 
+/// Owned-text variant of [`content_for`] that never copies for the code viewer.
+fn content_for_owned(kind: TabKind, text: String) -> (Document, Option<Arc<LineSource>>) {
+    match kind {
+        TabKind::Markdown => (Document::parse(&text), None),
+        TabKind::Code => (
+            Document::default(),
+            Some(Arc::new(LineSource::from_owned_string(text))),
+        ),
+        TabKind::Error => (Document::default(), None),
+    }
+}
+
 /// Title shown for a tab without a file.
 pub const UNTITLED: &str = "Untitled";
+
+/// Placeholder body shown while a large file is read in the background.
+pub const LOADING_PLACEHOLDER: &str = "読み込み中…";
 
 /// Derive the tab title from a path's file name, falling back to [`UNTITLED`].
 pub fn title_for(path: Option<&Path>) -> String {
@@ -769,5 +961,91 @@ mod tests {
         assert_eq!(set.close_all(), 1);
         assert!(set.is_empty());
         assert_eq!(set.close_all(), 0);
+    }
+
+    // --- P2-1: background loading tabs ---------------------------------
+
+    #[test]
+    fn open_loading_shows_placeholder_until_finished() {
+        let mut set = TabSet::new();
+        let id = set.open_loading(PathBuf::from("docs/huge.md"));
+        assert_eq!(set.active_id(), Some(id));
+        let tab = set.tab(id).unwrap();
+        assert!(tab.loading);
+        assert_eq!(tab.title, "huge.md");
+        assert_eq!(tab.kind, TabKind::Markdown);
+        assert!(tab.error.is_none());
+        assert_eq!(tab.path.as_deref(), Some(Path::new("docs/huge.md")));
+        assert!(!tab.document.blocks.is_empty(), "placeholder is visible");
+        assert!(tab.code.is_none());
+
+        assert!(set.finish_loading(id, "# loaded\n\nbody\n".to_owned()));
+        let tab = set.tab(id).unwrap();
+        assert!(!tab.loading);
+        assert_eq!(tab.kind, TabKind::Markdown);
+        assert!(!tab.document.blocks.is_empty());
+        assert_eq!(set.active_id(), Some(id), "finishing keeps the tab active");
+        // Finishing twice is a no-op (a duplicate job must not overwrite it).
+        assert!(!set.finish_loading(id, "other".to_owned()));
+    }
+
+    #[test]
+    fn finish_loading_classifies_code_files_and_binary_data() {
+        let mut set = TabSet::new();
+        let code = set.open_loading(PathBuf::from("src/main.rs"));
+        assert!(set.finish_loading(code, "fn main() {}\n".to_owned()));
+        let tab = set.tab(code).unwrap();
+        assert!(!tab.loading);
+        assert_eq!(tab.kind, TabKind::Code);
+        assert!(tab.document.blocks.is_empty());
+        assert_eq!(tab.code.as_ref().unwrap().text(), "fn main() {}\n");
+
+        let binary = set.open_loading(PathBuf::from("image.rs"));
+        assert!(set.finish_loading(binary, "PNG\0data".to_owned()));
+        let tab = set.tab(binary).unwrap();
+        assert!(!tab.loading);
+        assert_eq!(tab.kind, TabKind::Error);
+        assert!(tab.error.is_some());
+        assert!(tab.code.is_none());
+        assert!(!tab.document.blocks.is_empty());
+    }
+
+    #[test]
+    fn finish_loading_after_close_returns_false() {
+        let mut set = TabSet::new();
+        let id = set.open_loading(PathBuf::from("gone.md"));
+        assert!(set.close(id).closed);
+        assert!(!set.finish_loading(id, "# late\n".to_owned()));
+        assert!(!set.fail_loading(id, "late error"));
+        assert!(!set.begin_loading(id));
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn fail_loading_turns_the_tab_into_an_error_tab_in_place() {
+        let mut set = TabSet::new();
+        let id = set.open_loading(PathBuf::from("missing.md"));
+        assert!(set.fail_loading(id, "not found"));
+        let tab = set.tab(id).unwrap();
+        assert!(!tab.loading);
+        assert_eq!(tab.kind, TabKind::Error);
+        assert_eq!(tab.error.as_deref(), Some("not found"));
+        assert_eq!(tab.title, "missing.md");
+        assert_eq!(set.active_id(), Some(id));
+    }
+
+    #[test]
+    fn begin_loading_resets_an_errored_tab() {
+        let mut set = TabSet::new();
+        let id = set.open_error(Some(PathBuf::from("a.md")), "boom");
+        assert!(set.tab(id).unwrap().error.is_some());
+        assert!(set.begin_loading(id));
+        let tab = set.tab(id).unwrap();
+        assert!(tab.loading);
+        assert!(tab.error.is_none());
+        assert_eq!(tab.kind, TabKind::Markdown);
+        assert!(set.finish_loading(id, "# recovered\n".to_owned()));
+        assert!(!set.tab(id).unwrap().loading);
+        assert!(!set.tab(id).unwrap().document.blocks.is_empty());
     }
 }

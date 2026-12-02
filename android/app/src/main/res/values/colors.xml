@@ -11,4 +11,31 @@
     <color name="qmdv_text">#1F2328</color>
     <color name="qmdv_muted">#59636E</color>
     <color name="qmdv_accent">#0969DA</color>
+
+    <!-- Explicit palette steps. Unlike qmdv_surface above these are not
+         overridden by values-night, so the in-app theme picker can switch
+         light / dark / AMOLED without waiting for an Activity recreation. -->
+    <color name="qmdv_light_surface">#FFFFFF</color>
+    <color name="qmdv_light_surface_alt">#F6F8FA</color>
+    <color name="qmdv_light_border">#D0D7DE</color>
+    <color name="qmdv_light_text">#1F2328</color>
+    <color name="qmdv_light_muted">#59636E</color>
+    <color name="qmdv_light_accent">#0969DA</color>
+
+    <color name="qmdv_dark_surface">#0D1117</color>
+    <color name="qmdv_dark_surface_alt">#161B22</color>
+    <color name="qmdv_dark_border">#30363D</color>
+    <color name="qmdv_dark_text">#E6EDF3</color>
+    <color name="qmdv_dark_muted">#9198A1</color>
+    <color name="qmdv_dark_accent">#4493F8</color>
+
+    <!-- True-black AMOLED palette (OPPO Reno13 A / ColorOS 15). -->
+    <color name="qmdv_amoled_surface">#000000</color>
+    <color name="qmdv_amoled_surface_alt">#0A0D12</color>
+    <color name="qmdv_amoled_border">#21262D</color>
+    <color name="qmdv_amoled_text">#E6EDF3</color>
+    <color name="qmdv_amoled_muted">#8B949E</color>
+    <color name="qmdv_amoled_accent">#58A6FF</color>
+
+    <color name="qmdv_on_accent">#FFFFFF</color>
 </resources>

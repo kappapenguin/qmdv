@@ -86,9 +86,10 @@ Markdown とコードの**閲覧に特化した**、Rust 製の軽量ビュー�
 
 ### 4.3 サイドバー（ドロワー）
 
-- フォルダを選択していないときは、サイドバー・スプリッタ・開閉ボタンをすべて非表示
+- フォルダ未選択でも、Markdown タブが開いていればサイドバーを開ける（目次を表示。「ファイル」タブは「フォルダを開いていません」を表示）。フォルダも Markdown タブもないときは、サイドバー・スプリッタ・開閉ボタンをすべて非表示
 - 開いているとき: 「**ファイル / 目次**」ストリップ右端の閉じるボタンで閉じる
-- 閉じているとき: タブバー左端の開くボタンで開く
+- 閉じているとき: タブバー左端の開くボタンで開く（フォルダ未選択なら目次モードで開く）
+- `Ctrl+Shift+B` はツリー／目次を切替。閉じているときは目次モードで開く
 - ドロワー上部で「ファイル（ツリー）」「目次（アウトライン）」を切替
 - ディレクトリツリー: 遅延読み込み・展開/折りたたみ・リサイズ可能スプリッタ
 - スプリッタのドラッグ中は水平リサイズ（↔）カーソルを表示
@@ -250,7 +251,7 @@ qmdv/
 - ビルド:
   - Windows: `cargo build --release -p qmdv-app`（成果物 `target\release\qmdv.exe`）
   - Android: `.\android\build-android.ps1`（成果物 `android\app\build\outputs\apk\debug\app-debug.apk`）
-- ビルド済みバイナリは `dist/` に配置（`qmdv.exe` / `qmdv-android-0.1.0-debug.apk` / `SHA256SUMS.txt`）
+- ビルド済みバイナリは `dist/` に配置（`qmdv.exe` / `qmdv-android-0.1.0.apk` / `SHA256SUMS.txt`）。Android 配布 APK は `.\android\build-android.ps1 -Release` の R8 最適化 release ビルド（debug 鍵で署名）。
 
 ## 11. Android のテスト
 

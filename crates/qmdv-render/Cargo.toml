@@ -11,7 +11,7 @@ qmdv-core.workspace = true
 qmdv-highlight.workspace = true
 qmdv-math.workspace = true
 qmdv-mermaid.workspace = true
-tiny-skia = "0.12"
+tiny-skia = "0.11"
 cosmic-text = { version = "0.17", default-features = false, features = ["std", "swash"] }
 fontdb = { version = "0.23", default-features = false, features = ["std", "memmap"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
