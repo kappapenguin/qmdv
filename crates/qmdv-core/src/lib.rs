@@ -4,6 +4,7 @@
 //! It will host the Markdown (GFM) document model, code-file line model,
 //! directory tree, file watching abstraction, search and tab/window state.
 
+pub mod chunks;
 pub mod doc;
 pub mod html;
 pub mod lines;
