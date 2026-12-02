@@ -10,6 +10,7 @@
 //! multi-window support in Phase 2 does not multiply memory usage.
 
 pub mod canvas;
+pub mod chapter;
 pub mod code;
 pub mod context_menu;
 mod draw;
@@ -33,6 +34,7 @@ pub mod toolbar;
 pub mod tooltip;
 mod ui;
 
+pub use crate::chapter::{draw_chapter_badge, ChapterBadgeStyle};
 pub use crate::code::{CodeView, TAB_WIDTH};
 pub use crate::draw::{draw, Rect, Viewport};
 pub use crate::fonts::{system_font_database, FontDatabase, Fonts};
@@ -558,6 +560,43 @@ impl Renderer {
             y += self.heights.height(block.id);
         }
         offsets
+    }
+
+    /// Index into `doc.outline()` of the heading at or above `target`.
+    ///
+    /// Scans block heights once without allocating an offset table; the
+    /// floating chapter badge calls this every frame, so the old
+    /// `block_offsets` vector was pure overhead.
+    pub fn outline_index_at(
+        &mut self,
+        doc: &Document,
+        width: f32,
+        theme: &Theme,
+        target: f32,
+    ) -> Option<usize> {
+        self.heights.prepare(doc, width, theme, self.media.as_ref());
+        let outline = doc.outline();
+        if outline.is_empty() {
+            return None;
+        }
+        let mut outline_index = 0usize;
+        let mut y = 0.0f32;
+        let mut active = None;
+        for (block_index, block) in doc.blocks.iter().enumerate() {
+            // `OutlineItem::block` is a top-level index into `doc.blocks`,
+            // while `block.id` is a dense id that also counts nested blocks.
+            while outline_index < outline.len() && outline[outline_index].block == block_index {
+                if y <= target {
+                    active = Some(outline_index);
+                }
+                outline_index += 1;
+            }
+            if outline_index >= outline.len() || y > target {
+                break;
+            }
+            y += self.heights.height(block.id);
+        }
+        active
     }
 
     /// Best-known document height (measured blocks where available, estimates
@@ -1103,6 +1142,34 @@ mod tests {
         }
         // Text must be drawn below the offset.
         assert!(non_background_pixels(&canvas, &theme) > 0);
+    }
+
+    #[test]
+    fn outline_index_at_finds_the_heading_above_the_viewport() {
+        let theme = Theme::light();
+        let doc = Document::parse("# A\n\nfirst\n\n## B\n\nsecond\n");
+        let mut renderer = Renderer::new();
+        assert_eq!(renderer.outline_index_at(&doc, 300.0, &theme, -1.0), None);
+        assert_eq!(renderer.outline_index_at(&doc, 300.0, &theme, 0.0), Some(0));
+        let total = renderer.total_height(&doc, 300.0, &theme);
+        assert_eq!(
+            renderer.outline_index_at(&doc, 300.0, &theme, total - 1.0),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn outline_index_at_handles_nested_blocks_before_headings() {
+        let theme = Theme::light();
+        let doc = Document::parse("- item\n\n> quote\n\n# A\n\nfirst\n\n## B\n\nsecond\n");
+        let mut renderer = Renderer::new();
+        // The first heading follows the list/quote, so Y=0 is before it.
+        assert_eq!(renderer.outline_index_at(&doc, 300.0, &theme, 0.0), None);
+        let total = renderer.total_height(&doc, 300.0, &theme);
+        assert_eq!(
+            renderer.outline_index_at(&doc, 300.0, &theme, total - 1.0),
+            Some(1)
+        );
     }
 
     #[test]

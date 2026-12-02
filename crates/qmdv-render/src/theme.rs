@@ -235,12 +235,12 @@ impl Theme {
             tab_inactive_bg: Color::rgb(0xdf, 0xe3, 0xe8),
             tab_text: Color::rgb(0x57, 0x60, 0x6a),
             tab_active_text: Color::rgb(0x1f, 0x23, 0x28),
-            tab_border: Color::rgb(0xd0, 0xd7, 0xde),
+            tab_border: Color::rgb(0xa9, 0xb4, 0xbf),
             tab_close: Color::rgb(0x57, 0x60, 0x6a),
             tab_updated: Color::rgb(0x09, 0x69, 0xda),
             tab_error: Color::rgb(0xcf, 0x22, 0x2e),
             toolbar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            toolbar_border: Color::rgb(0xd0, 0xd7, 0xde),
+            toolbar_border: Color::rgb(0xa9, 0xb4, 0xbf),
             toolbar_text: Color::rgb(0x1f, 0x23, 0x28),
             toolbar_active_text: Color::rgb(0x09, 0x69, 0xda),
             toolbar_disabled: Color::rgb(0x8c, 0x95, 0x9f),
@@ -254,7 +254,7 @@ impl Theme {
             scrollbar_thumb: Color::rgba(0x6e, 0x77, 0x81, 0x77),
             scrollbar_thumb_hover: Color::rgba(0x57, 0x60, 0x6a, 0xbb),
             menu_bg: Color::rgb(0xff, 0xff, 0xff),
-            menu_border: Color::rgb(0xd0, 0xd7, 0xde),
+            menu_border: Color::rgb(0xa9, 0xb4, 0xbf),
             menu_text: Color::rgb(0x1f, 0x23, 0x28),
             menu_disabled: Color::rgb(0x8c, 0x95, 0x9f),
             menu_hover_bg: Color::rgb(0xea, 0xee, 0xf2),
@@ -262,11 +262,11 @@ impl Theme {
             sidebar_text: Color::rgb(0x1f, 0x23, 0x28),
             sidebar_dir: Color::rgb(0x57, 0x60, 0x6a),
             sidebar_selected_bg: Color::rgba(0x09, 0x69, 0xda, 0x26),
-            sidebar_border: Color::rgb(0xd0, 0xd7, 0xde),
-            splitter: Color::rgb(0xd0, 0xd7, 0xde),
+            sidebar_border: Color::rgb(0xa9, 0xb4, 0xbf),
+            splitter: Color::rgb(0xa9, 0xb4, 0xbf),
             search_bar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
             search_bar_text: Color::rgb(0x1f, 0x23, 0x28),
-            search_bar_border: Color::rgb(0xd0, 0xd7, 0xde),
+            search_bar_border: Color::rgb(0xa9, 0xb4, 0xbf),
             selection_bg: Color::rgba(0x54, 0xae, 0xff, 0x5a),
             search_highlight: Color::rgba(0xff, 0xd5, 0x00, 0x8c),
             search_highlight_current: Color::rgba(0xff, 0x96, 0x00, 0xd0),
@@ -336,12 +336,12 @@ impl Theme {
             tab_inactive_bg: Color::rgb(0x21, 0x26, 0x2d),
             tab_text: Color::rgb(0x8b, 0x94, 0x9e),
             tab_active_text: Color::rgb(0xe6, 0xed, 0xf3),
-            tab_border: Color::rgb(0x30, 0x36, 0x3d),
+            tab_border: Color::rgb(0x4b, 0x55, 0x63),
             tab_close: Color::rgb(0x8b, 0x94, 0x9e),
             tab_updated: Color::rgb(0x2f, 0x81, 0xf7),
             tab_error: Color::rgb(0xf8, 0x51, 0x49),
             toolbar_bg: Color::rgb(0x16, 0x1b, 0x22),
-            toolbar_border: Color::rgb(0x30, 0x36, 0x3d),
+            toolbar_border: Color::rgb(0x4b, 0x55, 0x63),
             toolbar_text: Color::rgb(0xe6, 0xed, 0xf3),
             toolbar_active_text: Color::rgb(0x44, 0x93, 0xf8),
             toolbar_disabled: Color::rgb(0x6e, 0x76, 0x81),
@@ -355,7 +355,7 @@ impl Theme {
             scrollbar_thumb: Color::rgba(0x8b, 0x94, 0x9e, 0x88),
             scrollbar_thumb_hover: Color::rgba(0x8b, 0x94, 0x9e, 0xcc),
             menu_bg: Color::rgb(0x16, 0x1b, 0x22),
-            menu_border: Color::rgb(0x30, 0x36, 0x3d),
+            menu_border: Color::rgb(0x4b, 0x55, 0x63),
             menu_text: Color::rgb(0xe6, 0xed, 0xf3),
             menu_disabled: Color::rgb(0x6e, 0x76, 0x81),
             menu_hover_bg: Color::rgb(0x21, 0x26, 0x2d),
@@ -363,11 +363,11 @@ impl Theme {
             sidebar_text: Color::rgb(0xe6, 0xed, 0xf3),
             sidebar_dir: Color::rgb(0x8b, 0x94, 0x9e),
             sidebar_selected_bg: Color::rgba(0x38, 0x8b, 0xfd, 0x3c),
-            sidebar_border: Color::rgb(0x30, 0x36, 0x3d),
-            splitter: Color::rgb(0x30, 0x36, 0x3d),
+            sidebar_border: Color::rgb(0x4b, 0x55, 0x63),
+            splitter: Color::rgb(0x4b, 0x55, 0x63),
             search_bar_bg: Color::rgb(0x16, 0x1b, 0x22),
             search_bar_text: Color::rgb(0xe6, 0xed, 0xf3),
-            search_bar_border: Color::rgb(0x30, 0x36, 0x3d),
+            search_bar_border: Color::rgb(0x4b, 0x55, 0x63),
             selection_bg: Color::rgba(0x38, 0x8b, 0xfd, 0x50),
             search_highlight: Color::rgba(0xbb, 0x80, 0x09, 0x8c),
             search_highlight_current: Color::rgba(0xf0, 0x88, 0x3e, 0xd0),
@@ -478,6 +478,33 @@ mod tests {
         }
         assert_ne!(Theme::light().toolbar_bg, Theme::dark().toolbar_bg);
         assert_ne!(Theme::light().menu_bg, Theme::dark().menu_bg);
+    }
+
+    #[test]
+    fn ui_borders_are_visible_against_their_surfaces() {
+        fn channel_distance(a: Color, b: Color) -> u32 {
+            let dr = (a.r as i32 - b.r as i32).unsigned_abs();
+            let dg = (a.g as i32 - b.g as i32).unsigned_abs();
+            let db = (a.b as i32 - b.b as i32).unsigned_abs();
+            dr.max(dg).max(db)
+        }
+        for theme in [Theme::light(), Theme::dark()] {
+            let pairs = [
+                ("toolbar", theme.toolbar_border, theme.toolbar_bg),
+                ("tab", theme.tab_border, theme.tab_bar_bg),
+                ("sidebar", theme.sidebar_border, theme.sidebar_bg),
+                ("search", theme.search_bar_border, theme.search_bar_bg),
+                ("menu", theme.menu_border, theme.menu_bg),
+                ("splitter", theme.splitter, theme.sidebar_bg),
+            ];
+            for (name, border, surface) in pairs {
+                let distance = channel_distance(border, surface);
+                assert!(
+                    distance >= 48,
+                    "{name} border is too close to its surface: {distance}"
+                );
+            }
+        }
     }
 
     #[test]

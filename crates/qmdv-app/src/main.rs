@@ -52,10 +52,10 @@ use qmdv_render::tabs::{draw_tab_bar_at, TabBarItem, TabBarLayout, TabBarStyle, 
 use qmdv_render::toolbar::{draw_toolbar, ToolbarAction, ToolbarLayout, ToolbarStyle};
 use qmdv_render::tooltip::{compute as compute_tooltip, draw_tooltip, TooltipStyle};
 use qmdv_render::{
-    estimate_block_height, estimate_document_height, fill_area, CodeFrame, DecodeScheduler,
-    DecodedImage, FontDatabase, Fonts, Frame, Highlights, ImageKey, ImageRequest, LayoutKey,
-    MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection, SharedImages, Theme,
-    TAB_WIDTH,
+    draw_chapter_badge, estimate_block_height, estimate_document_height, fill_area,
+    ChapterBadgeStyle, CodeFrame, DecodeScheduler, DecodedImage, FontDatabase, Fonts, Frame,
+    Highlights, ImageKey, ImageRequest, LayoutKey, MathRequest, MediaContext, MermaidRequest, Rect,
+    Renderer, Selection, SharedImages, Theme, TAB_WIDTH,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -145,6 +145,10 @@ const AUTOSCROLL_GAIN: f32 = 6.0;
 const AUTOSCROLL_MAX_SPEED: f32 = 1500.0;
 /// Autoscroll timer period (~60 fps, browser style).
 const AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
+/// Length of the eased wheel / keyboard scroll motion.
+const SCROLL_MOTION_DURATION: Duration = Duration::from_millis(165);
+/// Redraw cadence while a scroll motion is running (~60 fps).
+const SCROLL_MOTION_TICK: Duration = Duration::from_millis(16);
 /// Coalesce rapid settings edits (font/weight/scroll buttons, typing) into one
 /// write.
 const SETTINGS_SAVE_DEBOUNCE_MS: u64 = 200;
@@ -177,6 +181,19 @@ struct Autoscroll {
     middle_held: bool,
     /// The pointer moved outside the dead zone since the press.
     moved: bool,
+}
+
+/// An in-flight smooth scroll animation.
+#[derive(Debug, Clone, Copy)]
+struct ScrollMotion {
+    /// Scroll offset when the motion started.
+    from: f32,
+    /// Target offset (already clamped to the scroll range).
+    to: f32,
+    /// Time the motion started.
+    started: Instant,
+    /// Last time the position was advanced (16ms frame throttle).
+    last_tick: Instant,
 }
 
 /// Whether releasing the middle button should end the autoscroll session.
@@ -242,6 +259,28 @@ fn sanitized_scale(scale: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Scroll offset `elapsed` into an ease-out cubic motion from `from` to `to`.
+///
+/// The curve is `1 - (1 - t)^3` with `t` clamped to `0..=1`, which starts
+/// quickly and settles softly. Endpoints are exact, so a finished motion snaps
+/// to `to` without a residual fraction.
+fn eased_scroll(from: f32, to: f32, elapsed: Duration, duration: Duration) -> f32 {
+    if !from.is_finite() || !to.is_finite() {
+        return to;
+    }
+    let total = duration.as_secs_f32();
+    if !total.is_finite() || total <= 0.0 {
+        return to;
+    }
+    let t = (elapsed.as_secs_f32() / total).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return to;
+    }
+    let inv = 1.0 - t;
+    let eased = 1.0 - inv * inv * inv;
+    from + (to - from) * eased
 }
 
 /// Rescale every tab's scroll offset by `ratio` (DPI changes).
@@ -1910,6 +1949,15 @@ enum OutlineTarget {
     Chunk(usize),
 }
 
+/// The outline heading at the current reading position, if any.
+#[derive(Debug, Default)]
+struct ActiveOutline {
+    /// Index into `Document::outline()` or `ChunkedMarkdown::headings()`.
+    index: Option<usize>,
+    /// Heading text for the floating chapter pill.
+    text: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoverKey {
     Toolbar(ToolbarAction),
@@ -1963,6 +2011,8 @@ struct WindowState {
     scroll_lines: f32,
     /// Middle-click autoscroll speed multiplier.
     autoscroll_speed: f32,
+    /// Animate wheel / keyboard scrolling with an ease-out motion.
+    smooth_scroll: bool,
     zoom: f32,
     toolbar_style: ToolbarStyle,
     tab_style: TabBarStyle,
@@ -2020,6 +2070,9 @@ struct WindowState {
 
     // Middle-click autoscroll.
     autoscroll: Option<Autoscroll>,
+
+    // Smooth wheel / keyboard scrolling.
+    scroll_motion: Option<ScrollMotion>,
 
     // Right-click context menu.
     /// The menu and the tab its actions apply to.
@@ -2118,6 +2171,7 @@ impl WindowState {
             font_weight: settings.font_weight,
             scroll_lines: settings.scroll_lines,
             autoscroll_speed: settings.autoscroll_speed,
+            smooth_scroll: settings.smooth_scroll,
             zoom: 1.0,
             toolbar_style: ToolbarStyle::from_theme(&theme),
             tab_style: TabBarStyle::from_theme(&theme),
@@ -2154,6 +2208,7 @@ impl WindowState {
             scrollbar_visible_until: Instant::now(),
             scrollbar_drawn: false,
             autoscroll: None,
+            scroll_motion: None,
             context_menu: None,
             settings_open: false,
             settings_scroll: 0.0,
@@ -2627,6 +2682,48 @@ impl WindowState {
     }
 
     fn scroll_by(&mut self, dy: f32) {
+        if !dy.is_finite() {
+            return;
+        }
+        let max = self.max_scroll();
+        if self.smooth_scroll {
+            let current = self.active_scroll_y();
+            // Chain wheel/key steps onto the in-flight target so a burst of
+            // wheel notches keeps its speed instead of restarting from the
+            // already-eased position.
+            let base = self
+                .scroll_motion
+                .as_ref()
+                .map(|motion| motion.to)
+                // A wheel reversal must respond from the current position, not
+                // keep travelling toward the old target.
+                .filter(|to| (*to - current) * dy >= 0.0)
+                .unwrap_or(current);
+            let to = (base + dy).clamp(0.0, max);
+            if (to - current).abs() < 0.01 {
+                // Already at the target (for example at an edge): stop instead
+                // of animating a motion that cannot move the view.
+                self.scroll_motion = None;
+                self.mark_scrolled();
+                return;
+            }
+            let now = Instant::now();
+            self.scroll_motion = Some(ScrollMotion {
+                from: current,
+                to,
+                started: now,
+                last_tick: now,
+            });
+            self.mark_scrolled();
+            self.request_redraw();
+            return;
+        }
+        self.scroll_by_instant(dy);
+    }
+
+    /// Immediate scroll step with no smooth motion (the old `scroll_by`
+    /// behaviour and edge auto-scroll).
+    fn scroll_by_instant(&mut self, dy: f32) {
         let max = self.max_scroll();
         let mut new_scroll = None;
         if let Some(tab) = self.tabs.active_mut() {
@@ -2634,11 +2731,16 @@ impl WindowState {
             new_scroll = Some(tab.scroll_y);
         }
         if let Some(scroll) = new_scroll {
-            // A drag selection must keep following the pointer while the
-            // document scrolls under it (wheel / keyboard / edge auto-scroll).
             self.extend_focus_for_scroll(scroll);
         }
         self.mark_scrolled();
+    }
+
+    /// High-resolution trackpad deltas already carry OS inertia; animating
+    /// them again feels laggy, so apply them immediately.
+    fn scroll_by_trackpad(&mut self, dy: f32) {
+        self.scroll_motion = None;
+        self.scroll_by_instant(dy);
     }
 
     /// Jump the body to an absolute scroll offset (scrollbar clicks/drags).
@@ -2646,6 +2748,9 @@ impl WindowState {
         if !scroll.is_finite() {
             return;
         }
+        // A scrollbar drag/click is a direct manipulation: it must win over an
+        // in-flight eased motion.
+        self.scroll_motion = None;
         let max = self.max_scroll();
         let mut new_scroll = None;
         if let Some(tab) = self.tabs.active_mut() {
@@ -2656,6 +2761,46 @@ impl WindowState {
             self.extend_focus_for_scroll(scroll);
         }
         self.mark_scrolled();
+    }
+
+    /// Advance the active tab's smooth scroll motion.
+    ///
+    /// Returns the next timer deadline while the motion is still running, or
+    /// `None` once it settles. A redraw is requested only when the offset
+    /// actually changes, so a motion pinned at an edge does not spin.
+    fn advance_scroll_motion(&mut self, now: Instant) -> Option<Instant> {
+        let mut motion = self.scroll_motion?;
+        let max = self.max_scroll();
+        let to = motion.to.clamp(0.0, max);
+        let elapsed = now.saturating_duration_since(motion.started);
+        let finished = elapsed >= SCROLL_MOTION_DURATION;
+        // `about_to_wait` runs after every event (including redraws); without
+        // this gate the 165ms motion would redraw in a tight loop instead of
+        // once per 16ms frame.
+        if !finished && now < motion.last_tick + SCROLL_MOTION_TICK {
+            return Some(motion.last_tick + SCROLL_MOTION_TICK);
+        }
+        motion.last_tick = now;
+        let value = eased_scroll(motion.from, to, elapsed, SCROLL_MOTION_DURATION);
+        let target = if finished { to } else { value.clamp(0.0, max) };
+        let current = self.active_scroll_y();
+        if (target - current).abs() > 0.0001 {
+            if let Some(tab) = self.tabs.active_mut() {
+                tab.scroll_y = target;
+            }
+            self.extend_focus_for_scroll(target);
+            self.mark_scrolled();
+            self.request_redraw();
+        }
+        if finished {
+            if let Some(tab) = self.tabs.active_mut() {
+                tab.scroll_y = to;
+            }
+            self.scroll_motion = None;
+            return None;
+        }
+        self.scroll_motion = Some(motion);
+        Some(now + SCROLL_MOTION_TICK)
     }
 
     /// Keep an active drag selection anchored to the pointer after scrolling.
@@ -2697,7 +2842,10 @@ impl WindowState {
             return None;
         };
         let before = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
-        self.scroll_by(dy);
+        // Edge auto-scroll is a continuous drag gesture: keep it instant and
+        // stop any eased wheel motion so the two cannot fight.
+        self.scroll_motion = None;
+        self.scroll_by_instant(dy);
         let after = self.tabs.active().map(|tab| tab.scroll_y).unwrap_or(0.0);
         if (after - before).abs() < 0.01 {
             self.selection_autoscroll_last = None;
@@ -2725,6 +2873,9 @@ impl WindowState {
         }
         self.clear_selection();
         self.selecting = false;
+        // A middle-click starts a new scroll session; drop any eased wheel
+        // motion so the two do not fight.
+        self.scroll_motion = None;
         let now = Instant::now();
         self.autoscroll = Some(Autoscroll {
             anchor: (x, y),
@@ -2792,6 +2943,8 @@ impl WindowState {
         if !scroll.is_finite() {
             return;
         }
+        // Autoscroll / edge scrolling drives the offset directly.
+        self.scroll_motion = None;
         self.clear_selection();
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = scroll;
@@ -2874,83 +3027,108 @@ impl WindowState {
         self.clamp_tree_scroll();
     }
 
-    /// Outline rows for the active tab (empty for code/error tabs).
+    /// Outline heading at the current reading position.
     ///
-    /// The row of the heading that contains the current reading position is
-    /// marked `active`, so the table of contents doubles as a position
-    /// indicator while scrolling.
-    fn outline_rows(&mut self) -> Vec<OutlineRow> {
+    /// Shared by the outline sidebar (active row) and the floating chapter
+    /// pill, so both always agree on the current chapter.
+    fn active_outline(&mut self) -> ActiveOutline {
         let Some(id) = self.tabs.active_id() else {
-            return Vec::new();
+            return ActiveOutline::default();
         };
         let width = self.content_size().0;
         let theme = self.theme;
-        let (chunked, hash) = match self.tabs.tab(id) {
-            Some(tab) if tab.kind == TabKind::Markdown => (tab.chunked.clone(), tab.content_hash),
-            _ => return Vec::new(),
+        let (chunked, hash, scroll_y) = match self.tabs.tab(id) {
+            Some(tab) if tab.kind == TabKind::Markdown => {
+                (tab.chunked.clone(), tab.content_hash, tab.scroll_y)
+            }
+            _ => return ActiveOutline::default(),
         };
-        let target =
-            self.tabs.tab(id).map(|tab| tab.scroll_y).unwrap_or(0.0) + SCROLL_MARGIN * self.scale;
+        let target = scroll_y + SCROLL_MARGIN * self.scale;
 
         if let Some(chunked) = chunked {
             if chunked.headings().is_empty() {
-                return Vec::new();
+                return ActiveOutline::default();
             }
             let view = self.chunk_views.entry(id).or_default();
             view.ensure(&chunked, hash, width, &theme);
-            // Compute the section offsets once; the previous implementation
-            // summed the height array per heading (O(headings × sections)).
+            // Compute the section offsets once (O(headings), not O(headings ×
+            // sections) as the previous per-row summation was).
             let tops = view.cumulative_tops();
+            // Only headings in or before the visible section can be active.
+            // Walking backwards means the usual case inspects one or two
+            // headings instead of O(headings × blocks in every cached section).
+            let section = view.section_at_y(target);
+            let end = chunked
+                .headings()
+                .partition_point(|heading| heading.section <= section);
             let mut active = None;
-            let mut rows = Vec::with_capacity(chunked.headings().len());
-            for (index, heading) in chunked.headings().iter().enumerate() {
+            for index in (0..end).rev() {
                 let top = view
                     .heading_top_in(&chunked, index, width, &theme, &tops)
                     .unwrap_or(0.0);
                 if top <= target {
                     active = Some(index);
-                }
-                rows.push(OutlineRow {
-                    text: heading.text.clone(),
-                    depth: heading.level.saturating_sub(1),
-                    active: false,
-                });
-            }
-            if let Some(active) = active {
-                if let Some(row) = rows.get_mut(active) {
-                    row.active = true;
+                    break;
                 }
             }
-            return rows;
+            let text = active.map(|index| chunked.headings()[index].text.clone());
+            return ActiveOutline {
+                index: active,
+                text,
+            };
         }
 
         let Some(tab) = self.tabs.tab(id) else {
+            return ActiveOutline::default();
+        };
+        if tab.document.outline().is_empty() {
+            return ActiveOutline::default();
+        }
+        let Some(renderer) = self.renderers.get_mut(&id) else {
+            return ActiveOutline::default();
+        };
+        let active = renderer.outline_index_at(&tab.document, width, &theme, target);
+        let text = active.map(|index| tab.document.outline()[index].text.clone());
+        ActiveOutline {
+            index: active,
+            text,
+        }
+    }
+
+    /// Outline rows for the active tab (empty for code/error tabs).
+    ///
+    /// `active` is the already-computed index from [`WindowState::active_outline`],
+    /// so the badge and the sidebar share one scan per frame.
+    fn outline_rows(&self, active: Option<usize>) -> Vec<OutlineRow> {
+        let Some(id) = self.tabs.active_id() else {
             return Vec::new();
         };
-        let outline = tab.document.outline();
-        if outline.is_empty() {
+        let Some(tab) = self.tabs.tab(id) else {
+            return Vec::new();
+        };
+        if tab.kind != TabKind::Markdown {
             return Vec::new();
         }
-        let offsets = match self.renderers.get_mut(&id) {
-            Some(renderer) => renderer.block_offsets(&tab.document, width, &self.theme),
-            None => Vec::new(),
-        };
-        let mut active_block = None;
-        for item in outline {
-            match offsets.get(item.block) {
-                Some(top) if *top <= target => active_block = Some(item.block),
-                // Offsets are increasing with the outline: nothing after the
-                // viewport can be active.
-                Some(_) => break,
-                None => {}
-            }
+        if let Some(chunked) = tab.chunked.clone() {
+            return chunked
+                .headings()
+                .iter()
+                .enumerate()
+                .map(|(index, heading)| OutlineRow {
+                    text: heading.text.clone(),
+                    depth: heading.level.saturating_sub(1),
+                    active: active == Some(index),
+                })
+                .collect();
         }
-        outline
+        tab.document
+            .outline()
             .iter()
-            .map(|item| OutlineRow {
+            .enumerate()
+            .map(|(index, item)| OutlineRow {
                 text: item.text.clone(),
                 depth: item.level.saturating_sub(1),
-                active: Some(item.block) == active_block,
+                active: active == Some(index),
             })
             .collect()
     }
@@ -3009,6 +3187,7 @@ impl WindowState {
         let Some(top) = view.prepare_heading(&chunked, index, width, &theme) else {
             return;
         };
+        self.scroll_motion = None;
         self.clear_selection();
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = (top - SCROLL_MARGIN * self.scale).max(0.0);
@@ -3030,6 +3209,7 @@ impl WindowState {
         };
         let top = renderer.block_top(&tab.document, index, width, &self.theme);
         if let Some(top) = top {
+            self.scroll_motion = None;
             self.clear_selection();
             if let Some(tab) = self.tabs.active_mut() {
                 tab.scroll_y = (top - SCROLL_MARGIN * self.scale).max(0.0);
@@ -3214,6 +3394,7 @@ impl WindowState {
         // Autoscroll belongs to the previous tab's content; activating any tab
         // (including the Welcome tab) dismisses the recent-access overlay.
         self.autoscroll = None;
+        self.scroll_motion = None;
         self.show_recent = false;
         self.clear_selection();
         self.sync_tree_selection();
@@ -3339,6 +3520,8 @@ impl WindowState {
         self.clear_selection();
         self.splitter_drag = false;
         self.scrollbar_drag = None;
+        // The motion's from/to are in the old physical scale.
+        self.scroll_motion = None;
         // Rebuild the theme / UI styles for the new physical metrics and drop
         // every height cache (fonts, margins and scroll sizes all changed).
         self.apply_theme();
@@ -3357,6 +3540,11 @@ impl WindowState {
     fn set_settings(&mut self, settings: &Settings, appearance: bool) {
         self.scroll_lines = settings.scroll_lines;
         self.autoscroll_speed = settings.autoscroll_speed;
+        self.smooth_scroll = settings.smooth_scroll;
+        if !self.smooth_scroll {
+            // Turning the animation off must not leave a motion running.
+            self.scroll_motion = None;
+        }
         let dark = resolve_theme_dark(settings.theme, &settings.custom_theme, self.os_dark);
         let changed = appearance
             || self.theme_mode != settings.theme
@@ -3421,6 +3609,8 @@ impl WindowState {
         let viewport_after = self.content_size().1;
         let after = self.total_height_current();
         let target = zoom_anchor(scroll, viewport_before, before, viewport_after, after);
+        // The anchor jump replaces any in-flight eased motion.
+        self.scroll_motion = None;
         if let Some(tab) = self.tabs.active_mut() {
             tab.scroll_y = target;
         }
@@ -3560,6 +3750,8 @@ impl WindowState {
         let Some(tab_id) = self.tabs.active_id() else {
             return;
         };
+        // Search navigation jumps directly; cancel any eased wheel motion.
+        self.scroll_motion = None;
         if let Some(chunked) = self.tabs.tab(tab_id).and_then(|tab| tab.chunked.clone()) {
             let Some(section_index) = chunked.section_at_byte(range.start) else {
                 return;
@@ -4004,14 +4196,36 @@ impl WindowState {
         self.clamp_scroll();
         self.clamp_tree_scroll();
 
-        // Compute the outline (with the current-chapter highlight) before any
-        // other document borrow is taken; it needs mutable access to the
-        // renderer to know the heading offsets.
+        // The outline scan is shared by the sidebar highlight and the floating
+        // chapter pill, and runs at most once per frame.
         let sidebar_mode = self.sidebar_mode;
-        let outline_rows = if sidebar_mode == SidebarMode::Outline {
-            self.outline_rows()
+        let active = self.tabs.active_id();
+        let scroll_y = active
+            .and_then(|id| self.tabs.tab(id))
+            .map(|tab| tab.scroll_y)
+            .unwrap_or(0.0);
+        let sidebar_outline = self.sidebar_open && sidebar_mode == SidebarMode::Outline;
+        // Floating current-chapter pill (desktop parity with Android). Hidden
+        // at the top of the document where the heading is already visible, and
+        // under overlays that cover the body.
+        let want_badge = settings.chapter_badge
+            && !self.show_recent
+            && !self.settings_open
+            && scroll_y > 24.0 * self.scale;
+        let active_outline = if sidebar_outline || want_badge {
+            Some(self.active_outline())
+        } else {
+            None
+        };
+        let outline_rows = if sidebar_outline {
+            self.outline_rows(active_outline.as_ref().and_then(|outline| outline.index))
         } else {
             Vec::new()
+        };
+        let chapter = if want_badge {
+            active_outline.and_then(|outline| outline.text)
+        } else {
+            None
         };
 
         let content_rect = self.content_rect();
@@ -4034,11 +4248,6 @@ impl WindowState {
                 self.scrollbar_width(),
             )
         };
-        let active = self.tabs.active_id();
-        let scroll_y = active
-            .and_then(|id| self.tabs.tab(id))
-            .map(|tab| tab.scroll_y)
-            .unwrap_or(0.0);
         let items = self.tab_items();
         let layout = TabBarLayout::compute_with_inset(
             &items,
@@ -4289,9 +4498,26 @@ impl WindowState {
             } else {
                 canvas.fill(self.theme.background);
             }
+            if let Some(text) = chapter.as_deref() {
+                draw_chapter_badge(
+                    fonts,
+                    canvas,
+                    content_rect,
+                    text,
+                    &self.theme,
+                    ChapterBadgeStyle::from_theme(&self.theme),
+                );
+            }
             if scroll_correction.abs() > 0.01 {
                 if let Some(tab) = active.and_then(|id| self.tabs.tab_mut(id)) {
                     tab.scroll_y = (tab.scroll_y + scroll_correction).max(0.0);
+                }
+                // The correction changes the coordinate space of the floating
+                // chapter layout; keep any in-flight motion aligned with it so
+                // the next tick cannot snap back to the pre-correction Y.
+                if let Some(motion) = self.scroll_motion.as_mut() {
+                    motion.from = (motion.from + scroll_correction).max(0.0);
+                    motion.to = (motion.to + scroll_correction).max(0.0);
                 }
                 need_redraw = true;
             }
@@ -4947,6 +5173,20 @@ impl App {
             SettingsAction::SetStartupMode(mode) => {
                 if self.settings.startup_mode != mode {
                     self.settings.startup_mode = mode;
+                    self.commit_settings(false);
+                }
+            }
+            SettingsAction::SetChapterBadge(enabled) => {
+                if self.settings.chapter_badge != enabled {
+                    self.settings.chapter_badge = enabled;
+                    self.commit_settings(false);
+                }
+            }
+            SettingsAction::SetSmoothScroll(enabled) => {
+                if self.settings.smooth_scroll != enabled {
+                    self.settings.smooth_scroll = enabled;
+                    // `apply_settings` -> `set_settings` stops any in-flight
+                    // motion when the animation is turned off.
                     self.commit_settings(false);
                 }
             }
@@ -7254,6 +7494,7 @@ impl App {
                 // tab. Only the *active* tab's view is reset: a background tab
                 // reload must not disturb what the user is reading.
                 if active_changed {
+                    state.scroll_motion = None;
                     state.clear_selection();
                     state.search.invalidate();
                     if state.search.open {
@@ -7942,6 +8183,8 @@ impl ApplicationHandler<UserEvent> for App {
                     } else if code_horizontal {
                         // Shift+wheel scrolls long unwrapped code lines.
                         state.scroll_code_horizontal(dy * 2.0);
+                    } else if matches!(delta, MouseScrollDelta::PixelDelta(_)) {
+                        state.scroll_by_trackpad(dy);
                     } else {
                         state.scroll_by(dy);
                     }
@@ -8066,6 +8309,9 @@ impl ApplicationHandler<UserEvent> for App {
         // Hide overlay scrollbars when their linger timer expires.
         for state in self.windows.values_mut() {
             if let Some(deadline) = state.autoscroll_tick(now) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+            if let Some(deadline) = state.advance_scroll_motion(now) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
             if let Some(deadline) = state.scrollbar_tick() {
@@ -8752,6 +8998,36 @@ mod tests {
             physical_key_name(PhysicalKey::Code(KeyCode::Comma)),
             Some(",".to_owned())
         );
+    }
+
+    #[test]
+    fn eased_scroll_hits_endpoints_and_is_monotonic() {
+        let duration = SCROLL_MOTION_DURATION;
+        assert!((eased_scroll(10.0, 30.0, Duration::ZERO, duration) - 10.0).abs() < 1e-4);
+        assert!((eased_scroll(10.0, 30.0, duration, duration) - 30.0).abs() < 1e-4);
+        // Elapsed time past the duration stays clipped to the target.
+        assert!((eased_scroll(10.0, 30.0, duration * 2, duration) - 30.0).abs() < 1e-4);
+
+        let mut last = f32::NEG_INFINITY;
+        for step in 0..=20u32 {
+            let elapsed = duration * step / 20;
+            let value = eased_scroll(-5.0, 55.0, elapsed, duration);
+            assert!((-5.0..=55.0).contains(&value), "step {step}: {value}");
+            assert!(value >= last - 1e-4, "not monotonic at step {step}");
+            last = value;
+        }
+
+        // Ease-out cubic: most of the distance is covered early.
+        let mid = eased_scroll(0.0, 100.0, duration / 2, duration);
+        assert!(mid > 50.0, "midpoint {mid} should be past half");
+
+        // Degenerate inputs snap to the target.
+        assert_eq!(
+            eased_scroll(0.0, 100.0, Duration::ZERO, Duration::ZERO),
+            100.0
+        );
+        assert_eq!(eased_scroll(f32::NAN, 5.0, Duration::ZERO, duration), 5.0);
+        assert!(eased_scroll(5.0, f32::NAN, Duration::ZERO, duration).is_nan());
     }
 
     #[test]

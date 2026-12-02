@@ -131,6 +131,12 @@ pub struct Settings {
     pub autoscroll_speed: f32,
     pub font_size: f32,
     pub font_weight: u16,
+    /// Show the current chapter as a floating pill at the top of the document
+    /// while the reader has scrolled past it (desktop parity with Android).
+    pub chapter_badge: bool,
+    /// Animate wheel / keyboard scrolling with a short ease-out motion instead
+    /// of jumping straight to the new offset.
+    pub smooth_scroll: bool,
     /// Command id -> key spec (`"Ctrl+Shift+K"`, `"F3"`, ...).
     ///
     /// An empty string means "unbound": the panel uses this when a key is
@@ -148,6 +154,8 @@ impl Default for Settings {
             autoscroll_speed: AUTOSCROLL_SPEED_DEFAULT,
             font_size: FONT_SIZE_DEFAULT,
             font_weight: FONT_WEIGHT_DEFAULT,
+            chapter_badge: true,
+            smooth_scroll: true,
             shortcuts: default_shortcuts(),
         }
     }
@@ -854,6 +862,7 @@ mod tests {
         assert_eq!(settings.font_size, 16.0);
         assert_eq!(settings.font_weight, 400);
         assert_eq!(settings.custom_theme.base, BaseTheme::Dark);
+        assert!(settings.smooth_scroll);
         assert_eq!(settings.shortcuts.len(), COMMANDS.len());
         assert_eq!(settings.shortcuts["open_file"], "Ctrl+O");
         assert_eq!(settings.shortcuts["settings"], "Ctrl+,");
@@ -884,6 +893,48 @@ mod tests {
         std::fs::write(&legacy, br#"{"font_size": 18.0}"#).unwrap();
         let loaded = Settings::try_load(&legacy).expect("load");
         assert_eq!(loaded.startup_mode, StartupMode::Recent);
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn chapter_badge_defaults_on_and_legacy_json_keeps_it() {
+        assert!(Settings::default().chapter_badge);
+        let path = temp_path("chapter-badge");
+        let settings = Settings {
+            chapter_badge: false,
+            ..Settings::default()
+        };
+        settings.save(&path).expect("save");
+        let (loaded, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        assert!(!loaded.chapter_badge);
+        let _ = std::fs::remove_file(&path);
+
+        let legacy = temp_path("chapter-badge-legacy");
+        std::fs::write(&legacy, br#"{"font_size": 18.0}"#).unwrap();
+        let loaded = Settings::try_load(&legacy).expect("load");
+        assert!(loaded.chapter_badge, "legacy JSON must keep the ON default");
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn smooth_scroll_defaults_on_and_legacy_json_keeps_it() {
+        assert!(Settings::default().smooth_scroll);
+        let path = temp_path("smooth-scroll");
+        let settings = Settings {
+            smooth_scroll: false,
+            ..Settings::default()
+        };
+        settings.save(&path).expect("save");
+        let (loaded, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        assert!(!loaded.smooth_scroll);
+        let _ = std::fs::remove_file(&path);
+
+        let legacy = temp_path("smooth-scroll-legacy");
+        std::fs::write(&legacy, br#"{"font_size": 18.0}"#).unwrap();
+        let loaded = Settings::try_load(&legacy).expect("load");
+        assert!(loaded.smooth_scroll, "legacy JSON must keep the ON default");
         let _ = std::fs::remove_file(&legacy);
     }
 

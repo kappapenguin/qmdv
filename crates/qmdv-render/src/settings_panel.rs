@@ -25,6 +25,10 @@ pub enum SettingsAction {
     None,
     SetTheme(ThemeMode),
     SetStartupMode(StartupMode),
+    /// Show/hide the floating current-chapter pill.
+    SetChapterBadge(bool),
+    /// Animate wheel / keyboard scrolling instead of jumping.
+    SetSmoothScroll(bool),
     /// Wheel scroll amount (negative = fewer lines).
     ScrollDelta(f32),
     FontSizeDelta(f32),
@@ -252,6 +256,54 @@ impl SettingsPanel {
                     style.button_height,
                 ),
                 action: SettingsAction::SetStartupMode(mode),
+            });
+        }
+        cursor += style.button_height + style.section_gap;
+
+        // --- Chapter badge ------------------------------------------------
+        texts.push(PanelText {
+            rect: Rect::new(inner_x, cursor, inner_w, style.row_height * 0.72),
+            text: "現在の章を上部に表示".to_owned(),
+            role: TextRole::Primary,
+            align: TextAlign::Left,
+            command: None,
+        });
+        cursor += style.row_height * 0.72;
+        let badge_gap = 6.0 * style.scale;
+        let badge_button_w = ((inner_w - badge_gap) / 2.0).max(1.0);
+        for (index, enabled) in [true, false].into_iter().enumerate() {
+            items.push(PanelItem {
+                rect: Rect::new(
+                    inner_x + index as f32 * (badge_button_w + badge_gap),
+                    cursor,
+                    badge_button_w,
+                    style.button_height,
+                ),
+                action: SettingsAction::SetChapterBadge(enabled),
+            });
+        }
+        cursor += style.button_height + style.section_gap;
+
+        // --- Scroll motion ------------------------------------------------
+        texts.push(PanelText {
+            rect: Rect::new(inner_x, cursor, inner_w, style.row_height * 0.72),
+            text: "スクロールモーション".to_owned(),
+            role: TextRole::Primary,
+            align: TextAlign::Left,
+            command: None,
+        });
+        cursor += style.row_height * 0.72;
+        let motion_gap = 6.0 * style.scale;
+        let motion_button_w = ((inner_w - motion_gap) / 2.0).max(1.0);
+        for (index, enabled) in [true, false].into_iter().enumerate() {
+            items.push(PanelItem {
+                rect: Rect::new(
+                    inner_x + index as f32 * (motion_button_w + motion_gap),
+                    cursor,
+                    motion_button_w,
+                    style.button_height,
+                ),
+                action: SettingsAction::SetSmoothScroll(enabled),
             });
         }
         cursor += style.button_height + style.section_gap;
@@ -635,6 +687,20 @@ pub fn draw_settings_panel(
                     Some(theme.toolbar_bg)
                 }
             }
+            SettingsAction::SetChapterBadge(enabled) => {
+                if *enabled == settings.chapter_badge {
+                    Some(theme.toolbar_active_bg)
+                } else {
+                    Some(theme.toolbar_bg)
+                }
+            }
+            SettingsAction::SetSmoothScroll(enabled) => {
+                if *enabled == settings.smooth_scroll {
+                    Some(theme.toolbar_active_bg)
+                } else {
+                    Some(theme.toolbar_bg)
+                }
+            }
             SettingsAction::ScrollDelta(_)
             | SettingsAction::FontSizeDelta(_)
             | SettingsAction::WeightDelta(_)
@@ -685,6 +751,22 @@ pub fn draw_settings_panel(
             SettingsAction::SetStartupMode(mode) => (
                 startup_mode_label(*mode).to_owned(),
                 if *mode == settings.startup_mode {
+                    theme.toolbar_active_text
+                } else {
+                    theme.menu_text
+                },
+            ),
+            SettingsAction::SetChapterBadge(enabled) => (
+                if *enabled { "ON" } else { "OFF" }.to_owned(),
+                if *enabled == settings.chapter_badge {
+                    theme.toolbar_active_text
+                } else {
+                    theme.menu_text
+                },
+            ),
+            SettingsAction::SetSmoothScroll(enabled) => (
+                if *enabled { "ON" } else { "OFF" }.to_owned(),
+                if *enabled == settings.smooth_scroll {
                     theme.toolbar_active_text
                 } else {
                     theme.menu_text
@@ -887,6 +969,33 @@ mod tests {
             .find(|item| &item.action == action)
             .map(|item| item.rect)
             .expect("action item")
+    }
+
+    #[test]
+    fn chapter_badge_toggle_is_present_for_both_states() {
+        let panel = panel(0.0);
+        let on = item_action(&panel, &SettingsAction::SetChapterBadge(true));
+        let off = item_action(&panel, &SettingsAction::SetChapterBadge(false));
+        assert!(on.width > 0.0 && off.width > 0.0);
+        assert!((on.y - off.y).abs() < 0.01, "buttons share a row");
+        assert!(on.x < off.x, "ON is the left button");
+    }
+
+    #[test]
+    fn smooth_scroll_toggle_is_present_for_both_states() {
+        let panel = panel(0.0);
+        let on = item_action(&panel, &SettingsAction::SetSmoothScroll(true));
+        let off = item_action(&panel, &SettingsAction::SetSmoothScroll(false));
+        assert!(on.width > 0.0 && off.width > 0.0);
+        assert!((on.y - off.y).abs() < 0.01, "buttons share a row");
+        assert!(on.x < off.x, "ON is the left button");
+        // The label sits on the row above the buttons.
+        let label = panel
+            .texts
+            .iter()
+            .find(|row| row.text == "スクロールモーション")
+            .expect("scroll motion label");
+        assert!(label.rect.y < on.y);
     }
 
     #[test]
