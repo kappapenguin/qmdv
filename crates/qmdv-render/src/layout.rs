@@ -3340,6 +3340,7 @@ fn text_units(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
 
     fn fonts() -> Option<Fonts> {
         let mut fonts = Fonts::new();
@@ -3539,7 +3540,7 @@ mod tests {
 
         // The target is hit-testable through the renderer snapshot.
         let mut renderer = crate::Renderer::new();
-        let mut pixmap = tiny_skia::Pixmap::new(600, 200).expect("pixmap");
+        let mut canvas = Canvas::new(600, 200);
         renderer.render(
             &mut fonts,
             crate::Frame {
@@ -3547,7 +3548,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 600.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -3740,7 +3741,7 @@ mod tests {
             "> ```rust\n> fn aaa() {}\n> ```\n>\n> ```rust\n> fn bbb() {}\n> ```\n",
         );
         let mut renderer = crate::Renderer::new();
-        let mut pixmap = tiny_skia::Pixmap::new(600, 400).expect("pixmap");
+        let mut canvas = Canvas::new(600, 400);
         // Two frames so the second one is served entirely from the cache.
         for frame in 0..2 {
             renderer.render(
@@ -3750,7 +3751,7 @@ mod tests {
                     scroll_y: 0.0,
                     width: 600.0,
                     height: 400.0,
-                    pixmap: &mut pixmap,
+                    canvas: &mut canvas.as_mut(),
                     theme: &theme,
                 },
             );
@@ -4417,7 +4418,7 @@ mod tests {
         let doc = Document::parse("![red](pic.png)\n");
         let mut renderer = crate::Renderer::new();
         renderer.set_media(Some(media));
-        let mut pixmap = tiny_skia::Pixmap::new(400, 300).expect("pixmap");
+        let mut canvas = Canvas::new(400, 300);
         renderer.render(
             &mut fonts,
             crate::Frame {
@@ -4425,7 +4426,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 400.0,
                 height: 300.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -4450,7 +4451,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 400.0,
                 height: 300.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );

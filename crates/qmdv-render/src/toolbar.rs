@@ -4,7 +4,7 @@
 //! buttons. Geometry is computed without fonts so it can be unit-tested
 //! headlessly; [`draw_toolbar`] rasterizes the embedded SVG icons.
 
-use tiny_skia::Pixmap;
+use crate::canvas::CanvasMut;
 
 use crate::draw::{fill_rect, Clip};
 use crate::icons::{draw_icon, Icon};
@@ -191,21 +191,21 @@ impl ToolbarLayout {
     }
 }
 
-/// Draw the toolbar into the top `style.height` pixels of `pixmap`.
+/// Draw the toolbar into the top `style.height` pixels of `canvas`.
 pub fn draw_toolbar(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     layout: &ToolbarLayout,
     hover: Option<ToolbarAction>,
     theme: &Theme,
 ) {
     let style = layout.style;
-    let width = layout.width.min(pixmap.width() as f32).max(0.0);
-    let height = style.height.min(pixmap.height() as f32).max(0.0);
+    let width = layout.width.min(canvas.width() as f32).max(0.0);
+    let height = style.height.min(canvas.height() as f32).max(0.0);
     if width <= 0.0 || height <= 0.0 {
         return;
     }
-    let strip = Clip::from_rect(Rect::new(0.0, 0.0, width, height), pixmap);
-    fill_rect(pixmap, 0.0, 0.0, width, height, theme.toolbar_bg, &strip);
+    let strip = Clip::from_rect(Rect::new(0.0, 0.0, width, height), canvas);
+    fill_rect(canvas, 0.0, 0.0, width, height, theme.toolbar_bg, &strip);
 
     for item in &layout.items {
         let r = item.rect;
@@ -214,9 +214,9 @@ pub fn draw_toolbar(
         }
         let hovered = hover == Some(item.action);
         if hovered {
-            let clip = Clip::from_rect(r, pixmap);
+            let clip = Clip::from_rect(r, canvas);
             fill_rect(
-                pixmap,
+                canvas,
                 r.x,
                 r.y,
                 r.width,
@@ -233,14 +233,14 @@ pub fn draw_toolbar(
         } else {
             theme.toolbar_text
         };
-        draw_icon(pixmap, item.action.icon(), icon_x, icon_y, icon_size, color);
+        draw_icon(canvas, item.action.icon(), icon_x, icon_y, icon_size, color);
     }
 
     // Bottom border separating the toolbar from the tab bar.
     let border = Rect::new(0.0, height - 1.0, width, 1.0);
-    let border_clip = Clip::from_rect(border, pixmap);
+    let border_clip = Clip::from_rect(border, canvas);
     fill_rect(
-        pixmap,
+        canvas,
         border.x,
         border.y,
         border.width,
@@ -253,25 +253,27 @@ pub fn draw_toolbar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
 
     fn style() -> ToolbarStyle {
         ToolbarStyle::default()
     }
 
-    fn painted_in(pixmap: &Pixmap, rect: Rect, background: crate::Color) -> usize {
+    fn painted_in(canvas: &Canvas, rect: Rect, background: crate::Color) -> usize {
         let x0 = rect.x.floor().max(0.0) as u32;
         let y0 = rect.y.floor().max(0.0) as u32;
-        let x1 = (rect.x + rect.width).ceil().min(pixmap.width() as f32) as u32;
-        let y1 = (rect.y + rect.height).ceil().min(pixmap.height() as f32) as u32;
+        let x1 = (rect.x + rect.width).ceil().min(canvas.width() as f32) as u32;
+        let y1 = (rect.y + rect.height).ceil().min(canvas.height() as f32) as u32;
         let mut painted = 0;
         for y in y0..y1 {
             for x in x0..x1 {
-                let index = ((y * pixmap.width() + x) as usize) * 4;
-                let pixel = &pixmap.data()[index..index + 4];
-                // Compare premultiplied-ish bytes; any channel difference counts.
-                if pixel[0] != background.r || pixel[1] != background.g || pixel[2] != background.b
-                {
-                    painted += 1;
+                if let Some(pixel) = canvas.pixel(x, y) {
+                    if pixel[0] != background.r
+                        || pixel[1] != background.g
+                        || pixel[2] != background.b
+                    {
+                        painted += 1;
+                    }
                 }
             }
         }
@@ -373,17 +375,12 @@ mod tests {
     fn drawing_paints_icon_pixels() {
         let theme = Theme::light();
         let layout = ToolbarLayout::compute(400.0, style());
-        let mut pixmap = Pixmap::new(400, 40).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(
-            theme.background.r,
-            theme.background.g,
-            theme.background.b,
-            255,
-        ));
-        draw_toolbar(&mut pixmap, &layout, None, &theme);
+        let mut canvas = Canvas::new(400, 40);
+        canvas.fill(theme.background);
+        draw_toolbar(&mut canvas.as_mut(), &layout, None, &theme);
         for item in &layout.items {
             assert!(
-                painted_in(&pixmap, item.rect, theme.toolbar_bg) > 0,
+                painted_in(&canvas, item.rect, theme.toolbar_bg) > 0,
                 "{:?} drew no icon pixels",
                 item.action
             );

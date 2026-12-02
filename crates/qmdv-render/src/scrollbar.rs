@@ -4,7 +4,7 @@
 //! of the body pane and is only painted while the pointer is near it, while
 //! the document is being scrolled, or while it is dragged.
 
-use tiny_skia::Pixmap;
+use crate::canvas::CanvasMut;
 
 use crate::draw::{fill_rect, Clip};
 use crate::theme::Theme;
@@ -158,16 +158,16 @@ pub fn in_hover_zone_with_margin(x: f32, rect: Rect, margin: f32) -> bool {
 
 /// Draw the scrollbar. The track is only drawn while hovered/dragged.
 pub fn draw_scrollbar(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     geometry: &ScrollbarGeometry,
     hovered: bool,
     dragging: bool,
     theme: &Theme,
 ) {
-    let clip = Clip::from_rect(geometry.track, pixmap);
+    let clip = Clip::from_rect(geometry.track, canvas);
     if hovered || dragging {
         fill_rect(
-            pixmap,
+            canvas,
             geometry.track.x,
             geometry.track.y,
             geometry.track.width,
@@ -182,7 +182,7 @@ pub fn draw_scrollbar(
         theme.scrollbar_thumb
     };
     fill_rect(
-        pixmap,
+        canvas,
         geometry.thumb.x,
         geometry.thumb.y,
         geometry.thumb.width,
@@ -195,6 +195,8 @@ pub fn draw_scrollbar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
+    use crate::theme::Color;
 
     fn body() -> Rect {
         Rect::new(100.0, 40.0, 400.0, 300.0)
@@ -346,26 +348,35 @@ mod tests {
         let geometry =
             ScrollbarGeometry::compute(900.0, 100.0, 0.0, Rect::new(0.0, 0.0, 80.0, 100.0))
                 .unwrap();
-        let mut pixmap = Pixmap::new(80, 100).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
-        draw_scrollbar(&mut pixmap, &geometry, true, false, &theme);
-        let thumb_idx = (geometry.thumb.y as u32 * 80 + geometry.thumb.x as u32 + 2) as usize * 4;
-        assert_ne!(
-            &pixmap.data()[thumb_idx..thumb_idx + 4],
-            [0, 0, 0, 255],
-            "the thumb must be painted"
-        );
+        let mut canvas = Canvas::new(80, 100);
+        canvas.fill(Color::rgb(0, 0, 0));
+        draw_scrollbar(&mut canvas.as_mut(), &geometry, true, false, &theme);
+        let thumb = canvas
+            .pixel(geometry.thumb.x as u32 + 2, geometry.thumb.y as u32)
+            .expect("thumb pixel");
+        assert_ne!(thumb, [0, 0, 0], "the thumb must be painted");
         // The track is painted while hovered, outside the thumb.
         let track_y = (geometry.track.y + geometry.track.height - 3.0) as u32;
-        let track_idx = (track_y * 80 + geometry.track.x as u32 + 2) as usize * 4;
-        let hovered_track = pixmap.data()[track_idx..track_idx + 4].to_vec();
-        assert_ne!(hovered_track, [0, 0, 0, 255]);
+        let track = canvas
+            .pixel(geometry.track.x as u32 + 2, track_y)
+            .expect("track pixel");
+        assert_ne!(track, [0, 0, 0]);
 
         // Hidden track when not hovered: only the thumb is painted.
-        let mut hidden = Pixmap::new(80, 100).expect("pixmap");
-        hidden.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
-        draw_scrollbar(&mut hidden, &geometry, false, false, &theme);
-        assert_eq!(&hidden.data()[track_idx..track_idx + 4], [0, 0, 0, 255]);
-        assert_ne!(&hidden.data()[thumb_idx..thumb_idx + 4], [0, 0, 0, 255]);
+        let mut hidden = Canvas::new(80, 100);
+        hidden.fill(Color::rgb(0, 0, 0));
+        draw_scrollbar(&mut hidden.as_mut(), &geometry, false, false, &theme);
+        assert_eq!(
+            hidden
+                .pixel(geometry.track.x as u32 + 2, track_y)
+                .expect("track pixel"),
+            [0, 0, 0]
+        );
+        assert_ne!(
+            hidden
+                .pixel(geometry.thumb.x as u32 + 2, geometry.thumb.y as u32)
+                .expect("thumb pixel"),
+            [0, 0, 0]
+        );
     }
 }

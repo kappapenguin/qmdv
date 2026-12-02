@@ -471,7 +471,7 @@ fn draw_items(
                 clip,
             ),
             Item::Rule { x, y, w, h } => {
-                draw::fill_rect(pixmap, ox + x, oy + y, *w, *h, color, clip);
+                draw::fill_rect_rgba(pixmap, ox + x, oy + y, *w, *h, color, clip);
             }
             Item::Line {
                 x1,
@@ -528,7 +528,7 @@ fn draw_text(
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
             let physical = glyph.physical((x, baseline), 1.0);
-            draw::draw_cached_glyph(
+            draw::draw_cached_glyph_rgba(
                 fonts,
                 pixmap,
                 physical.cache_key,
@@ -572,7 +572,7 @@ fn draw_line(
         let t = step as f32 / steps as f32;
         let x = x1 + dx * t - half;
         let y = y1 + dy * t - half;
-        draw::fill_rect(pixmap, x, y, thickness, thickness, color, clip);
+        draw::fill_rect_rgba(pixmap, x, y, thickness, thickness, color, clip);
     }
 }
 

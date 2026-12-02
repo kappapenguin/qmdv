@@ -3,7 +3,7 @@
 //! The SVG sources are [`include_str!`]-embedded so the UI never touches the
 //! filesystem or the network. Each icon is rasterized once per
 //! `(icon, pixel size, color)` into a small thread-local cache and then
-//! composited (premultiplied source-over) onto the target [`tiny_skia::Pixmap`].
+//! composited (premultiplied source-over) onto the target [`CanvasMut`].
 //!
 //! Icons are authored on a 24×24 viewBox with `stroke="currentColor"`; the
 //! `currentColor` token is replaced with the requested [`Color`] before
@@ -12,8 +12,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
+use tiny_skia::Pixmap;
 
+use crate::canvas::CanvasMut;
 use crate::theme::Color;
 
 const FILE_TEXT: &str = include_str!("../../../assets/icons/file-text.svg");
@@ -93,9 +94,9 @@ const MAX_ICON_SIZE: f32 = 256.0;
 /// Draw `icon` at `(x, y)` with a square `size` in logical pixels.
 ///
 /// Non-finite or non-positive sizes are a no-op. Sizes are clamped to
-/// `8..=256` pixels. The icon is clipped to the target pixmap bounds, so
+/// `8..=256` pixels. The icon is clipped to the target canvas bounds, so
 /// drawing at an edge is safe.
-pub fn draw_icon(pixmap: &mut Pixmap, icon: Icon, x: f32, y: f32, size: f32, color: Color) {
+pub fn draw_icon(canvas: &mut CanvasMut<'_>, icon: Icon, x: f32, y: f32, size: f32, color: Color) {
     if !size.is_finite() || size <= 0.0 || !x.is_finite() || !y.is_finite() {
         return;
     }
@@ -108,14 +109,24 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: Icon, x: f32, y: f32, size: f32, col
     let dx = x.round() as i32;
     let dy = y.round() as i32;
     with_cached_raster(icon, pixels, packed, |raster| {
-        pixmap.draw_pixmap(
-            dx,
-            dy,
-            raster,
-            &PixmapPaint::default(),
-            Transform::identity(),
-            None,
-        );
+        let data = raster.data();
+        let stride = pixels as usize * 4;
+        for oy in 0..pixels as i32 {
+            let row = oy as usize * stride;
+            for ox in 0..pixels as i32 {
+                let index = row + ox as usize * 4;
+                let alpha = data[index + 3];
+                if alpha == 0 {
+                    continue;
+                }
+                // The cache holds premultiplied RGBA from tiny-skia.
+                canvas.blend_premultiplied(
+                    dx + ox,
+                    dy + oy,
+                    [data[index], data[index + 1], data[index + 2], alpha],
+                );
+            }
+        }
     });
 }
 
@@ -176,35 +187,36 @@ fn rasterize(icon: Icon, pixels: u32, packed: u32) -> Option<Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
 
-    fn transparent_pixels(pixmap: &Pixmap) -> usize {
-        pixmap
-            .data()
-            .chunks_exact(4)
-            .filter(|pixel| pixel[3] > 0)
+    fn transparent_pixels(canvas: &Canvas) -> usize {
+        canvas
+            .pixels()
+            .iter()
+            .filter(|&&pixel| pixel != Color::rgb(255, 255, 255).to_xrgb())
             .count()
     }
 
-    fn white(width: u32, height: u32) -> Pixmap {
-        let mut pixmap = Pixmap::new(width, height).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
-        pixmap
+    fn white(width: u32, height: u32) -> Canvas {
+        let mut canvas = Canvas::new(width, height);
+        canvas.fill(Color::rgb(255, 255, 255));
+        canvas
     }
 
     #[test]
     fn every_icon_rasterizes_at_16_and_32_pixels() {
         for icon in Icon::ALL {
             for size in [16.0, 32.0] {
-                let mut pixmap = Pixmap::new(64, 64).expect("pixmap");
+                let mut canvas = Canvas::new(64, 64);
                 draw_icon(
-                    &mut pixmap,
+                    &mut canvas.as_mut(),
                     icon,
                     4.0,
                     4.0,
                     size,
                     Color::rgb(0x1f, 0x23, 0x28),
                 );
-                let painted = transparent_pixels(&pixmap);
+                let painted = transparent_pixels(&canvas);
                 assert!(
                     painted > 0,
                     "{icon:?} at {size}px produced no opaque pixels"
@@ -217,7 +229,7 @@ mod tests {
     fn color_changes_the_rasterized_pixels() {
         let mut red = white(32, 32);
         draw_icon(
-            &mut red,
+            &mut red.as_mut(),
             Icon::FileText,
             4.0,
             4.0,
@@ -226,40 +238,40 @@ mod tests {
         );
         let mut blue = white(32, 32);
         draw_icon(
-            &mut blue,
+            &mut blue.as_mut(),
             Icon::FileText,
             4.0,
             4.0,
             16.0,
             Color::rgb(0, 0, 255),
         );
-        assert_ne!(red.data(), blue.data());
+        assert_ne!(red.pixels(), blue.pixels());
     }
 
     #[test]
     fn invalid_sizes_are_a_no_op() {
         for size in [0.0f32, -4.0, f32::NAN, f32::INFINITY] {
-            let mut pixmap = white(16, 16);
-            let before = pixmap.data().to_vec();
+            let mut canvas = white(16, 16);
+            let before = canvas.pixels().to_vec();
             draw_icon(
-                &mut pixmap,
+                &mut canvas.as_mut(),
                 Icon::Check,
                 0.0,
                 0.0,
                 size,
                 Color::rgb(0, 0, 0),
             );
-            assert_eq!(pixmap.data(), before, "size {size} painted pixels");
+            assert_eq!(canvas.pixels(), before, "size {size} painted pixels");
         }
     }
 
     #[test]
     fn drawing_at_an_edge_clips_without_panicking() {
-        let mut pixmap = white(32, 32);
+        let mut canvas = white(32, 32);
         // Partially off every edge, plus fully outside.
         for (x, y) in [(-20.0, -20.0), (30.0, 30.0), (100.0, 100.0), (-1.0, 5.0)] {
             draw_icon(
-                &mut pixmap,
+                &mut canvas.as_mut(),
                 Icon::PanelLeftClose,
                 x,
                 y,
@@ -267,7 +279,7 @@ mod tests {
                 Color::rgb(0, 0, 0),
             );
         }
-        // Still a valid pixmap.
-        assert_eq!(pixmap.width(), 32);
+        // Still a valid canvas.
+        assert_eq!(canvas.width(), 32);
     }
 }

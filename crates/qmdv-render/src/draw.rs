@@ -1,11 +1,16 @@
-//! Offscreen drawing into a `tiny_skia::Pixmap`.
+//! Drawing primitives for the XRGB [`CanvasMut`] frame buffer.
 //!
 //! Drawing works in device (logical pixel) space: document coordinates are
 //! translated by the viewport origin and the vertical scroll offset, then
-//! clipped to the pixmap or an explicit clip rectangle.
+//! clipped to the canvas or an explicit clip rectangle.
+//!
+//! Offscreen vector rasterization (the Pure Rust Mermaid / math fallbacks)
+//! still uses `tiny_skia::Pixmap` because it needs alpha; the `*_rgba` helpers
+//! below serve that path.
 
 use tiny_skia::Pixmap;
 
+use crate::canvas::{CanvasMut, CanvasSize};
 use crate::fonts::Fonts;
 use crate::icons::{draw_icon, Icon};
 use crate::image_cache::DecodedImage;
@@ -51,7 +56,7 @@ pub struct Viewport {
 }
 
 impl Viewport {
-    /// A full-pixmap viewport showing document row `scroll_y` at the top.
+    /// A full-canvas viewport showing document row `scroll_y` at the top.
     pub fn new(width: f32, height: f32, scroll_y: f32) -> Self {
         Self {
             origin_x: 0.0,
@@ -75,26 +80,26 @@ impl Viewport {
     }
 }
 
-/// Draw the given visual lines into `pixmap`, which is assumed to already be
+/// Draw the given visual lines into `canvas`, which is assumed to already be
 /// cleared to the background color.
 pub fn draw(
     fonts: &mut Fonts,
     lines: &[Line],
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     theme: &Theme,
     view: &Viewport,
     highlights: &Highlights<'_>,
 ) {
-    let clip = clip_for(view, pixmap);
+    let clip = clip_for(view, canvas);
     for (index, line) in lines.iter().enumerate() {
-        draw_line(fonts, pixmap, line, index, theme, view, highlights, &clip);
+        draw_line(fonts, canvas, line, index, theme, view, highlights, &clip);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_line(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     line: &Line,
     line_index: usize,
     theme: &Theme,
@@ -111,13 +116,13 @@ fn draw_line(
 
     // Code-block background band (spans the full content width).
     if let Some(bg) = line.background {
-        fill_rect(pixmap, origin_x, top, view.width, height as f32, bg, clip);
+        fill_rect(canvas, origin_x, top, view.width, height as f32, bg, clip);
     }
 
     // Quote bars (outermost first; nested quotes add more).
     for bar in &line.left_bars {
         fill_rect(
-            pixmap,
+            canvas,
             origin_x + bar.x,
             top,
             bar.thickness,
@@ -133,7 +138,7 @@ fn draw_line(
         let y = top + decoration.y;
         if decoration.radius > 0.5 {
             fill_round_rect(
-                pixmap,
+                canvas,
                 x,
                 y,
                 decoration.w,
@@ -144,7 +149,7 @@ fn draw_line(
             );
         } else {
             fill_rect(
-                pixmap,
+                canvas,
                 x,
                 y,
                 decoration.w,
@@ -157,7 +162,7 @@ fn draw_line(
 
     // Selection and search highlights are painted under the glyphs.
     draw_highlights(
-        pixmap, line, line_index, top, origin_x, theme, highlights, clip,
+        canvas, line, line_index, top, origin_x, theme, highlights, clip,
     );
 
     // Horizontal rule through the middle of the line, inset by the margins.
@@ -165,13 +170,13 @@ fn draw_line(
         let mid = (top + line.height / 2.0).floor();
         let rule_x = origin_x + line.x;
         let rule_w = (origin_x + view.width - theme.margin - rule_x).max(0.0);
-        fill_rect(pixmap, rule_x, mid, rule_w, 1.0, theme.rule, clip);
+        fill_rect(canvas, rule_x, mid, rule_w, 1.0, theme.rule, clip);
     }
 
     // List marker.
     if let Some(marker) = &line.marker {
         for glyph in &marker.glyphs {
-            draw_glyph(fonts, pixmap, glyph, view, clip);
+            draw_glyph(fonts, canvas, glyph, view, clip);
         }
     }
 
@@ -185,14 +190,14 @@ fn draw_line(
     if !image_ready {
         for fragment in &line.fragments {
             for glyph in &fragment.glyphs {
-                draw_glyph(fonts, pixmap, glyph, view, clip);
+                draw_glyph(fonts, canvas, glyph, view, clip);
                 if glyph.strike {
                     let gy =
                         (glyph.y as f32 + view.origin_y - view.scroll_y - glyph.font_size * 0.25)
                             .round();
                     let gx = glyph.x as f32 + origin_x;
                     fill_rect(
-                        pixmap,
+                        canvas,
                         gx,
                         gy,
                         glyph.w.ceil().max(1.0),
@@ -211,7 +216,7 @@ fn draw_line(
         let inset = (r.width.min(r.height) * 0.24).clamp(1.0, 8.0);
         let size = (r.width.min(r.height) - inset * 2.0).max(1.0);
         draw_icon(
-            pixmap,
+            canvas,
             Icon::Copy,
             origin_x + r.x + inset,
             top + (r.y - line.y) + inset,
@@ -224,7 +229,7 @@ fn draw_line(
     // line decorations + caption fragments).
     if let Some(placement) = &line.image {
         if let Some(image) = &placement.image {
-            draw_placement_image(pixmap, image, placement, top, view, clip);
+            draw_placement_image(canvas, image, placement, top, view, clip);
         }
     }
 
@@ -244,7 +249,7 @@ fn draw_line(
                 image.width() as f32,
                 image.height() as f32,
             );
-            blit_image(pixmap, image, ix, iy, iw, ih, clip);
+            blit_image(canvas, image, ix, iy, iw, ih, clip);
         }
     }
 }
@@ -252,7 +257,7 @@ fn draw_line(
 /// Paint selection and search-hit rectangles beneath a line's glyphs.
 #[allow(clippy::too_many_arguments)]
 fn draw_highlights(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     line: &Line,
     line_index: usize,
     top: f32,
@@ -266,7 +271,7 @@ fn draw_highlights(
         // (stray vertical lines) at fractional glyph positions.
         if let Some((left, right)) = selection_line_span(line, line_index, &selection) {
             fill_rect(
-                pixmap,
+                canvas,
                 origin_x + left,
                 top,
                 (right - left).max(1.0),
@@ -288,7 +293,7 @@ fn draw_highlights(
             for (frag_index, from, to) in line_query_spans(line, query) {
                 let fragment = &line.fragments[frag_index];
                 fill_glyph_range(
-                    pixmap,
+                    canvas,
                     fragment,
                     from,
                     to,
@@ -326,7 +331,7 @@ fn draw_highlights(
                     let base = search + offset;
                     if current.range.start >= base && current.range.end <= base + text.len() {
                         fill_glyph_range(
-                            pixmap,
+                            canvas,
                             fragment,
                             current.range.start - base + fragment.byte_range.start,
                             current.range.end - base + fragment.byte_range.start,
@@ -391,7 +396,7 @@ pub(crate) fn line_query_spans(
 /// stray vertical lines), so the matched span is merged into one rectangle.
 #[allow(clippy::too_many_arguments)]
 fn fill_glyph_range(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     fragment: &Fragment,
     from: usize,
     to: usize,
@@ -414,7 +419,7 @@ fn fill_glyph_range(
     }
     if right > left {
         fill_rect(
-            pixmap,
+            canvas,
             origin_x + left,
             top,
             (right - left).max(1.0),
@@ -425,19 +430,40 @@ fn fill_glyph_range(
     }
 }
 
-/// Rasterize a single glyph from the swash cache and blend it into the pixmap.
-fn draw_glyph(fonts: &mut Fonts, pixmap: &mut Pixmap, glyph: &Glyph, view: &Viewport, clip: &Clip) {
+/// Rasterize a single glyph from the swash cache and blend it into the canvas.
+fn draw_glyph(
+    fonts: &mut Fonts,
+    canvas: &mut CanvasMut<'_>,
+    glyph: &Glyph,
+    view: &Viewport,
+    clip: &Clip,
+) {
     let x0 = glyph.x + view.origin_x.floor() as i32;
     let y0 = (glyph.y as f32 + view.origin_y - view.scroll_y).floor() as i32;
-    draw_cached_glyph(fonts, pixmap, glyph.cache_key, x0, y0, glyph.color, clip);
+    draw_cached_glyph(fonts, canvas, glyph.cache_key, x0, y0, glyph.color, clip);
 }
 
-/// Rasterize an already-positioned cache key and blend it into the pixmap.
+/// Rasterize an already-positioned cache key and blend it into the canvas.
 ///
 /// `x` / `y` are the pre-placement glyph origin in device pixels; the swash
 /// image's left/top placement is applied here. Shared by document drawing and
 /// the tab-bar UI.
 pub(crate) fn draw_cached_glyph(
+    fonts: &mut Fonts,
+    canvas: &mut CanvasMut<'_>,
+    cache_key: cosmic_text::CacheKey,
+    x: i32,
+    y: i32,
+    color: Color,
+    clip: &Clip,
+) {
+    for_each_glyph_pixel(fonts, cache_key, x, y, color, |gx, gy, color, alpha| {
+        blend_pixel(canvas, gx, gy, clip, color, alpha);
+    });
+}
+
+/// Offscreen variant of [`draw_cached_glyph`] for premultiplied RGBA pixmaps.
+pub(crate) fn draw_cached_glyph_rgba(
     fonts: &mut Fonts,
     pixmap: &mut Pixmap,
     cache_key: cosmic_text::CacheKey,
@@ -445,6 +471,20 @@ pub(crate) fn draw_cached_glyph(
     y: i32,
     color: Color,
     clip: &Clip,
+) {
+    for_each_glyph_pixel(fonts, cache_key, x, y, color, |gx, gy, color, alpha| {
+        blend_pixel_rgba(pixmap, gx, gy, clip, color, alpha);
+    });
+}
+
+/// Walk the rasterized coverage of a glyph, calling `f` per non-zero pixel.
+fn for_each_glyph_pixel(
+    fonts: &mut Fonts,
+    cache_key: cosmic_text::CacheKey,
+    x: i32,
+    y: i32,
+    color: Color,
+    mut f: impl FnMut(i32, i32, Color, u8),
 ) {
     // Account for newly rasterised glyphs once, then borrow the image again
     // (a cache hit) for drawing. `SwashCache` has no public size accounting.
@@ -486,7 +526,7 @@ pub(crate) fn draw_cached_glyph(
                     if alpha == 0 {
                         continue;
                     }
-                    blend_pixel(pixmap, x0 + ox, y0 + oy, clip, color, alpha);
+                    f(x0 + ox, y0 + oy, color, alpha);
                 }
             }
         }
@@ -502,7 +542,7 @@ pub(crate) fn draw_cached_glyph(
                     if a == 0 {
                         continue;
                     }
-                    blend_pixel(pixmap, x0 + ox, y0 + oy, clip, Color::rgba(r, g, b, a), 255);
+                    f(x0 + ox, y0 + oy, Color::rgba(r, g, b, a), 255);
                 }
             }
         }
@@ -514,7 +554,7 @@ pub(crate) fn draw_cached_glyph(
 /// if the cache entry size differs from the placement, which normally cannot
 /// happen because decoding targets the display size).
 fn draw_placement_image(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     image: &DecodedImage,
     placement: &ImagePlacement,
     line_top: f32,
@@ -523,7 +563,7 @@ fn draw_placement_image(
 ) {
     let x0 = view.origin_x + placement.x;
     let y0 = line_top + placement.y;
-    blit_image(pixmap, image, x0, y0, placement.w, placement.h, clip);
+    blit_image(canvas, image, x0, y0, placement.w, placement.h, clip);
 }
 
 /// Aspect-preserving rectangle that fits `src_w × src_h` into
@@ -557,7 +597,7 @@ fn contain_rect(
 /// Downscaling uses bilinear filtering instead of nearest-neighbour so 2x HiDPI
 /// KaTeX rasters keep their fraction bars / thin strokes.
 fn blit_image(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     image: &DecodedImage,
     x0: f32,
     y0: f32,
@@ -619,7 +659,7 @@ fn blit_image(
                     .clamp(0.0, 255.0) as u8;
             }
             blend_pixel(
-                pixmap,
+                canvas,
                 px,
                 py,
                 clip,
@@ -630,7 +670,7 @@ fn blit_image(
     }
 }
 
-/// Integer, half-open clip rectangle (already clamped to the pixmap).
+/// Integer, half-open clip rectangle (already clamped to the canvas).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clip {
     x0: i32,
@@ -640,10 +680,10 @@ pub(crate) struct Clip {
 }
 
 impl Clip {
-    /// Build a clip rectangle clamped to the pixmap bounds.
-    pub(crate) fn from_rect(rect: Rect, pixmap: &Pixmap) -> Self {
-        let pw = pixmap.width() as f32;
-        let ph = pixmap.height() as f32;
+    /// Build a clip rectangle clamped to the surface bounds.
+    pub(crate) fn from_rect<S: CanvasSize + ?Sized>(rect: Rect, surface: &S) -> Self {
+        let pw = surface.canvas_width() as f32;
+        let ph = surface.canvas_height() as f32;
         let x0 = rect.x.floor().max(0.0) as i32;
         let y0 = rect.y.floor().max(0.0) as i32;
         let x1 = (rect.x + rect.width).ceil().min(pw) as i32;
@@ -657,15 +697,21 @@ impl Clip {
     }
 }
 
-fn clip_for(view: &Viewport, pixmap: &Pixmap) -> Clip {
-    let pw = pixmap.width() as f32;
-    let ph = pixmap.height() as f32;
-    Clip::from_rect(view.clip.unwrap_or(Rect::new(0.0, 0.0, pw, ph)), pixmap)
+fn clip_for(view: &Viewport, canvas: &CanvasMut<'_>) -> Clip {
+    Clip::from_rect(
+        view.clip.unwrap_or(Rect::new(
+            0.0,
+            0.0,
+            canvas.width() as f32,
+            canvas.height() as f32,
+        )),
+        canvas,
+    )
 }
 
-/// Blend a straight-alpha source color into the (premultiplied) pixmap.
+/// Blend a straight-alpha source color into the opaque canvas.
 pub(crate) fn blend_pixel(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     x: i32,
     y: i32,
     clip: &Clip,
@@ -678,27 +724,13 @@ pub(crate) fn blend_pixel(
     if x < clip.x0 || y < clip.y0 || x >= clip.x1 || y >= clip.y1 {
         return;
     }
-    // Effective coverage of a premultiplied source: color alpha * glyph mask.
-    let sa = (color.a as u32 * coverage as u32 + 127) / 255;
-    if sa == 0 {
-        return;
-    }
-    let inv = 255 - sa;
-    let idx = (y as u32 * pixmap.width() + x as u32) as usize * 4;
-    let dst = &mut pixmap.data_mut()[idx..idx + 4];
-    let sr = color.r as u32 * sa / 255;
-    let sg = color.g as u32 * sa / 255;
-    let sb = color.b as u32 * sa / 255;
-    dst[0] = (sr + dst[0] as u32 * inv / 255) as u8;
-    dst[1] = (sg + dst[1] as u32 * inv / 255) as u8;
-    dst[2] = (sb + dst[2] as u32 * inv / 255) as u8;
-    dst[3] = (sa + dst[3] as u32 * inv / 255) as u8;
+    canvas.blend(x, y, color, coverage);
 }
 
 /// Fill a rectangle with a straight-alpha color, alpha-blending it over the
-/// existing (premultiplied) pixmap content.
+/// existing opaque canvas content.
 pub(crate) fn fill_rect(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     x: f32,
     y: f32,
     w: f32,
@@ -717,9 +749,75 @@ pub(crate) fn fill_rect(
         return;
     }
     // Fully opaque fills are by far the most common case (backgrounds, bars,
-    // code panels). Writing straight RGBA is valid for premultiplied data when
-    // alpha is 255, and lets the compiler vectorise the row copy instead of
-    // running the per-pixel blend.
+    // code panels); a row-wide `fill` lets the compiler vectorise it instead
+    // of running the per-pixel blend.
+    if color.a == 255 {
+        let pixel = color.to_xrgb();
+        for yy in y0..y1 {
+            let row = canvas.row_mut(yy as u32);
+            row[x0 as usize..x1 as usize].fill(pixel);
+        }
+        return;
+    }
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            blend_pixel(canvas, xx, yy, clip, color, 255);
+        }
+    }
+}
+
+/// Offscreen (premultiplied RGBA) variant of [`blend_pixel`], used by the Pure
+/// Rust Mermaid / math fallbacks which rasterize onto transparency.
+pub(crate) fn blend_pixel_rgba(
+    pixmap: &mut Pixmap,
+    x: i32,
+    y: i32,
+    clip: &Clip,
+    color: Color,
+    coverage: u8,
+) {
+    if coverage == 0 || color.a == 0 {
+        return;
+    }
+    if x < clip.x0 || y < clip.y0 || x >= clip.x1 || y >= clip.y1 {
+        return;
+    }
+    let sa = (color.a as u32 * coverage as u32 + 127) / 255;
+    if sa == 0 {
+        return;
+    }
+    let inv = 255 - sa;
+    let idx = (y as u32 * pixmap.width() + x as u32) as usize * 4;
+    let dst = &mut pixmap.data_mut()[idx..idx + 4];
+    let sr = color.r as u32 * sa / 255;
+    let sg = color.g as u32 * sa / 255;
+    let sb = color.b as u32 * sa / 255;
+    dst[0] = (sr + dst[0] as u32 * inv / 255) as u8;
+    dst[1] = (sg + dst[1] as u32 * inv / 255) as u8;
+    dst[2] = (sb + dst[2] as u32 * inv / 255) as u8;
+    dst[3] = (sa + dst[3] as u32 * inv / 255) as u8;
+}
+
+/// Offscreen (premultiplied RGBA) variant of [`fill_rect`].
+pub(crate) fn fill_rect_rgba(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: Color,
+    clip: &Clip,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let x0 = (x.floor() as i32).max(clip.x0);
+    let y0 = (y.floor() as i32).max(clip.y0);
+    let x1 = ((x + w).ceil() as i32).min(clip.x1);
+    let y1 = ((y + h).ceil() as i32).min(clip.y1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     if color.a == 255 {
         let pixel = [color.r, color.g, color.b, 255u8];
         let width = pixmap.width() as usize;
@@ -736,7 +834,7 @@ pub(crate) fn fill_rect(
     }
     for yy in y0..y1 {
         for xx in x0..x1 {
-            blend_pixel(pixmap, xx, yy, clip, color, 255);
+            blend_pixel_rgba(pixmap, xx, yy, clip, color, 255);
         }
     }
 }
@@ -745,7 +843,7 @@ pub(crate) fn fill_rect(
 /// approximated row by row; the radius is clamped to half the box.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_round_rect(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     x: f32,
     y: f32,
     w: f32,
@@ -756,7 +854,7 @@ pub(crate) fn fill_round_rect(
 ) {
     let radius = radius.max(0.0).min(w.abs() * 0.5).min(h.abs() * 0.5);
     if radius <= 0.5 || w <= 0.0 || h <= 0.0 {
-        fill_rect(pixmap, x, y, w, h, color, clip);
+        fill_rect(canvas, x, y, w, h, color, clip);
         return;
     }
     let rows = h.ceil().max(1.0) as i32;
@@ -775,26 +873,22 @@ pub(crate) fn fill_round_rect(
             0.0
         };
         let width = (w - inset * 2.0).max(1.0);
-        fill_rect(pixmap, x + inset, y + row as f32, width, 1.0, color, clip);
+        fill_rect(canvas, x + inset, y + row as f32, width, 1.0, color, clip);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
 
     #[test]
     fn half_alpha_fill_blends_over_background() {
-        let mut pixmap = Pixmap::new(4, 4).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
-        let clip = Clip {
-            x0: 0,
-            y0: 0,
-            x1: 4,
-            y1: 4,
-        };
+        let mut canvas = Canvas::new(4, 4);
+        canvas.fill(Color::rgb(0, 0, 0));
+        let clip = Clip::from_rect(Rect::new(0.0, 0.0, 4.0, 4.0), &canvas);
         fill_rect(
-            &mut pixmap,
+            &mut canvas.as_mut(),
             0.0,
             0.0,
             4.0,
@@ -802,8 +896,8 @@ mod tests {
             Color::rgba(255, 255, 255, 128),
             &clip,
         );
-        let px = &pixmap.data()[..4];
-        // ~50% white over black (premultiplied output).
+        let px = canvas.rgba_at(0, 0).expect("pixel");
+        // ~50% white over black.
         assert!(px[0] > 120 && px[0] < 136, "unexpected blend {px:?}");
         assert_eq!(px[3], 255);
     }
@@ -861,8 +955,8 @@ mod tests {
 
     #[test]
     fn clip_rect_limits_fill() {
-        let mut pixmap = Pixmap::new(4, 4).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        let mut canvas = Canvas::new(4, 4);
+        canvas.fill(Color::rgb(0, 0, 0));
         let clip = Clip {
             x0: 1,
             y0: 1,
@@ -870,7 +964,7 @@ mod tests {
             y1: 3,
         };
         fill_rect(
-            &mut pixmap,
+            &mut canvas.as_mut(),
             0.0,
             0.0,
             4.0,
@@ -878,13 +972,9 @@ mod tests {
             Color::rgb(255, 0, 0),
             &clip,
         );
-        let px = |x: usize, y: usize| {
-            let i = (y * 4 + x) * 4;
-            let d = pixmap.data();
-            (d[i], d[i + 1], d[i + 2])
-        };
-        assert_eq!(px(0, 0), (0, 0, 0));
-        assert_eq!(px(1, 1), (255, 0, 0));
-        assert_eq!(px(3, 3), (0, 0, 0));
+        let px = |x: u32, y: u32| canvas.pixel(x, y).unwrap();
+        assert_eq!(px(0, 0), [0, 0, 0]);
+        assert_eq!(px(1, 1), [255, 0, 0]);
+        assert_eq!(px(3, 3), [0, 0, 0]);
     }
 }

@@ -1,6 +1,6 @@
 //! Bottom search bar: query text, match status and prev/next/close buttons.
 
-use tiny_skia::Pixmap;
+use crate::canvas::CanvasMut;
 
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
@@ -164,7 +164,7 @@ impl SearchBarLayout {
 #[allow(clippy::too_many_arguments)]
 pub fn draw_search_bar(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     layout: &SearchBarLayout,
     theme: &Theme,
     query: &str,
@@ -177,9 +177,9 @@ pub fn draw_search_bar(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    let clip = Clip::from_rect(rect, pixmap);
+    let clip = Clip::from_rect(rect, canvas);
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -188,7 +188,7 @@ pub fn draw_search_bar(
         &clip,
     );
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -218,7 +218,7 @@ pub fn draw_search_bar(
     };
     draw_text(
         fonts,
-        pixmap,
+        canvas,
         UiText {
             text: &label,
             x: text_x,
@@ -235,7 +235,7 @@ pub fn draw_search_bar(
         let start = text_x + estimate_text_width(&base, style.font_size);
         let width = estimate_text_width(preedit, style.font_size);
         fill_rect(
-            pixmap,
+            canvas,
             start,
             text_y + text_height - 2.0,
             width.min((text_x + text_width - start).max(0.0)),
@@ -249,7 +249,7 @@ pub fn draw_search_bar(
         let caret_x = text_x + estimate_text_width(&label, style.font_size) + 1.0;
         if caret_x < text_x + text_width {
             fill_rect(
-                pixmap,
+                canvas,
                 caret_x,
                 text_y,
                 1.5,
@@ -272,7 +272,7 @@ pub fn draw_search_bar(
                 let x = (max_x - width).max(min_x);
                 draw_text(
                     fonts,
-                    pixmap,
+                    canvas,
                     UiText {
                         text: &layout.status,
                         x,
@@ -294,9 +294,9 @@ pub fn draw_search_bar(
     for (action, button) in &layout.buttons {
         let enabled = *action == SearchBarAction::Close || has_matches;
         if enabled && hover == Some(*action) {
-            let button_clip = Clip::from_rect(*button, pixmap);
+            let button_clip = Clip::from_rect(*button, canvas);
             fill_rect(
-                pixmap,
+                canvas,
                 button.x,
                 button.y,
                 button.width,
@@ -319,7 +319,7 @@ pub fn draw_search_bar(
         };
         let icon_size = (button.width.min(button.height) * 0.6).max(1.0);
         draw_icon(
-            pixmap,
+            canvas,
             icon,
             button.x + (button.width - icon_size) * 0.5,
             button.y + (button.height - icon_size) * 0.5,
@@ -341,6 +341,7 @@ fn estimate_text_width(text: &str, font_size: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
 
     fn layout(width: f32, status: &str) -> SearchBarLayout {
         SearchBarLayout::compute(
@@ -436,16 +437,11 @@ mod tests {
         let style = SearchBarStyle::default();
         let layout =
             SearchBarLayout::compute(Rect::new(0.0, 0.0, 600.0, style.height), style, "1/2", true);
-        let mut pixmap = Pixmap::new(600, 60).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(
-            theme.background.r,
-            theme.background.g,
-            theme.background.b,
-            255,
-        ));
+        let mut canvas = Canvas::new(600, 60);
+        canvas.fill(theme.background);
         draw_search_bar(
             &mut fonts,
-            &mut pixmap,
+            &mut canvas.as_mut(),
             &layout,
             &theme,
             "query",
@@ -461,13 +457,13 @@ mod tests {
             let y1 = (button.y + button.height) as u32;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let index = ((y * pixmap.width() + x) as usize) * 4;
-                    let pixel = &pixmap.data()[index..index + 4];
-                    if pixel[0] != theme.search_bar_bg.r
-                        || pixel[1] != theme.search_bar_bg.g
-                        || pixel[2] != theme.search_bar_bg.b
-                    {
-                        painted += 1;
+                    if let Some(pixel) = canvas.pixel(x, y) {
+                        if pixel[0] != theme.search_bar_bg.r
+                            || pixel[1] != theme.search_bar_bg.g
+                            || pixel[2] != theme.search_bar_bg.b
+                        {
+                            painted += 1;
+                        }
                     }
                 }
             }

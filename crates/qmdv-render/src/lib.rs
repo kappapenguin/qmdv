@@ -1,13 +1,15 @@
 //! qmdv-render: headless-testable layout & drawing engine for qmdv.
 //!
 //! Turns a parsed [`Document`] into styled visual lines and rasterizes them
-//! into offscreen [`tiny_skia::Pixmap`] pixels. This crate is window-free so
-//! layout and drawing logic can be regression-tested without a display.
+//! into an XRGB [`CanvasMut`] (softbuffer's `u32` frame buffer). Headless tests
+//! use the owned [`canvas::Canvas`]. This crate is window-free so layout and
+//! drawing logic can be regression-tested without a display.
 //!
 //! [`Fonts`] is intentionally *not* owned by [`Renderer`]: a single font
 //! system (and its rasterization cache) is shared by every window/tab, so
 //! multi-window support in Phase 2 does not multiply memory usage.
 
+pub mod canvas;
 pub mod code;
 pub mod context_menu;
 mod draw;
@@ -66,12 +68,12 @@ pub use crate::theme::{Color, Theme};
 pub const MAX_FULL_COPY_HEIGHT: f32 = 120_000.0;
 pub use crate::tooltip::{Tooltip, TooltipStyle};
 
+use crate::canvas::CanvasMut;
 use qmdv_core::doc::Document;
 use qmdv_core::lines::LineSource;
 use qmdv_highlight::HighlightJob;
-use tiny_skia::Pixmap;
 
-/// One frame's input: the document slice, viewport metrics and target pixmap.
+/// One frame's input: the document slice, viewport metrics and target canvas.
 pub struct Frame<'a> {
     pub doc: &'a Document,
     pub scroll_y: f32,
@@ -79,7 +81,7 @@ pub struct Frame<'a> {
     pub width: f32,
     /// Viewport height in logical pixels.
     pub height: f32,
-    pub pixmap: &'a mut Pixmap,
+    pub canvas: &'a mut CanvasMut<'a>,
     pub theme: &'a Theme,
 }
 
@@ -95,7 +97,7 @@ pub struct CodeFrame<'a> {
     /// Viewport width in logical pixels (including the gutter).
     pub width: f32,
     pub height: f32,
-    pub pixmap: &'a mut Pixmap,
+    pub canvas: &'a mut CanvasMut<'a>,
     pub theme: &'a Theme,
 }
 
@@ -553,9 +555,9 @@ impl Renderer {
             .total_height(doc, width, theme, self.media.as_ref())
     }
 
-    /// Lay out and draw the visible slice of `frame.doc` into `frame.pixmap`.
+    /// Lay out and draw the visible slice of `frame.doc` into `frame.canvas`.
     ///
-    /// Fills the whole pixmap with the background first, so callers that need
+    /// Fills the whole canvas with the background first, so callers that need
     /// window chrome (the tab bar) should draw it *after* this call.
     ///
     /// Returns the best-known total document height.
@@ -611,15 +613,10 @@ impl Renderer {
             scroll_y,
             width,
             height,
-            pixmap,
+            canvas,
             theme,
         } = frame;
-        pixmap.fill(tiny_skia::Color::from_rgba8(
-            theme.background.r,
-            theme.background.g,
-            theme.background.b,
-            theme.background.a,
-        ));
+        canvas.fill(theme.background);
         let y_range = scroll_y..(scroll_y + height);
         let output = layout::layout_with_heights(
             fonts,
@@ -639,7 +636,7 @@ impl Renderer {
             view = view.with_clip(rect);
         }
         let resolved = resolve_highlights(highlights, &output.lines);
-        draw(fonts, &output.lines, pixmap, theme, &view, &resolved);
+        draw(fonts, &output.lines, canvas, theme, &view, &resolved);
         self.snapshot = Some(LayoutSnapshot {
             lines: output.lines,
             origin,
@@ -665,7 +662,7 @@ impl Renderer {
 
     /// Lay out and draw a code file.
     ///
-    /// The whole pixmap is cleared to the theme background first (like
+    /// The whole canvas is cleared to the theme background first (like
     /// [`Renderer::render`]); the caller draws window chrome afterwards.
     pub fn render_code(
         &mut self,
@@ -683,15 +680,10 @@ impl Renderer {
             scroll_y,
             width,
             height,
-            pixmap,
+            canvas,
             theme,
         } = frame;
-        pixmap.fill(tiny_skia::Color::from_rgba8(
-            theme.background.r,
-            theme.background.g,
-            theme.background.b,
-            theme.background.a,
-        ));
+        canvas.fill(theme.background);
 
         self.set_code_wrap(wrap);
         let output = code::layout_code(
@@ -712,7 +704,7 @@ impl Renderer {
         let line_height = theme.line_height_for(theme.base_font_size);
         code::draw_code_gutter(
             fonts,
-            pixmap,
+            canvas,
             &output.gutter,
             theme,
             theme.base_font_size,
@@ -734,7 +726,7 @@ impl Renderer {
             text_clip,
         );
         let resolved = resolve_highlights(highlights, &output.lines);
-        draw(fonts, &output.lines, pixmap, theme, &view, &resolved);
+        draw(fonts, &output.lines, canvas, theme, &view, &resolved);
 
         self.snapshot = Some(LayoutSnapshot {
             lines: output.lines,
@@ -813,15 +805,16 @@ impl Renderer {
 }
 
 /// Fill an axis-aligned rectangle in device logical pixels (UI chrome).
-pub fn fill_area(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
-    let bounds = Rect::new(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32);
-    let clip = draw::Clip::from_rect(bounds, pixmap);
-    draw::fill_rect(pixmap, x, y, w, h, color, &clip);
+pub fn fill_area(canvas: &mut CanvasMut<'_>, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    let bounds = Rect::new(0.0, 0.0, canvas.width() as f32, canvas.height() as f32);
+    let clip = draw::Clip::from_rect(bounds, canvas);
+    draw::fill_rect(canvas, x, y, w, h, color, &clip);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
     use std::sync::Arc;
 
     fn fonts() -> Option<Fonts> {
@@ -830,25 +823,19 @@ mod tests {
         (!fonts.db().is_empty()).then_some(fonts)
     }
 
-    fn non_background_pixels(pixmap: &Pixmap, theme: &Theme) -> usize {
-        let bg = theme.background.premultiplied();
-        pixmap
-            .data()
-            .chunks_exact(4)
-            .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2] || px[3] != bg[3])
-            .count()
+    fn non_background_pixels(canvas: &Canvas, theme: &Theme) -> usize {
+        let bg = theme.background.to_xrgb();
+        canvas.pixels().iter().filter(|&&px| px != bg).count()
     }
 
-    fn pixel_at(pixmap: &Pixmap, x: u32, y: u32) -> [u8; 3] {
-        let index = ((y * pixmap.width() + x) as usize) * 4;
-        let data = pixmap.data();
-        [data[index], data[index + 1], data[index + 2]]
+    fn pixel_at(canvas: &Canvas, x: u32, y: u32) -> [u8; 3] {
+        canvas.pixel(x, y).expect("pixel")
     }
 
-    fn row(pixmap: &Pixmap, y: u32) -> Vec<u8> {
-        let stride = pixmap.width() as usize * 4;
-        let start = y as usize * stride;
-        pixmap.data()[start..start + stride].to_vec()
+    fn row(canvas: &Canvas, y: u32) -> Vec<u32> {
+        let width = canvas.width() as usize;
+        let start = y as usize * width;
+        canvas.pixels()[start..start + width].to_vec()
     }
 
     #[test]
@@ -859,7 +846,7 @@ mod tests {
         let doc = Document::parse("```\ncode line\n```\n\n---\n\n# Heading\n");
         let theme = Theme::light();
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(200, 200).expect("pixmap");
+        let mut canvas = Canvas::new(200, 200);
         renderer.render(
             &mut fonts,
             Frame {
@@ -867,12 +854,12 @@ mod tests {
                 scroll_y: 0.0,
                 width: 200.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
         assert!(
-            non_background_pixels(&pixmap, &theme) > 0,
+            non_background_pixels(&canvas, &theme) > 0,
             "expected non-background pixels to be drawn"
         );
     }
@@ -893,7 +880,7 @@ mod tests {
         assert!(shift > 0 && shift < size);
 
         let mut renderer = Renderer::new();
-        let mut top = Pixmap::new(size, size).expect("pixmap");
+        let mut top = Canvas::new(size, size);
         renderer.render(
             &mut fonts,
             Frame {
@@ -901,12 +888,12 @@ mod tests {
                 scroll_y: 0.0,
                 width: size as f32,
                 height: size as f32,
-                pixmap: &mut top,
+                canvas: &mut top.as_mut(),
                 theme: &theme,
             },
         );
 
-        let mut scrolled = Pixmap::new(size, size).expect("pixmap");
+        let mut scrolled = Canvas::new(size, size);
         renderer.render(
             &mut fonts,
             Frame {
@@ -914,7 +901,7 @@ mod tests {
                 scroll_y: shift as f32,
                 width: size as f32,
                 height: size as f32,
-                pixmap: &mut scrolled,
+                canvas: &mut scrolled.as_mut(),
                 theme: &theme,
             },
         );
@@ -938,7 +925,11 @@ mod tests {
             equal + 2 >= compared,
             "scroll offset not applied to drawing ({equal}/{compared} rows matched)"
         );
-        assert_ne!(top.data(), scrolled.data(), "scrolled frame is identical");
+        assert_ne!(
+            top.pixels(),
+            scrolled.pixels(),
+            "scrolled frame is identical"
+        );
     }
 
     #[test]
@@ -952,7 +943,7 @@ mod tests {
              > [!WARNING]\n> careful\n\n| a | b |\n| - | - |\n| 1 | 2 |\n",
         );
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(320, 320).expect("pixmap");
+        let mut canvas = Canvas::new(320, 320);
         renderer.render(
             &mut fonts,
             Frame {
@@ -960,11 +951,11 @@ mod tests {
                 scroll_y: 0.0,
                 width: 320.0,
                 height: 320.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
-        assert!(non_background_pixels(&pixmap, &theme) > 0);
+        assert!(non_background_pixels(&canvas, &theme) > 0);
     }
 
     #[test]
@@ -987,7 +978,7 @@ mod tests {
         let doc = Document::parse(&"word ".repeat(400));
         let mut renderer = Renderer::new();
 
-        let mut narrow = Pixmap::new(200, 200).expect("pixmap");
+        let mut narrow = Canvas::new(200, 200);
         let narrow_total = renderer.render(
             &mut fonts,
             Frame {
@@ -995,11 +986,11 @@ mod tests {
                 scroll_y: 0.0,
                 width: 200.0,
                 height: 200.0,
-                pixmap: &mut narrow,
+                canvas: &mut narrow.as_mut(),
                 theme: &theme,
             },
         );
-        let mut wide = Pixmap::new(600, 200).expect("pixmap");
+        let mut wide = Canvas::new(600, 200);
         let wide_total = renderer.render(
             &mut fonts,
             Frame {
@@ -1007,7 +998,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 600.0,
                 height: 200.0,
-                pixmap: &mut wide,
+                canvas: &mut wide.as_mut(),
                 theme: &theme,
             },
         );
@@ -1028,7 +1019,7 @@ mod tests {
         let mut renderer = Renderer::new();
         let (w, h) = (240u32, 200u32);
         let bar = 40.0;
-        let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+        let mut canvas = Canvas::new(w, h);
         renderer.render_in(
             &mut fonts,
             Frame {
@@ -1036,7 +1027,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: w as f32,
                 height: h as f32 - bar,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
             (0.0, bar),
@@ -1044,17 +1035,17 @@ mod tests {
         );
 
         // The tab-bar strip must stay untouched (background).
-        let bg = theme.background.premultiplied();
+        let bg = theme.background.to_xrgb();
         for y in 0..(bar as u32) {
-            let start = (y * w) as usize * 4;
-            let strip = &pixmap.data()[start..start + w as usize * 4];
+            let start = (y * w) as usize;
+            let strip = &canvas.pixels()[start..start + w as usize];
             assert!(
-                strip.chunks_exact(4).all(|px| px == bg),
+                strip.iter().all(|&px| px == bg),
                 "row {y} inside the clip-excluded strip was painted"
             );
         }
         // Text must be drawn below the offset.
-        assert!(non_background_pixels(&pixmap, &theme) > 0);
+        assert!(non_background_pixels(&canvas, &theme) > 0);
     }
 
     #[test]
@@ -1067,7 +1058,7 @@ mod tests {
         let mut renderer = Renderer::new();
         let height = renderer.total_height(&doc, 300.0, &theme);
         assert!(height > 0.0);
-        let mut pixmap = Pixmap::new(300, 100).expect("pixmap");
+        let mut canvas = Canvas::new(300, 100);
         let rendered = renderer.render(
             &mut fonts,
             Frame {
@@ -1075,7 +1066,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 300.0,
                 height: 100.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1092,7 +1083,7 @@ mod tests {
             "| 項目 | 数量 | 単価 | メモ |\n| - | - | - | - |\n| a | b | c | d |\n",
         );
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(640, 200).expect("pixmap");
+        let mut canvas = Canvas::new(640, 200);
         renderer.render(
             &mut fonts,
             Frame {
@@ -1100,7 +1091,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 640.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1127,10 +1118,10 @@ mod tests {
             let mut dark = 0;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let index = ((y * pixmap.width() + x) as usize) * 4;
-                    let pixel = &pixmap.data()[index..index + 4];
-                    if pixel[0] < 96 && pixel[1] < 96 && pixel[2] < 96 {
-                        dark += 1;
+                    if let Some(pixel) = canvas.pixel(x, y) {
+                        if pixel[0] < 96 && pixel[1] < 96 && pixel[2] < 96 {
+                            dark += 1;
+                        }
                     }
                 }
             }
@@ -1149,7 +1140,7 @@ mod tests {
         let theme = Theme::light();
         let doc = Document::parse("intro\n\n[the link](https://example.com/page)\n");
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(420, 180).expect("pixmap");
+        let mut canvas = Canvas::new(420, 180);
         let origin = (30.0, 50.0);
         renderer.render_in(
             &mut fonts,
@@ -1158,7 +1149,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 420.0,
                 height: 180.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
             origin,
@@ -1194,8 +1185,8 @@ mod tests {
         let theme = Theme::light();
         let doc = Document::parse("alpha beta gamma\n\nsecond paragraph\n\nthird\n");
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(600, 300).expect("pixmap");
-        let mut render = |renderer: &mut Renderer, scroll: f32, pixmap: &mut Pixmap| {
+        let mut canvas = Canvas::new(600, 300);
+        let mut render = |renderer: &mut Renderer, scroll: f32, canvas: &mut Canvas| {
             renderer.render(
                 &mut fonts,
                 Frame {
@@ -1203,12 +1194,12 @@ mod tests {
                     scroll_y: scroll,
                     width: 600.0,
                     height: 300.0,
-                    pixmap,
+                    canvas: &mut canvas.as_mut(),
                     theme: &theme,
                 },
             );
         };
-        render(&mut renderer, 0.0, &mut pixmap);
+        render(&mut renderer, 0.0, &mut canvas);
         let snapshot = renderer.snapshot().expect("snapshot");
         let line_index = snapshot
             .lines
@@ -1249,7 +1240,7 @@ mod tests {
 
         // Scrolling changes the snapshot line indices. The document-space
         // points must still resolve to the same text.
-        render(&mut renderer, 20.0, &mut pixmap);
+        render(&mut renderer, 20.0, &mut canvas);
         let start_again = renderer
             .position_at_document(start_point.0, start_point.1)
             .expect("start after scroll");
@@ -1320,8 +1311,8 @@ mod tests {
         let doc = Document::parse("![red](red.png)\n");
         let mut renderer = Renderer::new();
         renderer.set_media(Some(MediaContext::new(dir.clone(), shared.clone())));
-        let mut pixmap = Pixmap::new(300, 200).expect("pixmap");
-        let mut render = |renderer: &mut Renderer, pixmap: &mut Pixmap| {
+        let mut canvas = Canvas::new(300, 200);
+        let mut render = |renderer: &mut Renderer, canvas: &mut Canvas| {
             renderer.render(
                 &mut fonts,
                 Frame {
@@ -1329,17 +1320,17 @@ mod tests {
                     scroll_y: 0.0,
                     width: 300.0,
                     height: 200.0,
-                    pixmap,
+                    canvas: &mut canvas.as_mut(),
                     theme: &theme,
                 },
             );
         };
-        render(&mut renderer, &mut pixmap);
+        render(&mut renderer, &mut canvas);
         let requests = renderer.take_image_requests();
         assert_eq!(requests.len(), 1);
         let image = decode_image(&requests[0]).expect("decode");
         shared.finish(requests[0].key.clone(), Ok(image));
-        render(&mut renderer, &mut pixmap);
+        render(&mut renderer, &mut canvas);
 
         let placement = renderer
             .snapshot()
@@ -1352,8 +1343,7 @@ mod tests {
         // The fixture is 8×4; sample a pixel inside the placement.
         let x = (placement.x + placement.w * 0.5).round() as u32;
         let y = placement.y.round() as u32 + 2;
-        let index = ((y * pixmap.width() + x) as usize) * 4;
-        let pixel = &pixmap.data()[index..index + 4];
+        let pixel = canvas.pixel(x, y).expect("image pixel");
         assert!(
             pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40,
             "image pixels not drawn: {pixel:?}"
@@ -1370,7 +1360,7 @@ mod tests {
         // Two identical rows: the old text-only matching painted both.
         let doc = Document::parse("```\nsame text\nsame text\n```\n");
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(300, 200).expect("pixmap");
+        let mut canvas = Canvas::new(300, 200);
         let clip = Rect::new(0.0, 0.0, 300.0, 200.0);
         renderer.render_in_marked(
             &mut fonts,
@@ -1379,7 +1369,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 300.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
             (0.0, 0.0),
@@ -1415,7 +1405,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 300.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
             (0.0, 0.0),
@@ -1433,7 +1423,7 @@ mod tests {
             let glyph = line.fragments[0].glyphs.first().expect("glyph");
             let x = (glyph.x as f32 + 1.0) as u32;
             let y = (line.y + line.height - 2.0) as u32;
-            pixel_at(&pixmap, x, y)
+            pixel_at(&canvas, x, y)
         };
         let first = sample(0);
         let second = sample(1);
@@ -1453,7 +1443,7 @@ mod tests {
         theme: &Theme,
         shared: &SharedImages,
         dir: std::path::PathBuf,
-        pixmap: &mut Pixmap,
+        canvas: &mut Canvas,
     ) -> f32 {
         renderer.set_media(Some(MediaContext::new(dir, shared.clone())));
         renderer.render(
@@ -1461,9 +1451,9 @@ mod tests {
             Frame {
                 doc,
                 scroll_y: 0.0,
-                width: pixmap.width() as f32,
-                height: pixmap.height() as f32,
-                pixmap,
+                width: canvas.width() as f32,
+                height: canvas.height() as f32,
+                canvas: &mut canvas.as_mut(),
                 theme,
             },
         )
@@ -1480,7 +1470,7 @@ mod tests {
         );
         let shared = SharedImages::default();
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(720, 420).expect("pixmap");
+        let mut canvas = Canvas::new(720, 420);
         let dir = std::env::temp_dir();
         let height = math_render(
             &mut renderer,
@@ -1489,7 +1479,7 @@ mod tests {
             &theme,
             &shared,
             dir,
-            &mut pixmap,
+            &mut canvas,
         );
         assert!(height > 0.0);
         let snapshot = renderer.snapshot().expect("snapshot");
@@ -1503,11 +1493,11 @@ mod tests {
         assert!(image.width() > 0 && image.height() > 0);
         assert!(image.pixels().chunks_exact(4).any(|px| px[3] > 0));
         assert!(shared.cached_media_count() >= 1, "formula not cached");
-        assert!(non_background_pixels(&pixmap, &theme) > 0);
+        assert!(non_background_pixels(&canvas, &theme) > 0);
 
         // A second frame reuses the same raster (same 10 MB LRU entry).
         let before = shared.cached_media_count();
-        let mut again = Pixmap::new(720, 420).expect("pixmap");
+        let mut again = Canvas::new(720, 420);
         let height_again = math_render(
             &mut renderer,
             &mut fonts,
@@ -1530,7 +1520,7 @@ mod tests {
         let doc = Document::parse("energy $e^{i\\pi}+1=0$\n");
         let shared = SharedImages::default();
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(640, 240).expect("pixmap");
+        let mut canvas = Canvas::new(640, 240);
         math_render(
             &mut renderer,
             &mut fonts,
@@ -1538,7 +1528,7 @@ mod tests {
             &theme,
             &shared,
             std::env::temp_dir(),
-            &mut pixmap,
+            &mut canvas,
         );
         let snapshot = renderer.snapshot().expect("snapshot");
         let line = snapshot
@@ -1554,7 +1544,7 @@ mod tests {
         assert!(!placement.display);
         assert!(placement.y >= 0.0, "inline raster has a negative offset");
         assert!(placement.h > 0.0);
-        assert!(non_background_pixels(&pixmap, &theme) > 0);
+        assert!(non_background_pixels(&canvas, &theme) > 0);
     }
 
     #[test]
@@ -1566,7 +1556,7 @@ mod tests {
         let doc = Document::parse("$$\n\\frac{1}{\\left(}\n$$\n");
         let shared = SharedImages::default();
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(520, 240).expect("pixmap");
+        let mut canvas = Canvas::new(520, 240);
         math_render(
             &mut renderer,
             &mut fonts,
@@ -1574,7 +1564,7 @@ mod tests {
             &theme,
             &shared,
             std::env::temp_dir(),
-            &mut pixmap,
+            &mut canvas,
         );
         let snapshot = renderer.snapshot().expect("snapshot");
         // Either the parser accepted the input (and rendered) or the fallback
@@ -1590,7 +1580,7 @@ mod tests {
             visible.contains("frac") || snapshot.lines.iter().any(|line| !line.maths.is_empty()),
             "formula content disappeared: {visible:?}"
         );
-        assert!(non_background_pixels(&pixmap, &theme) > 0);
+        assert!(non_background_pixels(&canvas, &theme) > 0);
     }
 
     #[test]
@@ -1602,7 +1592,7 @@ mod tests {
         let doc = Document::parse(include_str!("../../../fixtures/sample5.md"));
         let shared = SharedImages::default();
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(800, 3000).expect("pixmap");
+        let mut canvas = Canvas::new(800, 3000);
         math_render(
             &mut renderer,
             &mut fonts,
@@ -1610,7 +1600,7 @@ mod tests {
             &theme,
             &shared,
             std::env::temp_dir(),
-            &mut pixmap,
+            &mut canvas,
         );
         let placements: Vec<_> = renderer
             .snapshot()
@@ -1642,7 +1632,7 @@ mod tests {
         let theme = Theme::light();
         let doc = Document::parse("hello world\n");
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(300, 120).expect("pixmap");
+        let mut canvas = Canvas::new(300, 120);
         renderer.render(
             &mut fonts,
             Frame {
@@ -1650,7 +1640,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 300.0,
                 height: 120.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1692,7 +1682,7 @@ mod tests {
         let theme = Theme::light();
         let doc = Document::parse("# chunk head\n\nbody text\n");
         let mut renderer = Renderer::new();
-        let mut pixmap = Pixmap::new(400, 200).expect("pixmap");
+        let mut canvas = Canvas::new(400, 200);
         renderer.render_in_marked_offset(
             &mut fonts,
             Frame {
@@ -1700,7 +1690,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 400.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
             (0.0, 100.0),
@@ -1769,7 +1759,7 @@ mod tests {
             std::env::temp_dir(),
             shared.clone(),
         )));
-        let mut pixmap = Pixmap::new(640, 300).expect("pixmap");
+        let mut canvas = Canvas::new(640, 300);
         renderer.render(
             &mut fonts,
             Frame {
@@ -1777,7 +1767,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 640.0,
                 height: 300.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1808,7 +1798,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 640.0,
                 height: 300.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1845,7 +1835,7 @@ mod tests {
             std::env::temp_dir(),
             shared.clone(),
         )));
-        let mut pixmap = Pixmap::new(480, 200).expect("pixmap");
+        let mut canvas = Canvas::new(480, 200);
         renderer.render(
             &mut fonts,
             Frame {
@@ -1853,7 +1843,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 480.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1878,7 +1868,7 @@ mod tests {
         let media = MediaContext::new(std::env::temp_dir(), shared.clone());
         let mut renderer = Renderer::new();
         renderer.set_media(Some(media));
-        let mut pixmap = Pixmap::new(600, 400).expect("pixmap");
+        let mut canvas = Canvas::new(600, 400);
         renderer.render(
             &mut fonts,
             Frame {
@@ -1886,7 +1876,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 600.0,
                 height: 400.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1902,7 +1892,7 @@ mod tests {
         let image = crate::media::render_svg(&svg, request.width, request.height).expect("svg");
         assert!(shared.insert_mermaid(request.key, image));
         renderer.clear_layout();
-        let mut pixmap = Pixmap::new(600, 400).expect("pixmap");
+        let mut canvas = Canvas::new(600, 400);
         let height = renderer.render(
             &mut fonts,
             Frame {
@@ -1910,7 +1900,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 600.0,
                 height: 400.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1945,7 +1935,7 @@ mod tests {
             std::env::temp_dir(),
             shared.clone(),
         )));
-        let mut pixmap = Pixmap::new(600, 400).expect("pixmap");
+        let mut canvas = Canvas::new(600, 400);
         renderer.render(
             &mut fonts,
             Frame {
@@ -1953,7 +1943,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 600.0,
                 height: 400.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -1977,7 +1967,7 @@ mod tests {
             std::env::temp_dir(),
             placeholder.clone(),
         )));
-        let mut pixmap = Pixmap::new(500, 300).expect("pixmap");
+        let mut canvas = Canvas::new(500, 300);
         renderer.render(
             &mut fonts,
             Frame {
@@ -1985,7 +1975,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 500.0,
                 height: 300.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -2010,7 +2000,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 500.0,
                 height: 300.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -2035,7 +2025,7 @@ mod tests {
             std::env::temp_dir(),
             SharedImages::default(),
         )));
-        let mut pixmap = Pixmap::new(600, 400).expect("pixmap");
+        let mut canvas = Canvas::new(600, 400);
         renderer.render(
             &mut fonts,
             Frame {
@@ -2043,7 +2033,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 600.0,
                 height: 400.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -2073,7 +2063,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 600.0,
                 height: 400.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -2098,7 +2088,7 @@ mod tests {
             std::env::temp_dir(),
             shared.clone(),
         )));
-        let mut pixmap = Pixmap::new(500, 300).expect("pixmap");
+        let mut canvas = Canvas::new(500, 300);
         renderer.render(
             &mut fonts,
             Frame {
@@ -2106,7 +2096,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 500.0,
                 height: 300.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );
@@ -2123,7 +2113,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 500.0,
                 height: 300.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
         );

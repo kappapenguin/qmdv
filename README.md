@@ -221,13 +221,13 @@ Windows 11 / Ryzen 環境での実測例（`--bench-startup`、リリースビ�
 
 | 対象 | 起動（テキスト初回描画） | RAM |
 | --- | --- | --- |
-| 通常の Markdown | 約 60〜70 ms | 約 28 MB（Private 約 11 MB） |
+| 通常の Markdown | 約 54〜62 ms | 約 24.7 MB（Private 約 7.8 MB） |
 | 数式入り Markdown | 約 48〜54 ms | 約 26 MB |
 | Mermaid 入り Markdown | 約 51〜58 ms | 約 27 MB |
 | ハイライト/WebView 利用時（親プロセス） | — | 約 35〜40 MB |
 | 1MB の Markdown（AST 描画） | 約 110〜125 ms | 約 37〜43 MB |
 | 2MB の Markdown（チャンク描画） | 約 98〜112 ms | 約 31.5〜31.9 MB |
-| 8MB の Markdown（チャンク描画） | 約 213〜227 ms | 約 44.5〜44.6 MB |
+| 8MB の Markdown（チャンク描画） | 約 175〜218 ms | 約 44.2〜44.4 MB |
 
 16MiB を超える Markdown と巨大コードファイルは、仮想化コードビュー（約 30〜46 MB）で表示します。
 

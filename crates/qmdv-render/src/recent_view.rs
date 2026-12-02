@@ -5,8 +5,8 @@
 //! unit-tested headlessly; drawing uses the shared glyph cache and embedded
 //! icons.
 
+use crate::canvas::CanvasMut;
 use qmdv_core::recent::RecentEntry;
-use tiny_skia::Pixmap;
 
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
@@ -218,7 +218,7 @@ fn wrap_message(text: &str, font_size: f32, width: f32) -> Vec<String> {
 /// Draw the recent-items view (opaque background, title, rows / empty state).
 pub fn draw_recent_view(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     view: &RecentView,
     theme: &Theme,
     hover: Option<usize>,
@@ -228,11 +228,11 @@ pub fn draw_recent_view(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    let clip = Clip::from_rect(rect, pixmap);
+    let clip = Clip::from_rect(rect, canvas);
 
     // Opaque background: this view replaces the document body.
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -246,7 +246,7 @@ pub fn draw_recent_view(
     let title_y = view.title_rect.y + (view.title_rect.height - title_text_height).max(0.0) * 0.5;
     draw_text(
         fonts,
-        pixmap,
+        canvas,
         UiText {
             text: "最近のアクセス",
             x: rect.x + style.padding,
@@ -290,7 +290,7 @@ pub fn draw_recent_view(
             }
             draw_text(
                 fonts,
-                pixmap,
+                canvas,
                 UiText {
                     text: line,
                     x: rect.x + style.padding,
@@ -322,11 +322,11 @@ pub fn draw_recent_view(
             continue;
         }
         let row_clip_rect = Rect::new(rect.x, row_top, rect.width, row_bottom - row_top);
-        let row_clip = Clip::from_rect(row_clip_rect, pixmap);
+        let row_clip = Clip::from_rect(row_clip_rect, canvas);
 
         if hover == Some(row.index) {
             fill_rect(
-                pixmap,
+                canvas,
                 rect.x,
                 top,
                 rect.width,
@@ -343,7 +343,7 @@ pub fn draw_recent_view(
         // it cannot bleed over the title band when the list is scrolled.
         if icon_y >= content_top && icon_y + icon_size <= content_bottom {
             draw_icon(
-                pixmap,
+                canvas,
                 entry_icon(row.entry.is_dir),
                 icon_x,
                 icon_y,
@@ -361,7 +361,7 @@ pub fn draw_recent_view(
         let name_clip_width = (right - text_x).max(0.0);
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: &name,
                 x: text_x,
@@ -383,7 +383,7 @@ pub fn draw_recent_view(
         if !parent.is_empty() && parent_width > 1.0 {
             draw_text(
                 fonts,
-                pixmap,
+                canvas,
                 UiText {
                     text: &parent,
                     x: parent_x,
@@ -405,6 +405,8 @@ pub fn draw_recent_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
+    use crate::theme::Color;
     use std::path::PathBuf;
 
     fn entry(name: &str, is_dir: bool) -> RecentEntry {
@@ -514,18 +516,16 @@ mod tests {
         let style = RecentViewStyle::default();
         let items = entries(3);
         let view = RecentView::compute(Rect::new(0.0, 0.0, 300.0, 200.0), &items, 0.0, style);
-        let mut pixmap = Pixmap::new(320, 220).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(255, 0, 255, 255));
-        draw_recent_view(&mut fonts, &mut pixmap, &view, &theme, Some(1));
+        let mut canvas = Canvas::new(320, 220);
+        canvas.fill(Color::rgb(255, 0, 255));
+        draw_recent_view(&mut fonts, &mut canvas.as_mut(), &view, &theme, Some(1));
         // The view rect is covered by the opaque theme background.
-        let index = ((10 * pixmap.width() + 10) as usize) * 4;
-        let pixel = &pixmap.data()[index..index + 4];
+        let pixel = canvas.pixel(10, 10).expect("pixel");
         assert_eq!(
-            &pixel[..3],
-            &[theme.background.r, theme.background.g, theme.background.b]
+            pixel,
+            [theme.background.r, theme.background.g, theme.background.b]
         );
         // Pixels outside the view rect are untouched.
-        let outside = (200 * pixmap.width() + 310) as usize * 4;
-        assert_eq!(&pixmap.data()[outside..outside + 3], [255, 0, 255]);
+        assert_eq!(canvas.pixel(310, 200), Some([255, 0, 255]));
     }
 }

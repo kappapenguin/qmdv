@@ -4,7 +4,7 @@
 //! independent (estimated glyph widths) so it can be tested headlessly; the
 //! labels are rasterized with the shared glyph cache in [`draw_context_menu`].
 
-use tiny_skia::Pixmap;
+use crate::canvas::CanvasMut;
 
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
@@ -184,7 +184,7 @@ impl ContextMenu {
 /// Draw the context menu (rectangle, border, rows and hover highlight).
 pub fn draw_context_menu(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     menu: &ContextMenu,
     style: ContextMenuStyle,
     theme: &Theme,
@@ -193,9 +193,9 @@ pub fn draw_context_menu(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    let clip = Clip::from_rect(rect, pixmap);
+    let clip = Clip::from_rect(rect, canvas);
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -211,7 +211,7 @@ pub fn draw_context_menu(
         Rect::new(rect.x + rect.width - 1.0, rect.y, 1.0, rect.height),
     ] {
         fill_rect(
-            pixmap,
+            canvas,
             edge.x,
             edge.y,
             edge.width,
@@ -228,7 +228,7 @@ pub fn draw_context_menu(
         };
         if menu.hover == Some(index) && item.enabled {
             fill_rect(
-                pixmap,
+                canvas,
                 row.x,
                 row.y,
                 row.width,
@@ -246,7 +246,7 @@ pub fn draw_context_menu(
         let text_y = row.y + (row.height - text_height) * 0.5;
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: &item.label,
                 x: text_x,

@@ -6,8 +6,8 @@
 //! labels with the shared glyph cache. Values and shortcut labels are read from
 //! [`qmdv_core::settings::Settings`]; the app applies the actions.
 
+use crate::canvas::CanvasMut;
 use qmdv_core::settings::{Settings, StartupMode, ThemeMode};
-use tiny_skia::Pixmap;
 
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
@@ -490,7 +490,7 @@ fn contains(rect: Rect, x: f32, y: f32) -> bool {
 /// a status line (save failure / duplicate shortcut) drawn in the footer.
 pub fn draw_settings_panel(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     panel: &SettingsPanel,
     settings: &Settings,
     capture: Option<&str>,
@@ -499,10 +499,10 @@ pub fn draw_settings_panel(
 ) {
     let style = panel.style;
     let rect = panel.rect;
-    let panel_clip = Clip::from_rect(rect, pixmap);
+    let panel_clip = Clip::from_rect(rect, canvas);
     // Opaque card: the document below must not show through.
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -512,7 +512,7 @@ pub fn draw_settings_panel(
     );
     // Title strip + 1px border.
     fill_rect(
-        pixmap,
+        canvas,
         panel.title_rect.x,
         panel.title_rect.y,
         panel.title_rect.width,
@@ -521,7 +521,7 @@ pub fn draw_settings_panel(
         &panel_clip,
     );
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         panel.title_rect.y + panel.title_rect.height - 1.0,
         rect.width,
@@ -530,7 +530,7 @@ pub fn draw_settings_panel(
         &panel_clip,
     );
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -539,7 +539,7 @@ pub fn draw_settings_panel(
         &panel_clip,
     );
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y + rect.height - 1.0,
         rect.width,
@@ -548,7 +548,7 @@ pub fn draw_settings_panel(
         &panel_clip,
     );
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         1.0,
@@ -557,7 +557,7 @@ pub fn draw_settings_panel(
         &panel_clip,
     );
     fill_rect(
-        pixmap,
+        canvas,
         rect.x + rect.width - 1.0,
         rect.y,
         1.0,
@@ -570,7 +570,7 @@ pub fn draw_settings_panel(
     let title_height = (style.title_font_size * 1.3).max(1.0);
     draw_text(
         fonts,
-        pixmap,
+        canvas,
         UiText {
             text: "設定",
             x: rect.x + style.padding,
@@ -586,7 +586,7 @@ pub fn draw_settings_panel(
         let hint_width = estimate_text_width(hint, style.font_size);
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: hint,
                 x: rect.x + rect.width - style.padding - hint_width,
@@ -611,7 +611,7 @@ pub fn draw_settings_panel(
         {
             continue;
         }
-        let clip = Clip::from_rect(intersect(item_rect, panel.content_rect), pixmap);
+        let clip = Clip::from_rect(intersect(item_rect, panel.content_rect), canvas);
         let background = match &item.action {
             SettingsAction::SetTheme(mode) => {
                 if *mode == settings.theme {
@@ -640,7 +640,7 @@ pub fn draw_settings_panel(
         };
         if let Some(color) = background {
             fill_rect(
-                pixmap,
+                canvas,
                 item_rect.x,
                 item_rect.y,
                 item_rect.width,
@@ -699,7 +699,7 @@ pub fn draw_settings_panel(
         };
         draw_centered(
             fonts,
-            pixmap,
+            canvas,
             &item_rect,
             &text,
             style.font_size,
@@ -732,7 +732,7 @@ pub fn draw_settings_panel(
         };
         draw_aligned(
             fonts,
-            pixmap,
+            canvas,
             row_rect,
             text,
             style.font_size,
@@ -748,9 +748,9 @@ pub fn draw_settings_panel(
         .or_else(|| capture.map(|_| ("キーを押してください…（Esc でキャンセル）", theme.link)));
     if let Some((text, color)) = footer_text {
         let footer = panel.footer_rect;
-        let footer_clip = Clip::from_rect(footer, pixmap);
+        let footer_clip = Clip::from_rect(footer, canvas);
         fill_rect(
-            pixmap,
+            canvas,
             footer.x,
             footer.y,
             footer.width,
@@ -760,7 +760,7 @@ pub fn draw_settings_panel(
         );
         draw_aligned(
             fonts,
-            pixmap,
+            canvas,
             Rect::new(
                 footer.x + style.padding * 0.5,
                 footer.y,
@@ -807,7 +807,7 @@ fn intersect(a: Rect, b: Rect) -> Rect {
 
 fn draw_centered(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     rect: &Rect,
     text: &str,
     font_size: f32,
@@ -816,7 +816,7 @@ fn draw_centered(
 ) {
     draw_aligned(
         fonts,
-        pixmap,
+        canvas,
         *rect,
         text,
         font_size,
@@ -829,7 +829,7 @@ fn draw_centered(
 #[allow(clippy::too_many_arguments)]
 fn draw_aligned(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     rect: Rect,
     text: &str,
     font_size: f32,
@@ -849,7 +849,7 @@ fn draw_aligned(
     };
     draw_text(
         fonts,
-        pixmap,
+        canvas,
         UiText {
             text,
             x,

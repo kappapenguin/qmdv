@@ -30,6 +30,7 @@ use qmdv_core::settings::{
 use qmdv_core::tabs::{TabId, TabKind, TabSet};
 use qmdv_core::tree::{path_key as normalize_path_key, path_starts_with, TreeState};
 use qmdv_highlight::{HighlightJob, Highlighter, MAX_CHECKPOINT_FILE_BYTES, MAX_FULL_FILE_BYTES};
+use qmdv_render::canvas::CanvasMut;
 use qmdv_render::context_menu::{
     draw_context_menu, ContextMenu, ContextMenuStyle, MenuAction, MenuItem,
 };
@@ -56,7 +57,6 @@ use qmdv_render::{
     MathRequest, MediaContext, MermaidRequest, Rect, Renderer, Selection, SharedImages, Theme,
     TAB_WIDTH,
 };
-use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -1875,7 +1875,6 @@ struct WindowState {
     last_scale: f32,
     physical_w: u32,
     physical_h: u32,
-    pixmap: Option<Pixmap>,
     surface_size: (u32, u32),
     cursor: (f32, f32),
     modifiers: ModifiersState,
@@ -2030,7 +2029,6 @@ impl WindowState {
             last_scale: scale,
             physical_w: size.width.max(1),
             physical_h: size.height.max(1),
-            pixmap: None,
             surface_size: (0, 0),
             cursor: (0.0, 0.0),
             modifiers: ModifiersState::default(),
@@ -3992,7 +3990,7 @@ impl WindowState {
         let autoscroll_radius = self.autoscroll_indicator_radius();
         let menu_style = ContextMenuStyle::from_theme(&self.theme);
         let context_menu = self.context_menu.clone();
-        // Computed before the pixmap borrow: the panel geometry needs `self`.
+        // Computed before the canvas borrow: the panel geometry needs `self`.
         let settings_panel = if self.settings_open {
             Some(self.settings_panel(settings))
         } else {
@@ -4030,26 +4028,28 @@ impl WindowState {
             });
         self.tooltip_visible = hover_tooltip.is_some();
 
-        let needs_pixmap = self
-            .pixmap
-            .as_ref()
-            .map(|p| (p.width(), p.height()) != (self.physical_w, self.physical_h))
-            .unwrap_or(true);
-        if needs_pixmap {
-            self.pixmap = Pixmap::new(self.physical_w, self.physical_h);
-        }
-        let Some(pixmap) = self.pixmap.as_mut() else {
+        let Some(w) = NonZeroU32::new(self.physical_w) else {
             return;
         };
+        let Some(h) = NonZeroU32::new(self.physical_h) else {
+            return;
+        };
+        if self.surface_size != (self.physical_w, self.physical_h) {
+            if let Err(e) = self.surface.resize(w, h) {
+                eprintln!("qmdv: surface resize failed: {e}");
+                return;
+            }
+            self.surface_size = (self.physical_w, self.physical_h);
+        }
+        let Ok(mut buffer) = self.surface.buffer_mut() else {
+            eprintln!("qmdv: failed to acquire the window buffer");
+            return;
+        };
+        let canvas = &mut CanvasMut::new(self.physical_w, self.physical_h, &mut buffer);
 
         if !fonts_loaded {
             // First frame: background only (fonts are loaded lazily afterwards).
-            pixmap.fill(tiny_skia::Color::from_rgba8(
-                self.theme.background.r,
-                self.theme.background.g,
-                self.theme.background.b,
-                self.theme.background.a,
-            ));
+            canvas.fill(self.theme.background);
         } else {
             // Clone the Arc (cheap) before borrowing the renderer; the job may
             // still be in flight, in which case the code view draws plain text.
@@ -4077,7 +4077,7 @@ impl WindowState {
                                     scroll_y,
                                     width: content_w,
                                     height: content_h,
-                                    pixmap,
+                                    canvas: &mut canvas.reborrow(),
                                     theme: &self.theme,
                                 },
                                 (content_rect.x, content_rect.y),
@@ -4104,7 +4104,7 @@ impl WindowState {
                                     scroll_y: local_scroll,
                                     width: content_w,
                                     height: content_h,
-                                    pixmap,
+                                    canvas: &mut canvas.reborrow(),
                                     theme: &theme,
                                 },
                                 (content_rect.x, content_rect.y),
@@ -4114,12 +4114,7 @@ impl WindowState {
                             );
                             view.apply_measured(renderer);
                         } else {
-                            pixmap.fill(tiny_skia::Color::from_rgba8(
-                                theme.background.r,
-                                theme.background.g,
-                                theme.background.b,
-                                theme.background.a,
-                            ));
+                            canvas.fill(theme.background);
                         }
                     } else {
                         renderer.render_in_marked(
@@ -4129,7 +4124,7 @@ impl WindowState {
                                 scroll_y,
                                 width: content_w,
                                 height: content_h,
-                                pixmap,
+                                canvas: &mut canvas.reborrow(),
                                 theme: &self.theme,
                             },
                             (content_rect.x, content_rect.y),
@@ -4139,15 +4134,10 @@ impl WindowState {
                     }
                 }
             } else {
-                pixmap.fill(tiny_skia::Color::from_rgba8(
-                    self.theme.background.r,
-                    self.theme.background.g,
-                    self.theme.background.b,
-                    self.theme.background.a,
-                ));
+                canvas.fill(self.theme.background);
             }
 
-            draw_tab_bar_at(fonts, pixmap, &items, &layout, &self.theme, tab_bar_top);
+            draw_tab_bar_at(fonts, canvas, &items, &layout, &self.theme, tab_bar_top);
             // Sidebar-open button at the left of the tab bar (drawer closed).
             if let Some(rect) = tab_toggle_rect {
                 let hovered = self
@@ -4155,7 +4145,7 @@ impl WindowState {
                     .is_some_and(|target| target.key == HoverKey::SidebarToggle);
                 if hovered {
                     fill_area(
-                        pixmap,
+                        canvas,
                         rect.x,
                         rect.y,
                         rect.width,
@@ -4165,7 +4155,7 @@ impl WindowState {
                 }
                 let icon_size = (rect.width.min(rect.height) * 0.6).max(1.0);
                 draw_icon(
-                    pixmap,
+                    canvas,
                     Icon::PanelLeftOpen,
                     rect.x + (rect.width - icon_size) * 0.5,
                     rect.y + (rect.height - icon_size) * 0.5,
@@ -4177,17 +4167,17 @@ impl WindowState {
                     },
                 );
             }
-            draw_toolbar(pixmap, &toolbar_layout, toolbar_hover, &self.theme);
+            draw_toolbar(canvas, &toolbar_layout, toolbar_hover, &self.theme);
 
             // The recent view is opaque and covers the document body; it is
             // painted after the document and tab bar, before the search bar.
             if let Some(view) = recent_view.as_ref() {
-                draw_recent_view(fonts, pixmap, view, &self.theme, self.recent_hover);
+                draw_recent_view(fonts, canvas, view, &self.theme, self.recent_hover);
             }
 
             if sidebar_available && self.sidebar_open {
                 fill_area(
-                    pixmap,
+                    canvas,
                     splitter_rect.x,
                     splitter_rect.y,
                     splitter_rect.width,
@@ -4198,7 +4188,7 @@ impl WindowState {
                 match sidebar_mode {
                     SidebarMode::Tree if self.tree_root.is_some() => draw_sidebar(
                         fonts,
-                        pixmap,
+                        canvas,
                         self.sidebar.rows(),
                         sidebar_selected.as_deref(),
                         tree_scroll,
@@ -4211,7 +4201,7 @@ impl WindowState {
                     ),
                     SidebarMode::Tree => draw_outline(
                         fonts,
-                        pixmap,
+                        canvas,
                         &[],
                         tree_scroll,
                         sidebar_rect,
@@ -4223,7 +4213,7 @@ impl WindowState {
                     ),
                     SidebarMode::Outline => draw_outline(
                         fonts,
-                        pixmap,
+                        canvas,
                         &outline_rows,
                         tree_scroll,
                         sidebar_rect,
@@ -4238,7 +4228,7 @@ impl WindowState {
             if self.search.open {
                 draw_search_bar(
                     fonts,
-                    pixmap,
+                    canvas,
                     &search_layout,
                     &self.theme,
                     search_text,
@@ -4251,7 +4241,7 @@ impl WindowState {
                 if let Some(geometry) = scrollbar_geometry.as_ref() {
                     let hovered = self.scrollbar_hover || self.scrollbar_drag.is_some();
                     draw_scrollbar(
-                        pixmap,
+                        canvas,
                         geometry,
                         hovered,
                         self.scrollbar_drag.is_some(),
@@ -4267,7 +4257,7 @@ impl WindowState {
         if fonts_loaded {
             if let Some(session) = self.autoscroll {
                 draw_autoscroll_indicator_in(
-                    pixmap,
+                    canvas,
                     session.anchor.0,
                     session.anchor.1,
                     autoscroll_radius,
@@ -4280,7 +4270,7 @@ impl WindowState {
         // The context menu floats above every other surface.
         if fonts_loaded {
             if let Some((menu, _)) = context_menu.as_ref() {
-                draw_context_menu(fonts, pixmap, menu, menu_style, &self.theme);
+                draw_context_menu(fonts, canvas, menu, menu_style, &self.theme);
             }
         }
 
@@ -4289,7 +4279,7 @@ impl WindowState {
             if let Some(panel) = settings_panel.as_ref() {
                 draw_settings_panel(
                     fonts,
-                    pixmap,
+                    canvas,
                     panel,
                     settings,
                     self.settings_capture.as_deref(),
@@ -4302,16 +4292,16 @@ impl WindowState {
         // Code-copy toast, then the hover tooltip on top of everything.
         if fonts_loaded {
             if let Some(notice) = notice.as_ref() {
-                draw_tooltip(fonts, pixmap, notice, &self.theme, tooltip_style);
+                draw_tooltip(fonts, canvas, notice, &self.theme, tooltip_style);
             }
             if let Some(tooltip) = hover_tooltip.as_ref() {
-                draw_tooltip(fonts, pixmap, tooltip, &self.theme, tooltip_style);
+                draw_tooltip(fonts, canvas, tooltip, &self.theme, tooltip_style);
             }
         }
         // Cache the resolved selection for copy/context-menu availability. The
         // document-space coordinates survive scrolling and are re-resolved
         // against the snapshot laid out by this frame. Field access (instead of
-        // `&mut self`) keeps the pixmap borrow above intact.
+        // `&mut self`) keeps the canvas borrow above intact.
         self.selection = match (self.selection_anchor, self.selection_focus) {
             (Some(anchor), Some(focus)) => self
                 .tabs
@@ -4325,32 +4315,8 @@ impl WindowState {
             _ => None,
         };
 
-        let surface = &mut self.surface;
-        let Some(w) = NonZeroU32::new(self.physical_w) else {
-            return;
-        };
-        let Some(h) = NonZeroU32::new(self.physical_h) else {
-            return;
-        };
-        if self.surface_size != (self.physical_w, self.physical_h) {
-            if let Err(e) = surface.resize(w, h) {
-                eprintln!("qmdv: surface resize failed: {e}");
-                return;
-            }
-            self.surface_size = (self.physical_w, self.physical_h);
-        }
-        let Ok(mut buffer) = surface.buffer_mut() else {
-            eprintln!("qmdv: failed to acquire the window buffer");
-            return;
-        };
-
-        // The pixmap already lives in physical pixels: copy it 1:1 in row-major
-        // order. No logical→physical upscale (that was the source of the
-        // blurry text on 125% / 150% Windows displays).
-        let data = pixmap.data();
-        for (pixel, rgba) in buffer.iter_mut().zip(data.chunks_exact(4)) {
-            *pixel = (u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]);
-        }
+        // The canvas wrote straight into softbuffer's XRGB buffer: present it
+        // without any per-frame RGBA→u32 conversion.
         buffer.present().ok();
 
         // Measurements may have changed the document height; re-clamp and

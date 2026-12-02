@@ -18,6 +18,7 @@ use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Wrap};
 use qmdv_core::lines::LineSource;
 use qmdv_highlight::{HighlightJob, HighlightStyle, StyledSpan};
 
+use crate::canvas::CanvasMut;
 use crate::fonts::Fonts;
 use crate::layout::{Fragment, Glyph, Line, TextStyle};
 use crate::theme::{Color, Theme};
@@ -595,7 +596,7 @@ pub(crate) fn shape_code_row(fonts: &mut Fonts, spec: CodeRowSpec<'_>, out: &mut
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_code_gutter(
     fonts: &mut Fonts,
-    pixmap: &mut tiny_skia::Pixmap,
+    canvas: &mut CanvasMut<'_>,
     gutter: &[GutterEntry],
     theme: &Theme,
     font_size: f32,
@@ -608,7 +609,7 @@ pub(crate) fn draw_code_gutter(
     // Gutter background and separator stay fixed while the text scrolls
     // horizontally.
     fill_area(
-        pixmap,
+        canvas,
         origin.0,
         clip.y,
         gutter_width,
@@ -616,7 +617,7 @@ pub(crate) fn draw_code_gutter(
         theme.code_bg,
     );
     fill_area(
-        pixmap,
+        canvas,
         origin.0 + gutter_width - 1.0,
         clip.y,
         1.0,
@@ -638,7 +639,7 @@ pub(crate) fn draw_code_gutter(
         let y = top + (line_height - text_height) * 0.5;
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: &text,
                 x,
@@ -685,6 +686,7 @@ pub(crate) fn code_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
     use crate::selection::{text_for, Selection, TextPos};
     use crate::Renderer;
 
@@ -945,7 +947,7 @@ mod tests {
         let source = LineSource::from_text("fn main() { let s = \"hello\"; }");
         let job = highlighter.prepare(&source, syntax, false, true);
         let mut renderer = Renderer::new();
-        let mut pixmap = tiny_skia::Pixmap::new(600, 200).expect("pixmap");
+        let mut canvas = Canvas::new(600, 200);
         renderer.render_code(
             &mut fonts,
             crate::CodeFrame {
@@ -956,7 +958,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 600.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
             (0.0, 0.0),
@@ -964,10 +966,17 @@ mod tests {
             &crate::Highlights::default(),
         );
         let bg = theme.background;
-        let drawn = pixmap
-            .data()
-            .chunks_exact(4)
-            .filter(|px| px[0] != bg.r || px[1] != bg.g || px[2] != bg.b)
+        let drawn = canvas
+            .pixels()
+            .iter()
+            .filter(|&&pixel| {
+                let [r, g, b] = [
+                    ((pixel >> 16) & 0xff) as u8,
+                    ((pixel >> 8) & 0xff) as u8,
+                    (pixel & 0xff) as u8,
+                ];
+                r != bg.r || g != bg.g || b != bg.b
+            })
             .count();
         assert!(drawn > 0, "code view rendered no pixels");
         let snapshot = renderer.snapshot().expect("snapshot");
@@ -992,7 +1001,7 @@ mod tests {
         let theme = Theme::light();
         let source = LineSource::from_text("hello\nworld\n");
         let mut renderer = Renderer::new();
-        let mut pixmap = tiny_skia::Pixmap::new(400, 200).expect("pixmap");
+        let mut canvas = Canvas::new(400, 200);
         let result = renderer.render_code(
             &mut fonts,
             crate::CodeFrame {
@@ -1003,7 +1012,7 @@ mod tests {
                 scroll_y: 0.0,
                 width: 400.0,
                 height: 200.0,
-                pixmap: &mut pixmap,
+                canvas: &mut canvas.as_mut(),
                 theme: &theme,
             },
             (0.0, 0.0),

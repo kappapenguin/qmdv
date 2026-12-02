@@ -2825,7 +2825,6 @@ dependencies = [
  "rfd",
  "serde_json",
  "softbuffer",
- "tiny-skia",
  "windows-sys 0.59.0",
  "winit",
  "wry",

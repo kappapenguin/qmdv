@@ -4,7 +4,7 @@
 //! horizontally centred on it and clamped to the window. Geometry is computed
 //! without fonts so it can be unit-tested headlessly.
 
-use tiny_skia::Pixmap;
+use crate::canvas::CanvasMut;
 
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
@@ -126,7 +126,7 @@ pub fn compute(
 /// Draw a tooltip box and its text.
 pub fn draw_tooltip(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     tooltip: &Tooltip,
     theme: &Theme,
     style: TooltipStyle,
@@ -142,10 +142,10 @@ pub fn draw_tooltip(
     if !rect.x.is_finite() || !rect.y.is_finite() {
         return;
     }
-    let clip = Clip::from_rect(rect, pixmap);
+    let clip = Clip::from_rect(rect, canvas);
 
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -155,9 +155,9 @@ pub fn draw_tooltip(
     );
     // 1px outline (top / bottom / left / right).
     let border = theme.menu_border;
-    fill_rect(pixmap, rect.x, rect.y, rect.width, 1.0, border, &clip);
+    fill_rect(canvas, rect.x, rect.y, rect.width, 1.0, border, &clip);
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y + rect.height - 1.0,
         rect.width,
@@ -165,9 +165,9 @@ pub fn draw_tooltip(
         border,
         &clip,
     );
-    fill_rect(pixmap, rect.x, rect.y, 1.0, rect.height, border, &clip);
+    fill_rect(canvas, rect.x, rect.y, 1.0, rect.height, border, &clip);
     fill_rect(
-        pixmap,
+        canvas,
         rect.x + rect.width - 1.0,
         rect.y,
         1.0,
@@ -181,7 +181,7 @@ pub fn draw_tooltip(
     let text_y = rect.y + (rect.height - text_height) * 0.5;
     draw_text(
         fonts,
-        pixmap,
+        canvas,
         crate::ui::UiText {
             text: &tooltip.text,
             x: rect.x + style.padding_x.max(0.0),
@@ -201,6 +201,7 @@ pub fn draw_tooltip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
 
     fn fonts() -> Option<Fonts> {
         let mut fonts = Fonts::new();
@@ -287,21 +288,19 @@ mod tests {
             120.0,
             style,
         );
-        let mut pixmap = Pixmap::new(200, 120).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(
-            theme.background.r,
-            theme.background.g,
-            theme.background.b,
-            255,
-        ));
-        draw_tooltip(&mut fonts, &mut pixmap, &tooltip, &theme, style);
-        let painted = pixmap
-            .data()
-            .chunks_exact(4)
-            .filter(|px| {
-                px[0] != theme.background.r
-                    || px[1] != theme.background.g
-                    || px[2] != theme.background.b
+        let mut canvas = Canvas::new(200, 120);
+        canvas.fill(theme.background);
+        draw_tooltip(&mut fonts, &mut canvas.as_mut(), &tooltip, &theme, style);
+        let painted = canvas
+            .pixels()
+            .iter()
+            .filter(|&&pixel| {
+                let [r, g, b] = [
+                    ((pixel >> 16) & 0xff) as u8,
+                    ((pixel >> 8) & 0xff) as u8,
+                    (pixel & 0xff) as u8,
+                ];
+                r != theme.background.r || g != theme.background.g || b != theme.background.b
             })
             .count();
         assert!(painted > 0, "tooltip drew nothing");

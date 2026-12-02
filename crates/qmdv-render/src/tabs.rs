@@ -4,7 +4,7 @@
 //! actual text rasterization happens in [`draw_tab_bar`] through the shared
 //! glyph cache. The app owns the mapping from tab indices to its tab ids.
 
-use tiny_skia::Pixmap;
+use crate::canvas::CanvasMut;
 
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
@@ -194,22 +194,22 @@ impl TabBarLayout {
     }
 }
 
-/// Draw the tab bar into `pixmap`. The bar is drawn at `origin_y` (the toolbar
+/// Draw the tab bar into `canvas`. The bar is drawn at `origin_y` (the toolbar
 /// occupies the strip above it); `origin_y` is 0 in the plain test layout.
 pub fn draw_tab_bar(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     items: &[TabBarItem],
     layout: &TabBarLayout,
     theme: &Theme,
 ) {
-    draw_tab_bar_at(fonts, pixmap, items, layout, theme, 0.0);
+    draw_tab_bar_at(fonts, canvas, items, layout, theme, 0.0);
 }
 
 /// Draw the tab bar at `origin_y` in device logical pixels.
 pub fn draw_tab_bar_at(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     items: &[TabBarItem],
     layout: &TabBarLayout,
     theme: &Theme,
@@ -217,9 +217,9 @@ pub fn draw_tab_bar_at(
 ) {
     let style = layout.style;
     let bar_width = layout.width;
-    let bar_clip = Clip::from_rect(Rect::new(0.0, origin_y, bar_width, style.height), pixmap);
+    let bar_clip = Clip::from_rect(Rect::new(0.0, origin_y, bar_width, style.height), canvas);
     fill_rect(
-        pixmap,
+        canvas,
         0.0,
         origin_y,
         bar_width,
@@ -239,10 +239,10 @@ pub fn draw_tab_bar_at(
         };
         let clip = Clip::from_rect(
             Rect::new(tab.rect.x, origin_y, tab.visible_width, style.height),
-            pixmap,
+            canvas,
         );
         fill_rect(
-            pixmap,
+            canvas,
             tab.rect.x,
             origin_y,
             tab.visible_width,
@@ -271,7 +271,7 @@ pub fn draw_tab_bar_at(
         let text_y = origin_y + (style.height - style.font_size * 1.3) * 0.5;
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: &item.title,
                 x: text_x,
@@ -291,7 +291,7 @@ pub fn draw_tab_bar_at(
             );
             draw_text(
                 fonts,
-                pixmap,
+                canvas,
                 UiText {
                     text: "\u{25cf}",
                     x: tab.close.x - marker_width,
@@ -312,7 +312,7 @@ pub fn draw_tab_bar_at(
             );
             draw_text(
                 fonts,
-                pixmap,
+                canvas,
                 UiText {
                     text: "\u{00d7}",
                     x: tab.close.x + 2.0,
@@ -327,9 +327,9 @@ pub fn draw_tab_bar_at(
 
     // Bottom border of the bar.
     let border = Rect::new(0.0, origin_y + style.height - 1.0, bar_width, 1.0);
-    let border_clip = Clip::from_rect(border, pixmap);
+    let border_clip = Clip::from_rect(border, canvas);
     fill_rect(
-        pixmap,
+        canvas,
         border.x,
         border.y,
         border.width,

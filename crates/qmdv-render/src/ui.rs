@@ -2,8 +2,8 @@
 //! as the document renderer.
 
 use cosmic_text::{Attrs, Buffer, Metrics, Shaping, Wrap};
-use tiny_skia::Pixmap;
 
+use crate::canvas::CanvasMut;
 use crate::draw::{draw_cached_glyph, Clip};
 use crate::fonts::Fonts;
 use crate::theme::Color;
@@ -31,7 +31,7 @@ pub(crate) fn estimate_text_width(text: &str, font_size: f32) -> f32 {
 }
 
 /// Shape and draw one line of UI text, clipped to `text.clip`.
-pub(crate) fn draw_text(fonts: &mut Fonts, pixmap: &mut Pixmap, text: UiText<'_>) {
+pub(crate) fn draw_text(fonts: &mut Fonts, canvas: &mut CanvasMut<'_>, text: UiText<'_>) {
     if text.text.is_empty() || text.clip.width <= 0.0 || text.clip.height <= 0.0 {
         return;
     }
@@ -57,13 +57,13 @@ pub(crate) fn draw_text(fonts: &mut Fonts, pixmap: &mut Pixmap, text: UiText<'_>
         );
     }
 
-    let clip = Clip::from_rect(text.clip, pixmap);
+    let clip = Clip::from_rect(text.clip, canvas);
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
             let physical = glyph.physical((text.x, text.y + run.line_y), 1.0);
             draw_cached_glyph(
                 fonts,
-                pixmap,
+                canvas,
                 physical.cache_key,
                 physical.x,
                 physical.y,

@@ -5,8 +5,8 @@
 
 use std::path::Path;
 
+use crate::canvas::CanvasMut;
 use qmdv_core::tree::{is_markdown, paths_equal, TreeRow};
-use tiny_skia::Pixmap;
 
 use crate::draw::{fill_rect, Clip};
 use crate::fonts::Fonts;
@@ -150,7 +150,7 @@ pub fn sidebar_tab_hit(x: f32, y: f32, rect: Rect, style: SidebarStyle) -> Optio
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sidebar_tabs(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     rect: Rect,
     mode: SidebarMode,
     show_toggle: bool,
@@ -165,9 +165,9 @@ pub fn draw_sidebar_tabs(
         return;
     }
     let strip = Rect::new(rect.x, rect.y, rect.width, height);
-    let clip = Clip::from_rect(strip, pixmap);
+    let clip = Clip::from_rect(strip, canvas);
     fill_rect(
-        pixmap,
+        canvas,
         strip.x,
         strip.y,
         strip.width,
@@ -193,7 +193,7 @@ pub fn draw_sidebar_tabs(
         SidebarMode::Outline => (outline_left, outline_width),
     };
     fill_rect(
-        pixmap,
+        canvas,
         active_x,
         strip.y,
         active_w,
@@ -226,7 +226,7 @@ pub fn draw_sidebar_tabs(
         };
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: label,
                 x: tab_x + style.padding,
@@ -241,7 +241,7 @@ pub fn draw_sidebar_tabs(
     if show_toggle && toggle.width > 0.0 && toggle.height > 0.0 {
         let icon_size = (toggle.width.min(toggle.height) * 0.6).max(1.0);
         draw_icon(
-            pixmap,
+            canvas,
             Icon::PanelLeftClose,
             toggle.x + (toggle.width - icon_size) * 0.5,
             toggle.y + (toggle.height - icon_size) * 0.5,
@@ -252,7 +252,7 @@ pub fn draw_sidebar_tabs(
 
     // Bottom border of the strip and the right-hand sidebar border.
     fill_rect(
-        pixmap,
+        canvas,
         strip.x,
         strip.y + strip.height - 1.0,
         strip.width,
@@ -261,7 +261,7 @@ pub fn draw_sidebar_tabs(
         &clip,
     );
     fill_rect(
-        pixmap,
+        canvas,
         strip.x + strip.width - 1.0,
         strip.y,
         1.0,
@@ -279,7 +279,7 @@ pub fn draw_sidebar_tabs(
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sidebar(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     rows: &[TreeRow],
     selected: Option<&Path>,
     scroll_y: f32,
@@ -293,14 +293,14 @@ pub fn draw_sidebar(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    draw_sidebar_tabs(fonts, pixmap, rect, mode, show_toggle, theme, style);
+    draw_sidebar_tabs(fonts, canvas, rect, mode, show_toggle, theme, style);
     let rect = sidebar_content_rect(rect, style);
     if rect.height <= 0.0 {
         return;
     }
-    let clip = Clip::from_rect(rect, pixmap);
+    let clip = Clip::from_rect(rect, canvas);
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -314,7 +314,7 @@ pub fn draw_sidebar(
         let y = rect.y + style.padding;
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: empty_text,
                 x: rect.x + style.padding,
@@ -339,7 +339,7 @@ pub fn draw_sidebar(
         let is_selected = selected.is_some_and(|path| paths_equal(path, &row.path));
         if is_selected {
             fill_rect(
-                pixmap,
+                canvas,
                 rect.x,
                 top,
                 rect.width,
@@ -366,7 +366,7 @@ pub fn draw_sidebar(
         if icon_width > 0.0 {
             draw_text(
                 fonts,
-                pixmap,
+                canvas,
                 UiText {
                     text: icon,
                     x: text_x,
@@ -382,7 +382,7 @@ pub fn draw_sidebar(
         let name_width = (rect.x + rect.width - style.padding - name_x).max(0.0);
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: &row.name,
                 x: name_x,
@@ -400,7 +400,7 @@ pub fn draw_sidebar(
 
     // Right-hand border separating the tree from the splitter/body.
     fill_rect(
-        pixmap,
+        canvas,
         rect.x + rect.width - 1.0,
         rect.y,
         1.0,
@@ -442,7 +442,7 @@ pub fn outline_row_at(
 #[allow(clippy::too_many_arguments)]
 pub fn draw_outline(
     fonts: &mut Fonts,
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     rows: &[OutlineRow],
     scroll_y: f32,
     rect: Rect,
@@ -455,14 +455,14 @@ pub fn draw_outline(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    draw_sidebar_tabs(fonts, pixmap, rect, mode, show_toggle, theme, style);
+    draw_sidebar_tabs(fonts, canvas, rect, mode, show_toggle, theme, style);
     let rect = sidebar_content_rect(rect, style);
     if rect.height <= 0.0 {
         return;
     }
-    let clip = Clip::from_rect(rect, pixmap);
+    let clip = Clip::from_rect(rect, canvas);
     fill_rect(
-        pixmap,
+        canvas,
         rect.x,
         rect.y,
         rect.width,
@@ -476,7 +476,7 @@ pub fn draw_outline(
         let y = rect.y + style.padding;
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: empty_text,
                 x: rect.x + style.padding,
@@ -500,7 +500,7 @@ pub fn draw_outline(
         }
         if row.active {
             fill_rect(
-                pixmap,
+                canvas,
                 rect.x,
                 top,
                 rect.width,
@@ -520,7 +520,7 @@ pub fn draw_outline(
         let width = (rect.x + rect.width - style.padding - text_x).max(0.0);
         draw_text(
             fonts,
-            pixmap,
+            canvas,
             UiText {
                 text: &row.text,
                 x: text_x,
@@ -537,7 +537,7 @@ pub fn draw_outline(
     }
 
     fill_rect(
-        pixmap,
+        canvas,
         rect.x + rect.width - 1.0,
         rect.y,
         1.0,
@@ -572,6 +572,8 @@ fn icon_color(row: &TreeRow, theme: &Theme) -> crate::Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
+    use crate::theme::Color;
 
     #[test]
     fn style_scales_with_zoom() {
@@ -591,9 +593,9 @@ mod tests {
             return;
         }
         let theme = Theme::light();
-        let mut pixmap = Pixmap::new(120, 60).expect("pixmap");
+        let mut canvas = Canvas::new(120, 60);
         // Sentinel fill: anything outside the sidebar rect must stay green.
-        pixmap.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        canvas.fill(Color::rgb(0, 255, 0));
         let rows = vec![
             TreeRow {
                 path: "deep.md".into(),
@@ -613,7 +615,7 @@ mod tests {
         // Scroll the first row half above the sidebar so it is partially visible.
         draw_sidebar(
             &mut fonts,
-            &mut pixmap,
+            &mut canvas.as_mut(),
             &rows,
             None,
             11.0,
@@ -626,9 +628,8 @@ mod tests {
         );
         for y in 0..60u32 {
             for x in 40..120u32 {
-                let idx = (y * 120 + x) as usize * 4;
-                let px = &pixmap.data()[idx..idx + 4];
-                assert_eq!(px, [0, 255, 0, 255], "pixel ({x},{y}) leaked outside");
+                let px = canvas.pixel(x, y).expect("pixel");
+                assert_eq!(px, [0, 255, 0], "pixel ({x},{y}) leaked outside");
             }
         }
     }
@@ -641,11 +642,11 @@ mod tests {
             return;
         }
         let theme = Theme::light();
-        let mut pixmap = Pixmap::new(120, 80).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        let mut canvas = Canvas::new(120, 80);
+        canvas.fill(Color::rgb(0, 255, 0));
         draw_sidebar(
             &mut fonts,
-            &mut pixmap,
+            &mut canvas.as_mut(),
             &[],
             None,
             0.0,
@@ -659,14 +660,13 @@ mod tests {
         // Outside the sidebar rect stays untouched; the inside is painted.
         for y in 0..80u32 {
             for x in 60..120u32 {
-                let idx = (y * 120 + x) as usize * 4;
-                assert_eq!(&pixmap.data()[idx..idx + 4], [0, 255, 0, 255]);
+                assert_eq!(canvas.pixel(x, y), Some([0, 255, 0]));
             }
         }
-        assert!(pixmap
-            .data()
-            .chunks_exact(4)
-            .any(|px| px[0] != 0 || px[1] != 255 || px[2] != 0));
+        assert!(canvas
+            .pixels()
+            .iter()
+            .any(|&pixel| pixel != Color::rgb(0, 255, 0).to_xrgb()));
     }
 
     #[test]
@@ -690,8 +690,8 @@ mod tests {
             return;
         }
         let theme = Theme::light();
-        let mut pixmap = Pixmap::new(120, 80).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(0, 255, 0, 255));
+        let mut canvas = Canvas::new(120, 80);
+        canvas.fill(Color::rgb(0, 255, 0));
         let rows = vec![
             OutlineRow {
                 text: "Title".into(),
@@ -706,7 +706,7 @@ mod tests {
         ];
         draw_outline(
             &mut fonts,
-            &mut pixmap,
+            &mut canvas.as_mut(),
             &rows,
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
@@ -719,14 +719,13 @@ mod tests {
         // Outside the sidebar rect stays untouched.
         for y in 0..80u32 {
             for x in 60..120u32 {
-                let idx = (y * 120 + x) as usize * 4;
-                assert_eq!(&pixmap.data()[idx..idx + 4], [0, 255, 0, 255]);
+                assert_eq!(canvas.pixel(x, y), Some([0, 255, 0]));
             }
         }
         // Empty outlines draw the placeholder without panicking.
         draw_outline(
             &mut fonts,
-            &mut pixmap,
+            &mut canvas.as_mut(),
             &[],
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
@@ -810,27 +809,18 @@ mod tests {
         let style = SidebarStyle::default();
         let rect = Rect::new(0.0, 0.0, 200.0, 60.0);
         let toggle = sidebar_toggle_rect(rect, style);
-        let mut pixmap = Pixmap::new(200, 60).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(
-            theme.background.r,
-            theme.background.g,
-            theme.background.b,
-            255,
-        ));
+        let mut canvas = Canvas::new(200, 60);
+        canvas.fill(theme.background);
         draw_sidebar_tabs(
             &mut fonts,
-            &mut pixmap,
+            &mut canvas.as_mut(),
             rect,
             SidebarMode::Outline,
             true,
             &theme,
             style,
         );
-        let pixel = |x: f32, y: f32| {
-            let index = ((y as u32 * pixmap.width() + x as u32) as usize) * 4;
-            let data = pixmap.data();
-            [data[index], data[index + 1], data[index + 2]]
-        };
+        let pixel = |x: f32, y: f32| canvas.pixel(x as u32, y as u32).expect("pixel");
         let y = rect.y + 2.0;
         let active = theme.sidebar_tab_active_bg;
         assert_eq!(

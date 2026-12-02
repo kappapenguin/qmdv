@@ -5,7 +5,7 @@
 //! up/down arrow pair and a centre dot. Everything here is pure geometry plus
 //! tiny-skia-free blending so it can be unit tested headlessly.
 
-use tiny_skia::Pixmap;
+use crate::canvas::CanvasMut;
 
 use crate::draw::{blend_pixel, Clip};
 use crate::theme::{Color, Theme};
@@ -98,28 +98,28 @@ pub fn clamp_indicator_rect(
 
 /// Draw the autoscroll indicator centred on `(cx, cy)` (window physical px).
 pub fn draw_autoscroll_indicator(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     cx: f32,
     cy: f32,
     radius: f32,
     theme: &Theme,
 ) {
     draw_autoscroll_indicator_in(
-        pixmap,
+        canvas,
         cx,
         cy,
         radius,
         theme,
-        Rect::new(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32),
+        Rect::new(0.0, 0.0, canvas.width() as f32, canvas.height() as f32),
     );
 }
 
 /// Draw the indicator clipped to `clip` (window physical px).
 ///
 /// The app passes the document `content_rect` so the disc cannot spill over
-/// the tab bar or the sidebar. The clip is intersected with the pixmap.
+/// the tab bar or the sidebar. The clip is intersected with the canvas.
 pub fn draw_autoscroll_indicator_in(
-    pixmap: &mut Pixmap,
+    canvas: &mut CanvasMut<'_>,
     cx: f32,
     cy: f32,
     radius: f32,
@@ -139,15 +139,15 @@ pub fn draw_autoscroll_indicator_in(
         Rect::new(
             clip.x.max(0.0),
             clip.y.max(0.0),
-            clip.width.min(pixmap.width() as f32),
-            clip.height.min(pixmap.height() as f32),
+            clip.width.min(canvas.width() as f32),
+            clip.height.min(canvas.height() as f32),
         ),
-        pixmap,
+        canvas,
     );
 
     // Translucent accent disc with a slightly stronger rim.
     draw_disc(
-        pixmap,
+        canvas,
         cx,
         cy,
         r,
@@ -155,7 +155,7 @@ pub fn draw_autoscroll_indicator_in(
         &clip,
     );
     draw_ring(
-        pixmap,
+        canvas,
         cx,
         cy,
         r,
@@ -166,14 +166,14 @@ pub fn draw_autoscroll_indicator_in(
     // Direction arrows and the centre dot use the theme text color: black on
     // the light theme, white on the dark theme, visible on the accent disc.
     for triangle in triangle_vertices(cx, cy, r) {
-        fill_triangle(pixmap, &triangle, theme.text, &clip);
+        fill_triangle(canvas, &triangle, theme.text, &clip);
     }
     let dot = (r * 0.14).clamp(1.5, 6.0);
-    draw_disc(pixmap, cx, cy, dot, theme.text, &clip);
+    draw_disc(canvas, cx, cy, dot, theme.text, &clip);
 }
 
 /// Rasterise a filled circle with a 1 px anti-aliased edge.
-fn draw_disc(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, clip: &Clip) {
+fn draw_disc(canvas: &mut CanvasMut<'_>, cx: f32, cy: f32, r: f32, color: Color, clip: &Clip) {
     let (bx, by, bw, bh) = indicator_circle(cx, cy, r);
     let x0 = bx.floor() as i32;
     let y0 = by.floor() as i32;
@@ -185,13 +185,13 @@ fn draw_disc(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, clip: 
             let dy = y as f32 + 0.5 - cy;
             let distance = (dx * dx + dy * dy).sqrt();
             let coverage = (r - distance + 0.5).clamp(0.0, 1.0);
-            blend_coverage(pixmap, x, y, clip, color, coverage);
+            blend_coverage(canvas, x, y, clip, color, coverage);
         }
     }
 }
 
 /// Rasterise a 2 px ring along the disc edge.
-fn draw_ring(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, clip: &Clip) {
+fn draw_ring(canvas: &mut CanvasMut<'_>, cx: f32, cy: f32, r: f32, color: Color, clip: &Clip) {
     let (bx, by, bw, bh) = indicator_circle(cx, cy, r);
     let inner = (r - 1.8).max(0.0);
     let x0 = bx.floor() as i32;
@@ -206,21 +206,26 @@ fn draw_ring(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color, clip: 
             let coverage = (r - distance + 0.5)
                 .min(distance - inner + 0.5)
                 .clamp(0.0, 1.0);
-            blend_coverage(pixmap, x, y, clip, color, coverage);
+            blend_coverage(canvas, x, y, clip, color, coverage);
         }
     }
 }
 
-fn blend_coverage(pixmap: &mut Pixmap, x: i32, y: i32, clip: &Clip, color: Color, cov: f32) {
+fn blend_coverage(canvas: &mut CanvasMut<'_>, x: i32, y: i32, clip: &Clip, color: Color, cov: f32) {
     if cov <= 0.0 {
         return;
     }
     let mask = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
-    blend_pixel(pixmap, x, y, clip, color, mask);
+    blend_pixel(canvas, x, y, clip, color, mask);
 }
 
 /// Fill a triangle using 2×2 supersampling for smooth edges.
-fn fill_triangle(pixmap: &mut Pixmap, triangle: &[(f32, f32); 3], color: Color, clip: &Clip) {
+fn fill_triangle(
+    canvas: &mut CanvasMut<'_>,
+    triangle: &[(f32, f32); 3],
+    color: Color,
+    clip: &Clip,
+) {
     let min_x = triangle.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
     let min_y = triangle.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
     let max_x = triangle
@@ -245,7 +250,7 @@ fn fill_triangle(pixmap: &mut Pixmap, triangle: &[(f32, f32); 3], color: Color, 
             }
             if hits > 0 {
                 let coverage = hits as f32 / samples.len() as f32;
-                blend_coverage(pixmap, x, y, clip, color, coverage);
+                blend_coverage(canvas, x, y, clip, color, coverage);
             }
         }
     }
@@ -267,11 +272,11 @@ fn edge(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::Canvas;
+    use crate::theme::Color;
 
-    fn painted(pixmap: &Pixmap, x: u32, y: u32) -> bool {
-        let idx = (y * pixmap.width() + x) as usize * 4;
-        let pixel = &pixmap.data()[idx..idx + 4];
-        pixel != [0, 0, 0, 255]
+    fn painted(canvas: &Canvas, x: u32, y: u32) -> bool {
+        canvas.pixel(x, y) != Some([0, 0, 0])
     }
 
     #[test]
@@ -341,52 +346,52 @@ mod tests {
     #[test]
     fn drawing_paints_the_indicator_for_both_themes() {
         for theme in [Theme::light(), Theme::dark()] {
-            let mut pixmap = Pixmap::new(80, 80).expect("pixmap");
-            pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
-            draw_autoscroll_indicator(&mut pixmap, 40.0, 40.0, 18.0, &theme);
+            let mut canvas = Canvas::new(80, 80);
+            canvas.fill(Color::rgb(0, 0, 0));
+            draw_autoscroll_indicator(&mut canvas.as_mut(), 40.0, 40.0, 18.0, &theme);
             // Disc rim left of the centre, the centre dot, and both arrows.
-            assert!(painted(&pixmap, 22, 40), "rim must be painted");
-            assert!(painted(&pixmap, 40, 40), "centre dot must be painted");
-            assert!(painted(&pixmap, 40, 30), "up arrow must be painted");
-            assert!(painted(&pixmap, 40, 50), "down arrow must be painted");
+            assert!(painted(&canvas, 22, 40), "rim must be painted");
+            assert!(painted(&canvas, 40, 40), "centre dot must be painted");
+            assert!(painted(&canvas, 40, 30), "up arrow must be painted");
+            assert!(painted(&canvas, 40, 50), "down arrow must be painted");
             // The corner stays untouched.
-            assert!(!painted(&pixmap, 0, 0));
+            assert!(!painted(&canvas, 0, 0));
         }
     }
 
     #[test]
     fn drawing_clamps_at_edges_and_ignores_nan() {
         let theme = Theme::light();
-        let mut pixmap = Pixmap::new(20, 20).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        let mut canvas = Canvas::new(20, 20);
+        canvas.fill(Color::rgb(0, 0, 0));
         // Partially off-screen anchor: clips instead of panicking.
-        draw_autoscroll_indicator(&mut pixmap, 0.0, 0.0, 18.0, &theme);
-        assert!(painted(&pixmap, 0, 0));
+        draw_autoscroll_indicator(&mut canvas.as_mut(), 0.0, 0.0, 18.0, &theme);
+        assert!(painted(&canvas, 0, 0));
         // Fully off-screen and non-finite anchors are no-ops.
-        let before = pixmap.data().to_vec();
-        draw_autoscroll_indicator(&mut pixmap, -1000.0, -1000.0, 18.0, &theme);
-        draw_autoscroll_indicator(&mut pixmap, f32::NAN, 5.0, 18.0, &theme);
-        draw_autoscroll_indicator(&mut pixmap, 5.0, f32::INFINITY, 18.0, &theme);
-        assert_eq!(pixmap.data(), before.as_slice());
+        let before = canvas.pixels().to_vec();
+        draw_autoscroll_indicator(&mut canvas.as_mut(), -1000.0, -1000.0, 18.0, &theme);
+        draw_autoscroll_indicator(&mut canvas.as_mut(), f32::NAN, 5.0, 18.0, &theme);
+        draw_autoscroll_indicator(&mut canvas.as_mut(), 5.0, f32::INFINITY, 18.0, &theme);
+        assert_eq!(canvas.pixels(), before.as_slice());
     }
 
     #[test]
     fn drawing_respects_an_explicit_content_clip() {
         let theme = Theme::light();
-        let mut pixmap = Pixmap::new(80, 80).expect("pixmap");
-        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        let mut canvas = Canvas::new(80, 80);
+        canvas.fill(Color::rgb(0, 0, 0));
         // Only the left half of the surface is the document body.
         draw_autoscroll_indicator_in(
-            &mut pixmap,
+            &mut canvas.as_mut(),
             40.0,
             40.0,
             18.0,
             &theme,
             Rect::new(0.0, 0.0, 40.0, 80.0),
         );
-        assert!(painted(&pixmap, 22, 40), "inside the clip is painted");
+        assert!(painted(&canvas, 22, 40), "inside the clip is painted");
         assert!(
-            !painted(&pixmap, 50, 40),
+            !painted(&canvas, 50, 40),
             "the right half (tab bar / sidebar area) stays untouched"
         );
     }

@@ -606,7 +606,7 @@ fn draw_line(
         let t = step as f32 / steps as f32;
         let x = start.0 + dx * t - half;
         let y = start.1 + dy * t - half;
-        draw::fill_rect(pixmap, x, y, thickness, thickness, color, clip);
+        draw::fill_rect_rgba(pixmap, x, y, thickness, thickness, color, clip);
     }
 }
 
@@ -740,7 +740,7 @@ fn draw_text(
     for layout_run in buffer.layout_runs() {
         for glyph in layout_run.glyphs {
             let physical = glyph.physical((x, baseline), 1.0);
-            draw::draw_cached_glyph(
+            draw::draw_cached_glyph_rgba(
                 fonts,
                 pixmap,
                 physical.cache_key,
