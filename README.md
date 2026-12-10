@@ -65,7 +65,7 @@ Rust 1.80+ が必要です。
 ```powershell
 git clone https://github.com/kappapenguin/qmdv.git
 cd qmdv
-cargo build --release-dist -p qmdv-app
+cargo build --profile release-dist -p qmdv-app
 .\target\release-dist\qmdv.exe
 ```
 
