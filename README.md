@@ -9,8 +9,7 @@
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android-success.svg)](#platforms)
 
 **Markdown とコードの「閲覧」に特化した、Rust 製の高速・軽量ビューア。**
-編集機能はあえて持たず、起動の速さ・省メモリ・GitHub 互換の表示品質を最優先しています。
-Mermaid も数式も完全オフラインで動作します。
+編集機能は持たず、起動の速さ・省メモリ・GitHub 互換の表示品質を優先しています。Mermaid も数式も完全オフラインで動作します。
 
 > A fast, lightweight, read-only Markdown viewer written in Rust.
 > GitHub-flavored rendering, Mermaid and LaTeX support — fully offline.
@@ -28,10 +27,10 @@ Mermaid も数式も完全オフラインで動作します。
 - 🪶 **RAM 50MB 以内**（実測 25〜40MB。図・数式の WebView 利用時を除く）
 - 🐙 **GitHub 互換 GFM** — テーブル / タスクリスト / 脚注 / GitHub Alerts / `<details>` / 見出しアンカー
 - 📐 **KaTeX 0.19.1 同梱** — 数式を本家品質で完全オフライン描画
-- 🧜 **mermaid.js 12.4.0 同梱** — flowchart / sequence / state / class / ER / pie / gantt などを本家品質で描画
+- 🧜 **mermaid.js 12.4.0 同梱** — flowchart / sequence / state / class / ER / pie / gantt
 - 💻 **コード閲覧** — 行番号・遅延ハイライト・折り返し・横スクロール・巨大ファイル仮想化
 - 🗂 **マルチウィンドウ / タブ / ディレクトリツリー / 目次 / 検索 / テーマ / ズーム**
-- 🖱 **GUI で完結** — 4 ボタンのツールバー、タブバー左端のサイドバー開閉ボタン、検索の前/次ボタン、ツールチップ
+- 🖱 **GUI で完結** — 4 ボタンのツールバー、サイドバー開閉、検索の前/次ボタン、ツールチップ
 - 🇯🇵 **日本語優先のフォント選択**（Yu Gothic UI / Meiryo / Noto Sans CJK JP を優先）
 - 🔒 **完全ローカル** — ネットワークアクセスなし。危険なリンク・URI は拒否
 
@@ -41,10 +40,10 @@ Mermaid も数式も完全オフラインで動作します。
 
 ### Windows（ビルド済み）
 
-[`dist/qmdv.exe`](dist/qmdv.exe) をダウンロードし、任意のフォルダに置いて実行するだけです。**インストーラは不要**です。
+[`dist/qmdv.exe`](dist/qmdv.exe) をダウンロードし、任意のフォルダに置いて実行します。**インストーラは不要**です。
 
 - コード署名はありません。SmartScreen の警告が出た場合は「詳細情報」→「実行」を選んでください。
-- Mermaid / KaTeX の描画には WebView2 ランタイムを使用します（Windows 11 は標準搭載）。無い場合も Pure Rust 実装へフォールバックして起動・閲覧できます。
+- Mermaid / KaTeX の描画には WebView2 を使用します（Windows 11 は標準搭載）。無い場合も Pure Rust 実装へフォールバックして起動・閲覧できます。
 - 設定は `%APPDATA%\qmdv\settings.json` に保存されます（exe と同じフォルダには書き込みません）。
 
 PATH に追加する場合（PowerShell・現在のユーザー）:
@@ -57,9 +56,7 @@ $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 [Environment]::SetEnvironmentVariable("Path", "$userPath;$dest", "User")
 ```
 
-ターミナルを開き直すと `qmdv README.md` で起動できます。
-
-`.md` を qmdv で開くようにする場合は、任意で関連付けを変更します（エクスプローラで `.md` を右クリック →「プログラムから開く」→「別のプログラムを選択」→ `qmdv.exe`）。
+ターミナルを開き直すと `qmdv README.md` で起動できます。`.md` の関連付けはエクスプローラの「プログラムから開く」から変更できます。
 
 ### Windows（ソースから）
 
@@ -68,18 +65,11 @@ Rust 1.80+ が必要です。
 ```powershell
 git clone https://github.com/kappapenguin/qmdv.git
 cd qmdv
-cargo build --release -p qmdv-app
-.\target\release\qmdv.exe
+cargo build --release-dist -p qmdv-app
+.\target\release-dist\qmdv.exe
 ```
 
-`cargo install` で PATH の通った場所に入れることもできます（任意）:
-
-```powershell
-cargo install --path crates/qmdv-app
-qmdv --version
-```
-
-通常は `%USERPROFILE%\.cargo\bin` にインストールされます（rustup 導入済みなら PATH も設定済み）。
+`cargo install --path crates/qmdv-app` で PATH の通った場所に入れることもできます。
 
 ### Android
 
@@ -94,13 +84,8 @@ adb install -r dist\qmdv-android-0.1.0.apk
 ソースからビルドする場合の前提: JDK 17 / Android SDK 35 / NDK / `cargo-ndk` / Rust target `aarch64-linux-android`。
 
 ```powershell
-# 開発用 debug APK
-.\android\build-android.ps1
-# 生成物: android\app\build\outputs\apk\debug\app-debug.apk
-
-# 配布用 R8 最適化 release APK
-.\android\build-android.ps1 -Release
-# 生成物: android\app\build\outputs\apk\release\app-release.apk
+.\android\build-android.ps1            # debug APK
+.\android\build-android.ps1 -Release   # R8 最適化 release APK
 ```
 
 ---
@@ -122,32 +107,29 @@ qmdv --help / --version   # 使い方 / バージョンを表示
 
 | 場所 | 操作 |
 | --- | --- |
-| ツールバー | **ファイルを開く / フォルダを開く / ウィンドウ複製 / 設定** の 4 ボタン。ホバーで機能名とショートカットのツールチップを表示 |
-| サイドバー | Markdown タブがあるとき、またはフォルダ選択時に表示。フォルダ未選択でも目次は開ける（ファイルタブは「フォルダを開いていません」を表示）。開閉ボタンは状態にかかわらずタブバー左端にあり、クリックで開閉する |
-| サイドバー | ディレクトリツリー（遅延展開）と見出しアウトラインを切替。境界のスプリッタをドラッグして幅を変更（↔ カーソル） |
-| 検索バー | 前の一致 / 次の一致 / 閉じる の GUI ボタンと一致数表示。`Enter` / `Shift+Enter`、`F3` / `Shift+F3` でも移動 |
-| コードブロック | ヘッダーにファイル名と言語を表示。アイコンのコピーボタンでコード全体をコピー |
-| 本文のテキスト | ドラッグで選択。`Shift+クリック`で最初の位置から拡張、ダブルクリックで単語、トリプルクリックで行を選択。上下端までドラッグすると自動スクロールして選択を継続 |
+| ツールバー | **ファイルを開く / フォルダを開く / ウィンドウ複製 / 設定**。ホバーで機能名とショートカットを表示 |
+| サイドバー | Markdown タブがあるとき、またはフォルダ選択時に表示。開閉ボタンはタブバー左端 |
+| サイドバー | ディレクトリツリー（遅延展開）と見出しアウトラインを切替。スプリッタのドラッグで幅変更 |
+| 検索バー | 前 / 次 / 閉じるボタンと一致数表示。`Enter` / `Shift+Enter`、`F3` / `Shift+F3` でも移動 |
+| コードブロック | ヘッダーにファイル名と言語、コピーボタン |
+| 本文 | ドラッグで選択。`Shift+クリック` で拡張、ダブルクリックで単語、トリプルクリックで行 |
 | 本文右端 | ホバーで表示されるスクロールバー（クリックでジャンプ、ドラッグで移動） |
-| 本文/タブの右クリック | コピー / このタブ以外を閉じる / すべてのタブを閉じる（`recent` では「最近のアクセス」へ、`empty` では Welcome を開き直す） |
-| 本文の中ボタン | **長押し＋移動**で自動スクロール（離すと停止）。短い中クリックは従来どおり自動スクロールのトグル。速度は設定の「中ボタン速度」で調整 |
-| タブ | クリックで切替、`×` で閉じる、中クリックで閉じる、ファイルのドラッグ＆ドロップでオープン |
+| 右クリック | コピー / このタブ以外を閉じる / すべてのタブを閉じる |
+| 中ボタン | 長押し＋移動で自動スクロール（短いクリックはトグルのみ） |
+| タブ | クリックで切替、`×` または中クリックで閉じる、ファイルのドラッグ＆ドロップでオープン |
 
 ### 起動モード
 
-引数なしで起動したときの表示は `startup_mode` で決まります（ファイル / フォルダを引数で指定した場合はそちらが優先）。
+引数なしで起動したときの表示は `startup_mode` で決まります（引数でファイル / フォルダを指定した場合はそちらが優先）。
 
 | モード | 動作 |
 | --- | --- |
-| `recent`（既定） | 「最近のアクセス」から最近開いたファイル・フォルダを選んで開く（ウェルカムタブは作成しない） |
-| `empty` | 何も開かずウェルカムタブを表示し、ユーザーが明示的にフォルダを開くまでツリーを表示しない |
+| `recent`（既定） | 「最近のアクセス」からファイル・フォルダを選んで開く（ウェルカムタブは作成しない） |
+| `empty` | 何も開かずウェルカムタブを表示し、明示的にフォルダを開くまでツリーを表示しない |
 
-- `recent` では起動直後のタブバーは空で、「最近のアクセス」だけが表示されます。ファイルを選ぶとその 1 タブだけが開き、フォルダを選ぶとツリーを開いて `README.md` があればそれを、なければ「左のツリーからファイルを選択してください」という空本文を表示します。
-- `recent` の状態からツールバー / ショートカット / ドラッグ＆ドロップで開いた場合も、ウェルカムタブは残りません。
-- タブの右クリックから「すべてのタブを閉じる」を選ぶと、`recent` では「最近のアクセス」へ戻り、`empty` ではウェルカムタブを開き直します。
+`recent` でフォルダを選ぶとツリーを開き、`README.md` があればそれを、なければ空本文を表示します。すべてのタブを閉じると `recent` は「最近のアクセス」へ、`empty` はウェルカムタブへ戻ります。
 
-変更は設定パネル、または `settings.json` の `"startup_mode"` で行います。
-最近のアクセス履歴は `%APPDATA%\qmdv\recent.json`（Unix: `~/.config/qmdv/recent.json`）に保存され、削除するとリセットされます。
+履歴は `%APPDATA%\qmdv\recent.json`（Unix: `~/.config/qmdv/recent.json`）に保存され、削除するとリセットされます。
 
 ### キーボードショートカット
 
@@ -171,8 +153,6 @@ qmdv --help / --version   # 使い方 / バージョンを表示
 | `Alt+Z` | コードの折り返し切替 |
 | `Ctrl+,` | 設定パネル |
 | `Shift+ホイール` / `Shift+←→` | コードの横スクロール |
-
-macOS では `Ctrl` の代わりに `Cmd` も受け付けます。
 
 ---
 
@@ -217,20 +197,14 @@ macOS では `Ctrl` の代わりに `Cmd` も受け付けます。
 | `autoscroll_speed` | `2.0` | 中ボタンオートスクロールの速度倍率（0.5〜4.0） |
 | `font_size` | `16.0` | 基準文字サイズ px（10.0〜32.0） |
 | `font_weight` | `400` | 本文の太さ（100〜900） |
-| `chapter_badge` | `true` | 現在の章の見出しがビューポート上端より上にスクロールされたとき、本文上部にフローティング表示（デスクトップ） |
-| `smooth_scroll` | `true` | ホイール / ↑↓ を距離に応じて約 7px/ms・90〜280ms のイージングで滑らかにスクロール（大きなジャンプは 280ms で頭打ち。PageUp/PageDown は即時） |
+| `chapter_badge` | `true` | 現在の章を本文上部にフローティング表示（デスクトップ） |
+| `smooth_scroll` | `true` | ホイール / ↑↓ を距離に応じてイージング（90〜280ms）。PageUp/PageDown は即時 |
 | `shortcuts` | 上記 | コマンド ID → キー割当 |
 | `custom_theme` | — | `base`（`light` / `dark`）と `colors`（`#RRGGBB`）で配色を上書き |
 
-`settings.json` を外部エディタで編集して保存すると自動で再読み込みされます。設定パネルの「ショートカット」欄では、コマンドをクリックして次のキーを押すだけで再割当できます（`Esc` でキャンセル）。重複した割当は警告を表示し、新しい割当を優先します。
-
-設定パネル下部の **「キャッシュと履歴を削除」** で、画像・数式・Mermaid の 10MB LRU、グリフ、レイアウト、コードハイライト、チャンク AST、WebView2 のプロファイルに加えて、**最近のアクセス履歴も削除**できます（設定と開いているタブは保持）。
-
-デスクトップ版では、現在の章の見出しがビューポート上端より上にスクロールされたときだけ、現在の章を本文上部のフローティングピルに表示します（既定 ON）。ピルはクリックを受け止め、下の本文へは透過しません。設定パネルの「現在の章を上部に表示」、または `settings.json` の `"chapter_badge": false` で無効化できます。目次サイドバーの現在章ハイライトと同じ判定を共有しています。
-
-ホイール・↑↓ のスクロールは距離に応じた 90〜280ms のイージングで追従します（小さなノッチは機敏に、大きく飛ぶほど速度を抑えてぼやけを防ぎます）。目安は約 7px/ms で、大きなジャンプは 280ms で頭打ちです。高精度トラックパッドの `PixelDelta` スクロールは OS 側の慣性をそのまま使うため補間せず即時です。PageUp/PageDown・Home/End・目次・検索・スクロールバーのジャンプも即時のままです。設定パネルの「スクロールモーション」、または `settings.json` の `"smooth_scroll": false` で無効化できます。
-
-Android 版は軽量設定として、テーマ（システム / ライト / ダーク / **AMOLED 純黒**）・文字サイズ・コード折り返し・画面スリープ防止・スクロール連動のバー隠蔽・現在章バッジを `SharedPreferences` に保存します。下部の操作バーとボトムシート（目次 / フォルダ / 最近、タブ一覧、表示設定）で片手操作でき、Android 15 の予測型バックに対応します。表示設定シートの「キャッシュと履歴を削除」で WebView キャッシュ・描画済みページ・最近のアクセス履歴を破棄できます（設定と開いているタブは保持）。
+- `settings.json` を外部エディタで保存すると自動で再読み込みされます。設定パネルの「ショートカット」欄で再割当でき、重複した割当は警告を表示して新しい割当を優先します。
+- 設定パネルの **「キャッシュと履歴を削除」** で、画像・数式・Mermaid の 10MB LRU、グリフ、レイアウト、ハイライト、チャンク AST、WebView2 プロファイル、最近のアクセス履歴を削除します（設定と開いているタブは保持）。
+- Android 版は SharedPreferences にテーマ（システム / ライト / ダーク / AMOLED 純黒）・文字サイズ・折り返し・スリープ防止・バー隠蔽・章バッジを保存します。下部の操作バーとボトムシート（目次 / フォルダ / 最近、タブ一覧、表示設定）で片手操作でき、Android 15 の予測型バックに対応します。
 
 ---
 
@@ -249,8 +223,7 @@ Windows 11 / Ryzen 環境での実測例（`--bench-startup`、リリースビ�
 | 8MB の Markdown（チャンク描画） | 約 175〜218 ms | 約 44.2〜44.4 MB |
 
 16MiB を超える Markdown と巨大コードファイルは、仮想化コードビュー（約 30〜46 MB）で表示します。
-
-リリースバイナリは約 **10.9 MiB**（Mermaid 12.4.0 と KaTeX 0.19.1 のアセットを含む。`--profile release-dist`）。
+リリースバイナリは約 **10.9 MiB**（Mermaid 12.4.0 と KaTeX 0.19.1 のアセットを含む）。
 
 ---
 
@@ -267,7 +240,7 @@ crates/
 └── qmdv-app/         # デスクトップ本体（winit + softbuffer + wry）
 ```
 
-- Mermaid と KaTeX は**バージョン固定で同梱**し（`assets/`）、OS の WebView（WebView2 / WKWebView / WebKitGTK）で SVG・PNG に描画してから既存のレンダラーで表示します。CDN・ネットワークには一切アクセスしません。
+- Mermaid と KaTeX は**バージョン固定で同梱**し（`assets/`）、OS の WebView（WebView2 / WKWebView / WebKitGTK）で描画します。CDN・ネットワークには一切アクセスしません。
 - 画像・数式・Mermaid のキャッシュは共通の **10MB LRU**。
 - 詳細な仕様は [`idea.md`](idea.md) を参照してください。
 
@@ -292,13 +265,3 @@ MIT License. See [LICENSE](LICENSE).
 - [Mermaid](https://github.com/mermaid-js/mermaid) 12.4.0 — MIT
 - [KaTeX](https://katex.org/) 0.19.1 — MIT
 - [Lucide](https://lucide.dev/)（lucide-static）1.85.0 — ISC（`assets/icons/` の SVG）
-
----
-
-## 方針 / Policy
-
-本プロジェクトは個人利用のために作成したもので、作者は PR・Issue の返信、トリアージ、修正対応を行いません。
-
-- 不具合や改善は、自分のフォークで自由に修正してください。
-- MIT ライセンスの条件に従い、フォークの公開・再配布も自由です。
-- サポート、互換性、安全性は保証しません。利用は自己責任でお願いします。
