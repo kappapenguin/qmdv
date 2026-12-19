@@ -6,11 +6,11 @@
 
 use crate::canvas::CanvasMut;
 
-use crate::draw::{fill_rect, Clip};
+use crate::Rect;
+use crate::draw::{Clip, fill_rect};
 use crate::fonts::Fonts;
 use crate::theme::Theme;
-use crate::ui::{draw_text, estimate_text_width, UiText};
-use crate::Rect;
+use crate::ui::{UiText, draw_text, estimate_text_width};
 
 /// A command in the body / tab context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

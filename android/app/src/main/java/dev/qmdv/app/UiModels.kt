@@ -11,6 +11,7 @@ import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.widget.ImageButton
 import android.widget.TextView
+import androidx.appcompat.R as AppCompatR
 import androidx.core.content.ContextCompat
 import androidx.core.widget.ImageViewCompat
 import androidx.recyclerview.widget.RecyclerView
@@ -31,6 +32,10 @@ data class TocItem(val level: Int, val text: String, val slug: String)
  * [accessSeq] is an activity-wide, monotonically increasing "last used"
  * counter for the HTML cache: unlike [renderToken] (per-tab) it can order tabs
  * against each other, so the cache never evicts the tab the user just opened.
+ * [localMediaTokens] is the exact set of `/local-media/<token>` tokens that
+ * were registered while rendering [html]; [remoteMediaTokens] is the same for
+ * `/remote-media/<token>` proxy tokens. Both are cleared whenever [html] is
+ * dropped so pinning never trusts arbitrary document text.
  */
 class DocTab(
     val id: Long,
@@ -43,7 +48,11 @@ class DocTab(
     var searchQuery: String,
     var renderToken: Int,
     var renderedDark: Boolean,
-    var accessSeq: Long = 0L
+    var accessSeq: Long = 0L,
+    var localMediaTokens: Set<String> = emptySet(),
+    var remoteMediaTokens: Set<String> = emptySet(),
+    var isMarkdownDoc: Boolean = false,
+    var sourceUtf8Bytes: ByteArray? = null
 )
 
 /** One row of the SAF-backed folder tree. */
@@ -60,8 +69,67 @@ data class TreeRow(
 data class RecentEntry(
     val name: String,
     val uri: Uri,
-    val isFolder: Boolean = false
+    val isFolder: Boolean = false,
+    /** Parent directory label (display only); derived when empty. */
+    val parentDir: String = "",
+    val openedAtMs: Long = 0L,
+    /** Stable parent-directory key; derived from [uri] when empty. */
+    val parentKey: String = ""
 )
+
+/**
+ * One row of the grouped "最近" list: either a directory header or an entry.
+ * Items keep their recency order inside each directory group.
+ */
+data class RecentRow(
+    val label: String,
+    val entry: RecentEntry? = null,
+    val isHeader: Boolean = false
+)
+
+/** Fallback group label for recent entries with no known parent folder. */
+internal const val RECENT_OTHER_GROUP = "その他"
+
+/** Parent folder label for [entry], deriving it from the URI when missing. */
+internal fun recentParentLabel(entry: RecentEntry): String =
+    entry.parentDir.ifBlank { SessionStore.deriveParentDirLabel(entry.uri.toString()) }
+
+/** Stable grouping key for [entry], independent of its display label. */
+internal fun recentParentKey(entry: RecentEntry): String =
+    entry.parentKey.ifBlank { SessionStore.deriveParentKey(entry.uri.toString()) }
+
+/**
+ * Group recent entries under parent directory headers.
+ *
+ * [entries] is expected in recency order (most recent first). Groups are
+ * emitted in order of their most recently accessed member, while entries
+ * inside each group keep the original recency order. Grouping uses the stable
+ * directory key ([recentParentKey]) so two different folders with the same
+ * short display name (e.g. `work/a/notes` and `work/b/notes`) stay separate;
+ * [recentParentLabel] is only the header text.
+ */
+internal fun groupRecentEntries(entries: List<RecentEntry>): List<RecentRow> {
+    val groups = LinkedHashMap<String, MutableList<RecentEntry>>()
+    for (entry in entries) {
+        groups.getOrPut(recentParentKey(entry)) { mutableListOf() }.add(entry)
+    }
+    val rows = ArrayList<RecentRow>(entries.size + groups.size)
+    for (items in groups.values) {
+        val label = recentParentLabel(items.first()).ifBlank { RECENT_OTHER_GROUP }
+        rows.add(RecentRow(label = label, isHeader = true))
+        for (item in items) {
+            rows.add(RecentRow(label = item.name, entry = item))
+        }
+    }
+    return rows
+}
+
+/** Hide `.`-prefixed entries only when the user turned hidden files off. */
+internal fun filterHiddenEntries(
+    entries: List<CachedEntry>,
+    showHidden: Boolean
+): List<CachedEntry> =
+    if (showHidden) entries else entries.filterNot { it.name.startsWith(".") }
 
 /** One cached result of a SAF directory listing (one Binder round-trip). */
 data class CachedEntry(
@@ -268,7 +336,7 @@ class OutlineAdapter(private val onClick: (TocItem) -> Unit) :
         val level = item.level.coerceIn(1, 6)
         val active = item.slug == activeSlug
         val context = holder.text.context
-        val accent = themeColor(context, MaterialR.attr.colorPrimary, Color.BLUE)
+        val accent = themeColor(context, AppCompatR.attr.colorPrimary, Color.BLUE)
         val normal = themeColor(context, MaterialR.attr.colorOnSurface, Color.BLACK)
         holder.text.text = item.text
         holder.text.setTextColor(if (active) accent else normal)
@@ -303,17 +371,20 @@ class OutlineAdapter(private val onClick: (TocItem) -> Unit) :
 internal fun withAlpha(color: Int, alpha: Int): Int =
     (color and 0x00FFFFFF) or ((alpha and 0xFF) shl 24)
 
-/** Recently opened documents (most recent first). */
+/** Recently opened documents (most recent first), grouped by parent folder. */
 class RecentAdapter(private val onClick: (RecentEntry) -> Unit) :
     RecyclerView.Adapter<RecentAdapter.Holder>() {
 
-    private val items = mutableListOf<RecentEntry>()
+    private val rows = mutableListOf<RecentRow>()
 
-    fun submit(rows: List<RecentEntry>) {
-        items.clear()
-        items.addAll(rows)
+    fun submit(entries: List<RecentEntry>) {
+        rows.clear()
+        rows.addAll(groupRecentEntries(entries))
         notifyDataSetChanged()
     }
+
+    override fun getItemViewType(position: Int): Int =
+        if (rows[position].isHeader) TYPE_HEADER else TYPE_ITEM
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val text = LayoutInflater.from(parent.context)
@@ -324,21 +395,52 @@ class RecentAdapter(private val onClick: (RecentEntry) -> Unit) :
     }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
-        val item = items[position]
-        holder.text.text = item.name
-        holder.text.contentDescription = item.uri.toString()
-        holder.text.setPaddingRelative(
-            dp(holder.text.context, 16),
-            dp(holder.text.context, 10),
-            dp(holder.text.context, 16),
-            dp(holder.text.context, 10)
-        )
-        holder.text.setOnClickListener { onClick(item) }
+        val row = rows[position]
+        val context = holder.text.context
+        if (row.isHeader) {
+            val accent = themeColor(context, AppCompatR.attr.colorPrimary, Color.BLUE)
+            holder.text.text = row.label
+            holder.text.setTypeface(null, Typeface.BOLD)
+            holder.text.setTextColor(accent)
+            holder.text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            holder.text.minHeight = dp(context, 36)
+            holder.text.setPaddingRelative(
+                dp(context, 16),
+                dp(context, 10),
+                dp(context, 16),
+                dp(context, 4)
+            )
+            holder.text.contentDescription = row.label
+            holder.text.isClickable = false
+            holder.text.setOnClickListener(null)
+        } else {
+            val item = row.entry ?: return
+            val normal = themeColor(context, MaterialR.attr.colorOnSurface, Color.BLACK)
+            holder.text.text = if (item.isFolder) "▸ ${item.name}" else item.name
+            holder.text.setTypeface(null, Typeface.NORMAL)
+            holder.text.setTextColor(normal)
+            holder.text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            holder.text.minHeight = dp(context, 48)
+            holder.text.setPaddingRelative(
+                dp(context, 28),
+                dp(context, 10),
+                dp(context, 16),
+                dp(context, 10)
+            )
+            holder.text.contentDescription = item.uri.toString()
+            holder.text.isClickable = true
+            holder.text.setOnClickListener { onClick(item) }
+        }
     }
 
-    override fun getItemCount(): Int = items.size
+    override fun getItemCount(): Int = rows.size
 
     class Holder(val text: TextView) : RecyclerView.ViewHolder(text)
+
+    private companion object {
+        const val TYPE_HEADER = 0
+        const val TYPE_ITEM = 1
+    }
 }
 
 /** Open-tab list shown in the "タブ N" bottom sheet. */
@@ -368,7 +470,7 @@ class TabsAdapter(
         val tab = items[position]
         val context = holder.root.context
         val active = position == activeIndex
-        val accent = themeColor(context, MaterialR.attr.colorPrimary, Color.BLUE)
+        val accent = themeColor(context, AppCompatR.attr.colorPrimary, Color.BLUE)
         val text = themeColor(context, MaterialR.attr.colorOnSurface, Color.BLACK)
         val muted = themeColor(context, MaterialR.attr.colorOnSurfaceVariant, Color.GRAY)
         holder.title.text = tab.name

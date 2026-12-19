@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Runs qmdv's Android JVM tests and/or emulator (instrumented) tests.

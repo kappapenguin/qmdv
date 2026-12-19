@@ -1,15 +1,15 @@
 //! Toolbar geometry, hit testing and drawing.
 //!
-//! The toolbar is the full-width strip above the tab bar and holds four icon
+//! The toolbar is the full-width strip above the tab bar and holds five icon
 //! buttons. Geometry is computed without fonts so it can be unit-tested
 //! headlessly; [`draw_toolbar`] rasterizes the embedded SVG icons.
 
 use crate::canvas::CanvasMut;
 
-use crate::draw::{fill_rect, Clip};
-use crate::icons::{draw_icon, Icon};
-use crate::theme::Theme;
 use crate::Rect;
+use crate::draw::{Clip, fill_rect};
+use crate::icons::{Icon, draw_icon};
+use crate::theme::Theme;
 
 /// Logical height of the toolbar at the default zoom level.
 pub const TOOLBAR_HEIGHT: f32 = 30.0;
@@ -19,6 +19,7 @@ pub const TOOLBAR_HEIGHT: f32 = 30.0;
 pub enum ToolbarAction {
     OpenFile,
     OpenFolder,
+    Recent,
     DuplicateWindow,
     Settings,
 }
@@ -29,6 +30,7 @@ impl ToolbarAction {
         match self {
             ToolbarAction::OpenFile => "ファイルを開く",
             ToolbarAction::OpenFolder => "フォルダを開く",
+            ToolbarAction::Recent => "最近のアクセス",
             ToolbarAction::DuplicateWindow => "ウィンドウ複製",
             ToolbarAction::Settings => "設定",
         }
@@ -39,6 +41,7 @@ impl ToolbarAction {
         match self {
             ToolbarAction::OpenFile => "Ctrl+O",
             ToolbarAction::OpenFolder => "Ctrl+Shift+O",
+            ToolbarAction::Recent => "Ctrl+H",
             ToolbarAction::DuplicateWindow => "Ctrl+N",
             ToolbarAction::Settings => "Ctrl+,",
         }
@@ -49,6 +52,7 @@ impl ToolbarAction {
         match self {
             ToolbarAction::OpenFile => Icon::FileText,
             ToolbarAction::OpenFolder => Icon::FolderOpen,
+            ToolbarAction::Recent => Icon::History,
             ToolbarAction::DuplicateWindow => Icon::CopyPlus,
             ToolbarAction::Settings => Icon::Settings,
         }
@@ -56,9 +60,10 @@ impl ToolbarAction {
 }
 
 /// Buttons in display order (left to right).
-pub const ACTIONS: [ToolbarAction; 4] = [
+pub const ACTIONS: [ToolbarAction; 5] = [
     ToolbarAction::OpenFile,
     ToolbarAction::OpenFolder,
+    ToolbarAction::Recent,
     ToolbarAction::DuplicateWindow,
     ToolbarAction::Settings,
 ];
@@ -300,20 +305,24 @@ mod tests {
     }
 
     #[test]
-    fn the_toolbar_holds_exactly_four_actions_in_order() {
+    fn the_toolbar_holds_exactly_five_actions_in_order() {
         let layout = ToolbarLayout::compute(1000.0, style());
         let actions: Vec<_> = layout.items.iter().map(|item| item.action).collect();
         assert_eq!(actions, ACTIONS.to_vec());
-        assert_eq!(actions.len(), 4);
+        assert_eq!(actions.len(), 5);
         // Labels and shortcuts are the documented Japanese / Ctrl combos.
         assert_eq!(ToolbarAction::OpenFile.label(), "ファイルを開く");
         assert_eq!(ToolbarAction::OpenFolder.label(), "フォルダを開く");
+        assert_eq!(ToolbarAction::Recent.label(), "最近のアクセス");
         assert_eq!(ToolbarAction::DuplicateWindow.label(), "ウィンドウ複製");
         assert_eq!(ToolbarAction::Settings.label(), "設定");
         assert_eq!(ToolbarAction::OpenFile.shortcut(), "Ctrl+O");
         assert_eq!(ToolbarAction::OpenFolder.shortcut(), "Ctrl+Shift+O");
+        assert_eq!(ToolbarAction::Recent.shortcut(), "Ctrl+H");
         assert_eq!(ToolbarAction::DuplicateWindow.shortcut(), "Ctrl+N");
         assert_eq!(ToolbarAction::Settings.shortcut(), "Ctrl+,");
+        assert_eq!(ToolbarAction::Recent.icon(), Icon::History);
+        assert_ne!(ToolbarAction::Recent.icon(), ToolbarAction::OpenFile.icon());
     }
 
     #[test]

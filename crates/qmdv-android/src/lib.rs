@@ -16,8 +16,9 @@
 pub mod html_render;
 
 pub use html_render::{
-    is_binary_bytes, is_markdown_filename, render_code, render_markdown, render_markdown_json,
-    version, RenderResult, TocItem,
+    RenderResult, TocItem, is_binary_bytes, is_markdown_filename, render_code,
+    render_code_with_tab_width, render_markdown, render_markdown_json,
+    render_markdown_json_with_tab_width, render_markdown_with_tab_width, version,
 };
 
 #[cfg(target_os = "android")]

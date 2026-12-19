@@ -16,6 +16,27 @@ use std::sync::Arc;
 
 use crate::doc::{Block, BlockKind, Document, Inline};
 
+/// Compiled regex size budget (2 MiB) to keep memory bounded on hostile patterns.
+const MAX_REGEX_SIZE_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound on regex matches returned for a single query.
+pub const MAX_REGEX_MATCHES: usize = 100_000;
+
+/// Options controlling how [`TextIndex::search_with_options`] and
+/// [`find_matches_with_options`] match a query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// When `true`, match character case exactly. When `false` (default),
+    /// matching is Unicode case-insensitive.
+    pub case_sensitive: bool,
+    /// When `true`, accept a match only when the characters immediately before
+    /// and after it are not word characters (`ch.is_alphanumeric() || ch == '_'`).
+    /// Text start and end count as boundaries.
+    pub whole_word: bool,
+    /// When `true`, compile the query as a regular expression using the
+    /// linear-time `regex` crate.
+    pub regex: bool,
+}
+
 /// A search query together with its pre-folded (Unicode lowercase) form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchQuery {
@@ -149,40 +170,73 @@ impl TextIndex {
     /// All occurrences of `query` in the original text, non-overlapping.
     ///
     /// Uses the precomputed folded copy and never allocates a full-document
-    /// lowercase string or offset table per call.
+    /// lowercase string or offset table per call. Delegates to
+    /// [`TextIndex::search_with_options`] with [`SearchOptions::default`].
     pub fn find_matches(&self, query: &SearchQuery) -> Vec<Range<usize>> {
+        self.search_with_options(query, SearchOptions::default())
+            .unwrap_or_default()
+    }
+
+    /// All non-overlapping occurrences of `query` matching `options`.
+    ///
+    /// Returns `Err(String)` when `options.regex` is `true` and the query is
+    /// not a valid regular expression (or exceeds the compiled size limit).
+    /// Zero-length regex matches are skipped without looping.
+    pub fn search_with_options(
+        &self,
+        query: &SearchQuery,
+        options: SearchOptions,
+    ) -> Result<Vec<Range<usize>>, String> {
         if query.is_empty() || self.text.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let needle = query.folded();
-        if needle.is_empty() {
-            return Vec::new();
+        if options.regex {
+            return find_regex_matches(&self.text, query.as_str(), options);
         }
-        if self.plain {
+        let mut matches = if options.case_sensitive {
             let raw = query.as_str();
             if raw.is_empty() {
-                return Vec::new();
+                return Ok(Vec::new());
             }
-            // ASCII needles can be scanned case-insensitively in place without
-            // folding the whole (non-ASCII) source. This keeps the results in
-            // sync with the renderer, which always highlights ignoring case.
-            if raw.is_ascii() {
-                return find_ascii_ci(&self.text, raw);
-            }
-            return self
-                .text
+            self.text
                 .match_indices(raw)
                 .map(|(start, found)| start..start + found.len())
-                .collect();
-        }
-        if self.ascii {
-            if !needle.is_ascii() {
-                return Vec::new();
+                .collect()
+        } else {
+            let needle = query.folded();
+            if needle.is_empty() {
+                return Ok(Vec::new());
             }
-            return find_ascii_ci(&self.text, needle);
+            if self.plain {
+                let raw = query.as_str();
+                if raw.is_empty() {
+                    return Ok(Vec::new());
+                }
+                // ASCII needles can be scanned case-insensitively in place without
+                // folding the whole (non-ASCII) source. This keeps the results in
+                // sync with the renderer, which always highlights ignoring case.
+                if raw.is_ascii() {
+                    find_ascii_ci(&self.text, raw)
+                } else {
+                    self.text
+                        .match_indices(raw)
+                        .map(|(start, found)| start..start + found.len())
+                        .collect()
+                }
+            } else if self.ascii {
+                if !needle.is_ascii() {
+                    return Ok(Vec::new());
+                }
+                find_ascii_ci(&self.text, needle)
+            } else {
+                let haystack = self.folded.as_deref().unwrap_or(&self.text);
+                match_folded(self.text.len(), haystack, self.origin.as_deref(), needle)
+            }
+        };
+        if options.whole_word {
+            matches.retain(|range| is_word_boundary_match(&self.text, range.start, range.end));
         }
-        let haystack = self.folded.as_deref().unwrap_or(&self.text);
-        match_folded(self.text.len(), haystack, self.origin.as_deref(), needle)
+        Ok(matches)
     }
 
     /// Bytes retained for the precomputed fold (0 for ASCII text).
@@ -326,22 +380,101 @@ pub fn find_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> {
 /// Intended for per-fragment highlighting: the query is folded once per input
 /// event, and only the (small) visible fragment text is folded here.
 pub fn find_matches_in(haystack: &str, query: &SearchQuery) -> Vec<Range<usize>> {
+    find_matches_with_options(haystack, query, SearchOptions::default()).unwrap_or_default()
+}
+
+/// Like [`find_matches_in`], applying [`SearchOptions`].
+pub fn find_matches_with_options(
+    haystack: &str,
+    query: &SearchQuery,
+    options: SearchOptions,
+) -> Result<Vec<Range<usize>>, String> {
     if query.is_empty() || haystack.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let needle = query.folded();
-    if needle.is_empty() {
-        return Vec::new();
+    if options.regex {
+        return find_regex_matches(haystack, query.as_str(), options);
     }
-    if haystack.is_ascii() {
-        if !needle.is_ascii() {
-            return Vec::new();
+    let mut matches = if options.case_sensitive {
+        let raw = query.as_str();
+        if raw.is_empty() {
+            return Ok(Vec::new());
         }
-        return find_ascii_ci(haystack, needle);
+        haystack
+            .match_indices(raw)
+            .map(|(start, found)| start..start + found.len())
+            .collect()
+    } else {
+        let needle = query.folded();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        if haystack.is_ascii() {
+            if !needle.is_ascii() {
+                return Ok(Vec::new());
+            }
+            find_ascii_ci(haystack, needle)
+        } else {
+            let (folded, origin) = fold_owned(haystack);
+            let folded = folded.as_deref().unwrap_or(haystack);
+            match_folded(haystack.len(), folded, origin.as_deref(), needle)
+        }
+    };
+    if options.whole_word {
+        matches.retain(|range| is_word_boundary_match(haystack, range.start, range.end));
     }
-    let (folded, origin) = fold_owned(haystack);
-    let folded = folded.as_deref().unwrap_or(haystack);
-    match_folded(haystack.len(), folded, origin.as_deref(), needle)
+    Ok(matches)
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_word_boundary_match(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = text
+        .get(..start)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_none_or(|ch| !is_word_char(ch));
+    let after_ok = text
+        .get(end..)
+        .and_then(|suffix| suffix.chars().next())
+        .is_none_or(|ch| !is_word_char(ch));
+    before_ok && after_ok
+}
+
+fn find_regex_matches(
+    text: &str,
+    pattern: &str,
+    options: SearchOptions,
+) -> Result<Vec<Range<usize>>, String> {
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(!options.case_sensitive)
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .build()
+        .map_err(|err| err.to_string())?;
+    let mut matches = Vec::new();
+    let mut cursor = 0usize;
+    while cursor <= text.len() {
+        let Some(found) = re.find_at(text, cursor) else {
+            break;
+        };
+        if found.end() == found.start() {
+            if found.end() >= text.len() {
+                break;
+            }
+            let step = text[found.end()..].chars().next().map_or(1, char::len_utf8);
+            cursor = found.end() + step;
+            continue;
+        }
+        if !options.whole_word || is_word_boundary_match(text, found.start(), found.end()) {
+            matches.push(found.start()..found.end());
+            if matches.len() >= MAX_REGEX_MATCHES {
+                break;
+            }
+        }
+        cursor = found.end();
+    }
+    Ok(matches)
 }
 
 /// ASCII-only case-insensitive search over bytes without allocating.
@@ -394,7 +527,7 @@ fn fold_owned(text: &str) -> (Option<String>, Option<Vec<u32>>) {
         for lower in ch.to_lowercase() {
             width += lower.len_utf8();
         }
-        origin.extend(std::iter::repeat(offset as u32).take(width));
+        origin.extend(std::iter::repeat_n(offset as u32, width));
     }
     origin.push(text.len() as u32);
     (Some(folded), Some(origin))
@@ -710,5 +843,117 @@ mod tests {
         let index = text_index(&doc);
         assert!(index.text.contains("let x = 1;"));
         assert!(index.text.contains("alt text"));
+    }
+
+    #[test]
+    fn search_with_options_case_sensitive() {
+        let text = "Hello hello HELLO";
+        let index = index_of(text);
+        let opts = SearchOptions {
+            case_sensitive: true,
+            ..SearchOptions::default()
+        };
+        let hits = index
+            .search_with_options(&SearchQuery::new("hello"), opts)
+            .expect("search");
+        assert_eq!(hits, vec![6..11]);
+        assert_eq!(
+            find_matches_with_options(text, &SearchQuery::new("HELLO"), opts).unwrap(),
+            vec![12..17]
+        );
+    }
+
+    #[test]
+    fn search_with_options_whole_word_ascii_and_japanese() {
+        let text = "cat concat _cat cat_ (cat) 「cat」 あいうcatえお cat。";
+        let index = index_of(text);
+        let opts = SearchOptions {
+            whole_word: true,
+            ..SearchOptions::default()
+        };
+        let hits = index
+            .search_with_options(&SearchQuery::new("cat"), opts)
+            .expect("search");
+        let found: Vec<&str> = hits.iter().map(|r| &text[r.clone()]).collect();
+        // Hits: leading `cat`, `(cat)`, `「cat」`, trailing `cat。`.
+        // Rejected: `concat`, `_cat`, `cat_`, `あいうcatえお`.
+        assert_eq!(found, vec!["cat", "cat", "cat", "cat"]);
+        assert_eq!(hits.len(), 4);
+    }
+
+    #[test]
+    fn search_with_options_regex_and_combinations() {
+        let text = "foo1 foo23 bar Foo9 cat catalog dog";
+        let index = index_of(text);
+
+        let regex_ci = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let hits = index
+            .search_with_options(&SearchQuery::new(r"foo\d+"), regex_ci)
+            .expect("regex ci");
+        let words: Vec<&str> = hits.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(words, vec!["foo1", "foo23", "Foo9"]);
+
+        let regex_cs = SearchOptions {
+            case_sensitive: true,
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let hits = index
+            .search_with_options(&SearchQuery::new(r"foo\d+"), regex_cs)
+            .expect("regex cs");
+        let words: Vec<&str> = hits.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(words, vec!["foo1", "foo23"]);
+
+        let regex_ww = SearchOptions {
+            whole_word: true,
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let hits = index
+            .search_with_options(&SearchQuery::new("(cat|dog)"), regex_ww)
+            .expect("regex whole word");
+        let words: Vec<&str> = hits.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(words, vec!["cat", "dog"]);
+    }
+
+    #[test]
+    fn search_with_options_handles_zero_length_and_invalid_regex() {
+        let text = "baaac 日本語";
+        let index = index_of(text);
+        let opts = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        // `a*` matches zero-length positions everywhere; must not hang and must
+        // skip empty matches while still returning "aaa".
+        let hits = index
+            .search_with_options(&SearchQuery::new("a*"), opts)
+            .expect("a*");
+        assert_eq!(hits, vec![1..4]);
+
+        // Anchors alone produce only zero-length matches.
+        assert!(
+            index
+                .search_with_options(&SearchQuery::new("^"), opts)
+                .expect("^")
+                .is_empty()
+        );
+        assert!(
+            index
+                .search_with_options(&SearchQuery::new("$"), opts)
+                .expect("$")
+                .is_empty()
+        );
+
+        // Invalid regex returns Err without panicking.
+        assert!(
+            index
+                .search_with_options(&SearchQuery::new("["), opts)
+                .is_err()
+        );
+        assert!(find_matches_with_options(text, &SearchQuery::new("(abc"), opts).is_err());
     }
 }

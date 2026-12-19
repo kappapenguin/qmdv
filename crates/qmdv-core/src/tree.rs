@@ -30,22 +30,71 @@ struct DirEntryData {
 }
 
 /// Expanded/selected state and lazily-loaded children of one sidebar tree.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TreeState {
     root: PathBuf,
     children: HashMap<PathBuf, Vec<DirEntryData>>,
     expanded: HashSet<PathBuf>,
     selected: Option<PathBuf>,
     rows: Vec<TreeRow>,
+    show_hidden: bool,
+}
+
+impl Default for TreeState {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            children: HashMap::new(),
+            expanded: HashSet::new(),
+            selected: None,
+            rows: Vec::new(),
+            show_hidden: true,
+        }
+    }
 }
 
 impl TreeState {
     /// Create a tree rooted at `root` (normally the parent directory of the
     /// open file). The root itself is expanded and its children are listed.
+    /// Hidden files are shown by default.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        let mut state = Self::default();
+        Self::new_with_options(root, true)
+    }
+
+    /// Create a tree with an explicit hidden-file policy.
+    ///
+    /// When `show_hidden` is `true`, dotfiles and dot-directories (except heavy
+    /// build/cache directories such as `.git` and `.gradle`) are listed.
+    pub fn new_with_options(root: impl Into<PathBuf>, show_hidden: bool) -> Self {
+        let mut state = Self {
+            show_hidden,
+            ..Self::default()
+        };
         state.set_root(root.into());
         state
+    }
+
+    /// Whether dotfiles and dot-directories are currently listed.
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    /// Change the hidden-file policy and refresh every already-loaded
+    /// directory in place, keeping expansion state.
+    ///
+    /// Returns `true` when the policy actually changed.
+    pub fn set_show_hidden(&mut self, show_hidden: bool) -> bool {
+        if self.show_hidden == show_hidden {
+            return false;
+        }
+        self.show_hidden = show_hidden;
+        let loaded: Vec<PathBuf> = self.children.keys().cloned().collect();
+        self.children.clear();
+        for dir in loaded {
+            self.load_dir(&dir);
+        }
+        self.rebuild();
+        true
     }
 
     pub fn root(&self) -> &Path {
@@ -200,7 +249,7 @@ impl TreeState {
             return;
         }
         self.children
-            .insert(dir.to_path_buf(), read_dir_sorted(dir));
+            .insert(dir.to_path_buf(), read_dir_sorted(dir, self.show_hidden));
     }
 
     fn rebuild(&mut self) {
@@ -253,16 +302,17 @@ fn build_rows(
     }
 }
 
-fn read_dir_sorted(dir: &Path) -> Vec<DirEntryData> {
+fn read_dir_sorted(dir: &Path, show_hidden: bool) -> Vec<DirEntryData> {
     let mut entries = Vec::new();
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return entries;
     };
     for entry in read_dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        // Hidden entries (`.git`, `.env`, …) are never shown; skip them before
-        // any metadata syscall.
-        if name.starts_with('.') {
+        // Hidden entries (`.env`, `.gitignore`, …) are skipped in the default
+        // mode before any metadata syscall; `show_hidden` lists them except for
+        // the heavy build/cache directories rejected below.
+        if !show_hidden && name.starts_with('.') {
             continue;
         }
         let path = entry.path();
@@ -280,9 +330,9 @@ fn read_dir_sorted(dir: &Path) -> Vec<DirEntryData> {
         if is_dir && is_ignored_dir_name(&name) {
             continue;
         }
-        // Files with a known binary extension are hidden from the tree;
-        // everything else (text, unknown extensions, extension-less files) is
-        // offered because the code viewer accepts any NUL-free text.
+        // Files with a known binary extension (other than the supported
+        // standalone image formats) are hidden from the tree; everything else
+        // is offered because the code viewer accepts any NUL-free text.
         if !is_dir && !is_viewable_path(&path) {
             continue;
         }
@@ -316,15 +366,13 @@ fn push_dir_entry(entries: &mut Vec<DirEntryData>, entry: DirEntryData) -> bool 
     true
 }
 
-/// Directory names that are always hidden from the sidebar (case-insensitive).
-const IGNORED_DIR_NAMES: &[&str] = &[
-    "node_modules",
-    "target",
-    "__pycache__",
-    ".gradle",
-    ".idea",
-    ".vscode",
-];
+/// Heavy build/dependency/cache directory names that are always hidden from
+/// the sidebar (case-insensitive), even when hidden files are shown.
+///
+/// Dot-directories such as `.github`, `.vscode`, `.idea` and `.config` *are*
+/// listed when `show_hidden` is enabled; only the huge, noisy caches are
+/// skipped so repositories stay fast to browse.
+const IGNORED_DIR_NAMES: &[&str] = &["node_modules", "target", "__pycache__", ".git", ".gradle"];
 
 /// Whether a *directory* name is a build/dependency cache that is hidden.
 ///
@@ -441,18 +489,74 @@ pub fn is_code(path: &Path) -> bool {
     )
 }
 
-/// Extensions of files that the viewer never displays: images, archives,
-/// executables/libraries, office documents, media containers and databases.
+/// Image file extensions that open in the standalone image viewer
+/// (case-insensitive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Svg,
+    Bmp,
+    Ico,
+    Cur,
+    Tiff,
+    Avif,
+    Heic,
+    Heif,
+    Tga,
+    Qoi,
+    Pnm,
+    Hdr,
+    Exr,
+    Dds,
+}
+
+/// Whether `path` has an image extension supported by the standalone viewer.
+pub fn is_image_extension(path: &Path) -> bool {
+    image_format(path).is_some()
+}
+
+/// Image format for `path`, if its extension is one of the supported ones.
+pub fn image_format(path: &Path) -> Option<ImageFormat> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" | "apng" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" | "jfif" => Some(ImageFormat::Jpeg),
+        "webp" => Some(ImageFormat::Webp),
+        "gif" => Some(ImageFormat::Gif),
+        "svg" => Some(ImageFormat::Svg),
+        "bmp" => Some(ImageFormat::Bmp),
+        "ico" => Some(ImageFormat::Ico),
+        "cur" => Some(ImageFormat::Cur),
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
+        "avif" => Some(ImageFormat::Avif),
+        "heic" => Some(ImageFormat::Heic),
+        "heif" => Some(ImageFormat::Heif),
+        "tga" => Some(ImageFormat::Tga),
+        "qoi" => Some(ImageFormat::Qoi),
+        "pnm" | "ppm" | "pgm" | "pbm" => Some(ImageFormat::Pnm),
+        "hdr" => Some(ImageFormat::Hdr),
+        "exr" => Some(ImageFormat::Exr),
+        "dds" => Some(ImageFormat::Dds),
+        _ => None,
+    }
+}
+
+/// Extensions of files that the viewer never displays: unsupported images,
+/// archives, executables/libraries, office documents, media containers and
+/// databases.
 ///
 /// Everything not listed here (including unknown and missing extensions) is
 /// treated as possible text and offered in the sidebar; the content check
 /// (`NUL` bytes) still rejects binaries when they are opened. `.dat` is
 /// deliberately *not* blocked: plain-text `.dat` files are common and NUL
-/// detection catches the binary ones.
+/// detection catches the binary ones. Supported standalone image formats are
+/// viewable and therefore also omitted here.
 const BINARY_EXTENSIONS: &[&str] = &[
-    // Images
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "psd", "avif", "heic",
-    // Executables / libraries / objects
+    // Unsupported image formats
+    "psd", // Executables / libraries / objects
     "exe", "dll", "sys", "msi", "msix", "class", "jar", "war", "pyc", "o", "obj", "lib", "so",
     "dylib", "a", "bin", "iso", "dmg", "pkg", // Archives / compression
     "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", // Documents
@@ -683,55 +787,238 @@ mod tests {
     }
 
     #[test]
-    fn tree_hides_unviewable_files_and_ignored_directories() {
+    fn image_extensions_are_recognized_case_insensitively() {
+        for path in [
+            "a.png",
+            "b.JPG",
+            "c.jpeg",
+            "c2.jfif",
+            "d.WebP",
+            "e.gif",
+            "f.apng",
+            "f.svg",
+            "dir/photo.PNG",
+            "g.bmp",
+            "h.ico",
+            "i.cur",
+            "j.tif",
+            "k.TIFF",
+            "l.avif",
+            "m.heic",
+            "n.heif",
+            "o.tga",
+            "p.qoi",
+            "q.pnm",
+            "r.ppm",
+            "s.pgm",
+            "t.pbm",
+            "u.hdr",
+            "v.exr",
+            "w.dds",
+        ] {
+            assert!(
+                is_image_extension(Path::new(path)),
+                "{path} should be an image"
+            );
+            assert!(
+                is_viewable_path(Path::new(path)),
+                "{path} should be viewable"
+            );
+            assert!(
+                !is_binary_extension(Path::new(path)),
+                "{path} must not be blocked as binary"
+            );
+        }
+        for path in ["a.psd", "b.md", "c.txt", "noext", "d.svgz", "e.avifs"] {
+            assert!(
+                !is_image_extension(Path::new(path)),
+                "{path} is not a supported image"
+            );
+        }
+        assert!(is_binary_extension(Path::new("x.psd")));
+        assert_eq!(image_format(Path::new("x.jpg")), Some(ImageFormat::Jpeg));
+        assert_eq!(image_format(Path::new("x.apng")), Some(ImageFormat::Png));
+        assert_eq!(image_format(Path::new("x.SVG")), Some(ImageFormat::Svg));
+        assert_eq!(image_format(Path::new("x.avif")), Some(ImageFormat::Avif));
+        assert_eq!(image_format(Path::new("x.heic")), Some(ImageFormat::Heic));
+        assert_eq!(image_format(Path::new("x.cur")), Some(ImageFormat::Cur));
+        assert_eq!(image_format(Path::new("x.txt")), None);
+    }
+
+    #[test]
+    fn tree_hides_unviewable_files_and_heavy_directories() {
         let temp = TempDir::new("filter");
         std::fs::create_dir_all(temp.root.join(".git")).expect("create .git");
+        std::fs::create_dir_all(temp.root.join(".gradle")).expect("create .gradle");
         std::fs::create_dir_all(temp.root.join("node_modules")).expect("create node_modules");
         std::fs::create_dir_all(temp.root.join("target")).expect("create target");
         std::fs::create_dir_all(temp.root.join("src")).expect("create src");
         std::fs::write(temp.root.join("notes.md"), "# notes\n").expect("write md");
         std::fs::write(temp.root.join("main.rs"), "fn main() {}\n").expect("write rs");
         std::fs::write(temp.root.join("photo.png"), b"\x89PNG\r\n").expect("write png");
+        std::fs::write(temp.root.join("diagram.SVG"), "<svg/>").expect("write svg");
         std::fs::write(temp.root.join("data.bin"), b"\0\0\0").expect("write bin");
         std::fs::write(temp.root.join("runtime.exe"), b"MZ\0\0").expect("write exe");
         std::fs::write(temp.root.join("logs.dat"), "key=value\n").expect("write dat");
         std::fs::write(temp.root.join(".hidden.md"), "# hidden\n").expect("write hidden");
 
         let state = TreeState::new(&temp.root);
+        assert!(state.show_hidden(), "hidden files are shown by default");
         let listed = names(&state);
         let root_name = temp.root.file_name().unwrap().to_string_lossy();
         assert_eq!(listed[0], root_name);
         assert!(listed.contains(&"src".to_owned()));
         assert!(listed.contains(&"notes.md".to_owned()));
         assert!(listed.contains(&"main.rs".to_owned()));
-        // Unknown-extension text is now visible (Phase 6e-1).
+        // Unknown-extension text and supported images are visible.
         assert!(listed.contains(&"logs.dat".to_owned()));
+        assert!(listed.contains(&"photo.png".to_owned()));
+        assert!(listed.contains(&"diagram.SVG".to_owned()));
+        // Dotfiles are visible when hidden files are shown.
+        assert!(listed.contains(&".hidden.md".to_owned()));
         for hidden in [
             ".git",
+            ".gradle",
             "node_modules",
             "target",
-            "photo.png",
             "data.bin",
             "runtime.exe",
-            ".hidden.md",
         ] {
             assert!(
                 !listed.contains(&hidden.to_owned()),
                 "{hidden} must be hidden from the tree"
             );
         }
+
+        // With show_hidden = false every dot-prefixed entry is hidden.
+        let hidden_state = TreeState::new_with_options(&temp.root, false);
+        let listed = names(&hidden_state);
+        assert!(listed.contains(&"photo.png".to_owned()));
+        assert!(!listed.contains(&".hidden.md".to_owned()));
+    }
+
+    #[test]
+    fn show_hidden_lists_dotfiles_and_dotdirs_but_not_heavy_caches() {
+        let temp = TempDir::new("dotfiles");
+        for dir in [
+            ".github",
+            ".vscode",
+            ".idea",
+            ".git",
+            ".gradle",
+            "node_modules",
+        ] {
+            std::fs::create_dir_all(temp.root.join(dir)).expect("create dir");
+        }
+        for file in [".gitignore", ".env", ".editorconfig"] {
+            std::fs::write(temp.root.join(file), "x\n").expect("write file");
+        }
+        std::fs::write(temp.root.join("visible.md"), "# visible\n").expect("write visible");
+
+        let shown = TreeState::new_with_options(&temp.root, true);
+        let listed = names(&shown);
+        for expected in [
+            ".github",
+            ".vscode",
+            ".idea",
+            ".gitignore",
+            ".env",
+            ".editorconfig",
+            "visible.md",
+        ] {
+            assert!(
+                listed.contains(&expected.to_owned()),
+                "{expected} should be visible with show_hidden = true"
+            );
+        }
+        for hidden in [".git", ".gradle", "node_modules"] {
+            assert!(
+                !listed.contains(&hidden.to_owned()),
+                "{hidden} is a heavy cache directory and stays hidden"
+            );
+        }
+
+        let hidden = TreeState::new_with_options(&temp.root, false);
+        let listed = names(&hidden);
+        assert!(listed.contains(&"visible.md".to_owned()));
+        for dot in [
+            ".github",
+            ".vscode",
+            ".idea",
+            ".gitignore",
+            ".env",
+            ".editorconfig",
+        ] {
+            assert!(
+                !listed.contains(&dot.to_owned()),
+                "{dot} should be hidden with show_hidden = false"
+            );
+        }
+    }
+
+    #[test]
+    fn set_show_hidden_refreshes_loaded_directories_immediately() {
+        let temp = TempDir::new("toggle-hidden");
+        std::fs::create_dir_all(temp.root.join(".github")).expect("create .github");
+        std::fs::create_dir_all(temp.root.join("sub")).expect("create sub");
+        std::fs::write(temp.root.join(".env"), "A=1\n").expect("write .env");
+        std::fs::write(temp.root.join("sub").join(".secret"), "x\n").expect("write secret");
+        std::fs::write(temp.root.join("sub").join("c.md"), "# c\n").expect("write c");
+
+        let mut state = TreeState::new_with_options(&temp.root, false);
+        let sub = temp.root.join("sub");
+        state.expand(&sub);
+        assert!(!names(&state).contains(&".env".to_owned()));
+        assert!(!names(&state).contains(&".github".to_owned()));
+        assert!(!names(&state).contains(&".secret".to_owned()));
+
+        assert!(state.set_show_hidden(true));
+        assert!(!state.set_show_hidden(true), "unchanged policy is a no-op");
+        let listed = names(&state);
+        assert!(listed.contains(&".env".to_owned()));
+        assert!(listed.contains(&".github".to_owned()));
+        assert!(
+            listed.contains(&".secret".to_owned()),
+            "expanded subdirectories are reloaded too"
+        );
+        assert!(listed.contains(&"c.md".to_owned()));
+        // Expansion state survives the refresh.
+        assert!(
+            state
+                .rows()
+                .iter()
+                .any(|row| row.path == sub && row.expanded)
+        );
+
+        assert!(state.set_show_hidden(false));
+        let listed = names(&state);
+        assert!(!listed.contains(&".env".to_owned()));
+        assert!(!listed.contains(&".github".to_owned()));
+        assert!(!listed.contains(&".secret".to_owned()));
+        assert!(listed.contains(&"c.md".to_owned()));
     }
 
     #[test]
     fn binary_extension_blocklist_is_case_insensitive() {
         for path in [
-            "a.png", "b.JPG", "c.exe", "d.SO", "e.zip", "f.pdf", "g.mp4", "h.db", "i.ttf",
+            "a.psd", "b.PSD", "c.exe", "d.SO", "e.zip", "f.pdf", "g.mp4", "h.db", "i.ttf",
         ] {
             assert!(
                 is_binary_extension(Path::new(path)),
                 "{path} should be blocked"
             );
             assert!(!is_viewable_path(Path::new(path)));
+        }
+        // Previously blocked image formats are now viewable standalone images.
+        for path in [
+            "photo.bmp",
+            "icon.ico",
+            "scan.tif",
+            "photo.avif",
+            "photo.heic",
+        ] {
+            assert!(!is_binary_extension(Path::new(path)), "{path}");
+            assert!(is_viewable_path(Path::new(path)), "{path}");
         }
         for path in ["notes.dat", "README", "Makefile", "x.weird", "Dockerfile"] {
             assert!(
@@ -747,11 +1034,16 @@ mod tests {
         let temp = TempDir::new("ignored-dirs");
         std::fs::create_dir_all(temp.root.join("target")).expect("create target dir");
         std::fs::create_dir_all(temp.root.join("node_modules")).expect("create modules dir");
+        std::fs::create_dir_all(temp.root.join(".vscode")).expect("create .vscode dir");
+        std::fs::create_dir_all(temp.root.join(".idea")).expect("create .idea dir");
         std::fs::write(temp.root.join("target_file.txt"), "x\n").expect("write");
         let state = TreeState::new(&temp.root);
         let listed = names(&state);
         assert!(!listed.contains(&"target".to_owned()));
         assert!(!listed.contains(&"node_modules".to_owned()));
+        // IDE dot-directories are shown when hidden files are enabled.
+        assert!(listed.contains(&".vscode".to_owned()));
+        assert!(listed.contains(&".idea".to_owned()));
 
         // Same names as *files* are ordinary text and must stay visible.
         let files = TempDir::new("ignored-files");
@@ -762,7 +1054,11 @@ mod tests {
         assert!(listed.contains(&"target".to_owned()));
         assert!(listed.contains(&"node_modules".to_owned()));
         assert!(is_ignored_dir_name("Target"));
+        assert!(is_ignored_dir_name(".GIT"));
+        assert!(is_ignored_dir_name(".gradle"));
         assert!(!is_ignored_dir_name("target_file.txt"));
+        assert!(!is_ignored_dir_name(".vscode"));
+        assert!(!is_ignored_dir_name(".idea"));
     }
 
     #[test]

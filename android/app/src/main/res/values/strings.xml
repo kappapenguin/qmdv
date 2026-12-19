@@ -8,6 +8,17 @@
     <string name="search_next">次の一致</string>
     <string name="search_close">検索を閉じる</string>
     <string name="search_clear">検索語を消去</string>
+    <string name="search_case_sensitive">大文字と小文字を区別</string>
+    <string name="search_whole_word">単語単位で一致</string>
+    <string name="search_regex">正規表現</string>
+    <string name="search_regex_error">正規表現エラー</string>
+    <string name="task_write_unsupported">このファイルは書き込みできません</string>
+    <string name="task_write_failed">このファイルは書き込みできません（書き込み権限なし）</string>
+    <string name="task_write_conflict">ファイルが外部で変更されたため更新できませんでした</string>
+    <string name="reload_action">再読み込み</string>
+    <string name="link_no_app">リンクを開けるアプリが見つかりません</string>
+    <string name="link_cannot_open">リンクを開けませんでした</string>
+    <string name="link_file_uri_blocked">Android の制限により file:// リンクを開けません</string>
     <string name="new_tab">新しいタブ</string>
     <string name="tab_close">タブを閉じる</string>
     <string name="folder_mode">フォルダ</string>
@@ -17,6 +28,7 @@
     <!-- Bottom operation bar. -->
     <string name="bottom_nav">ナビ</string>
     <string name="bottom_open">開く</string>
+    <string name="bottom_recent">最近</string>
     <string name="bottom_search">検索</string>
     <string name="bottom_display">表示</string>
     <string name="bottom_tabs">タブ %1$d</string>
@@ -62,10 +74,21 @@
     <string name="theme_light">ライト</string>
     <string name="theme_dark">ダーク</string>
     <string name="theme_amoled">AMOLED</string>
-    <string name="display_word_wrap">コードを折り返す</string>
+    <string name="display_page_width">本文幅</string>
+    <string name="page_width_auto">自動</string>
+    <string name="page_width_readable">中央</string>
+    <string name="page_width_fixed">固定幅</string>
+    <string name="display_tab_width">タブ幅</string>
+    <string name="tab_width_2">2</string>
+    <string name="tab_width_4">4</string>
+    <string name="tab_width_8">8</string>
+    <string name="display_hard_breaks">単一改行で改行する</string>
+    <string name="display_word_wrap">コード・表を折り返す（OFFで横スクロール）</string>
     <string name="display_keep_screen_on">画面スリープを防止</string>
     <string name="display_chapter_badge">現在の章を上部に表示</string>
     <string name="display_hide_bars">スクロールでバーを隠す</string>
+    <string name="display_show_hidden_files">隠しファイルを表示</string>
+    <string name="display_load_remote_images">リモート画像を表示</string>
     <string name="display_clear_cache">キャッシュと履歴を削除</string>
     <string name="cache_cleared">キャッシュと履歴を削除しました</string>
 
@@ -73,4 +96,10 @@
     <string name="copy_too_large">コピーするテキストが大きすぎます（%1$d 文字 / 上限 %2$d 文字）</string>
     <string name="copy_failed">コピーできませんでした</string>
     <string name="plain_page_truncated">入力が大きすぎるため先頭 %1$d 文字のみ表示します</string>
+
+    <!-- Standalone image viewer. -->
+    <string name="image_viewer_toggle_actual">実寸表示</string>
+    <string name="image_viewer_toggle_fit">画面に合わせる</string>
+    <string name="image_viewer_hint">タップで実寸 / 画面に合わせるを切替</string>
+    <string name="image_viewer_load_error">画像を読み込めませんでした。ファイルが削除されたか、読み取り権限が失われた可能性があります。</string>
 </resources>

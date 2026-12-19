@@ -12,10 +12,10 @@ use tiny_skia::Pixmap;
 
 use crate::canvas::{CanvasMut, CanvasSize};
 use crate::fonts::Fonts;
-use crate::icons::{draw_icon_clipped, Icon};
+use crate::icons::{Icon, draw_icon_clipped};
 use crate::image_cache::DecodedImage;
-use crate::layout::{Fragment, Glyph, ImagePlacement, Line};
-use crate::selection::{selection_line_span, Highlights};
+use crate::layout::{Fragment, Glyph, HScrollRegion, ImagePlacement, Line};
+use crate::selection::{CurrentMatch, Highlights, selection_line_span};
 use crate::theme::{Color, Theme};
 
 /// A rectangle in device logical pixels.
@@ -90,9 +90,64 @@ pub fn draw(
     view: &Viewport,
     highlights: &Highlights<'_>,
 ) {
-    let clip = clip_for(view, canvas);
+    draw_with_regions_at(fonts, lines, canvas, theme, view, highlights, &[], 0);
+}
+
+/// Like [`draw_with_regions`], selecting animation frames at `anim_elapsed_ms`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_with_regions_at(
+    fonts: &mut Fonts,
+    lines: &[Line],
+    canvas: &mut CanvasMut<'_>,
+    theme: &Theme,
+    view: &Viewport,
+    highlights: &Highlights<'_>,
+    regions: &[HScrollRegion],
+    anim_elapsed_ms: u64,
+) {
+    let base_clip = clip_for(view, canvas);
     for (index, line) in lines.iter().enumerate() {
-        draw_line(fonts, canvas, line, index, theme, view, highlights, &clip);
+        let region = line
+            .h_region
+            .and_then(|id| regions.iter().find(|region| region.id == id));
+        let clip = match region {
+            Some(region) => region_clip(view, region, base_clip, canvas),
+            None => base_clip,
+        };
+        draw_line(
+            fonts,
+            canvas,
+            line,
+            index,
+            theme,
+            view,
+            highlights,
+            region,
+            &clip,
+            &base_clip,
+            anim_elapsed_ms,
+        );
+    }
+}
+
+fn region_clip(
+    view: &Viewport,
+    region: &HScrollRegion,
+    base: Clip,
+    canvas: &CanvasMut<'_>,
+) -> Clip {
+    let rect = Rect::new(
+        view.origin_x + region.x,
+        view.origin_y + region.y - view.scroll_y,
+        region.width,
+        region.height,
+    );
+    let local = Clip::from_rect(rect, canvas);
+    Clip {
+        x0: base.x0.max(local.x0),
+        y0: base.y0.max(local.y0),
+        x1: base.x1.min(local.x1),
+        y1: base.y1.min(local.y1),
     }
 }
 
@@ -105,7 +160,10 @@ fn draw_line(
     theme: &Theme,
     view: &Viewport,
     highlights: &Highlights<'_>,
+    region: Option<&HScrollRegion>,
     clip: &Clip,
+    base_clip: &Clip,
+    anim_elapsed_ms: u64,
 ) {
     let top = (line.y + view.origin_y - view.scroll_y).floor();
     let y0 = top as i32;
@@ -113,17 +171,32 @@ fn draw_line(
     let height = (y1 - y0).max(0) as u32;
 
     let origin_x = view.origin_x;
+    let scroll_shift = region.map_or(0.0, |region| region.scroll_x);
+    let line_origin_x = origin_x - scroll_shift;
+    let line_view = Viewport {
+        origin_x: line_origin_x,
+        ..*view
+    };
 
-    // Code-block background band (spans the full content width).
+    // Code-block background band (spans the full content width and stays
+    // anchored to the viewport while the block's rows scroll horizontally).
     if let Some(bg) = line.background {
-        fill_rect(canvas, origin_x, top, view.width, height as f32, bg, clip);
+        fill_rect(
+            canvas,
+            origin_x,
+            top,
+            view.width,
+            height as f32,
+            bg,
+            base_clip,
+        );
     }
 
     // Quote bars (outermost first; nested quotes add more).
     for bar in &line.left_bars {
         fill_rect(
             canvas,
-            origin_x + bar.x,
+            line_origin_x + bar.x,
             top,
             bar.thickness,
             height as f32,
@@ -134,7 +207,7 @@ fn draw_line(
 
     // Cell fills, table grid and inline-code backgrounds sit under the text.
     for decoration in &line.decorations {
-        let x = origin_x + decoration.x;
+        let x = line_origin_x + decoration.x;
         let y = top + decoration.y;
         if decoration.radius > 0.5 {
             fill_round_rect(
@@ -162,21 +235,28 @@ fn draw_line(
 
     // Selection and search highlights are painted under the glyphs.
     draw_highlights(
-        canvas, line, line_index, top, origin_x, theme, highlights, clip,
+        canvas,
+        line,
+        line_index,
+        top,
+        line_origin_x,
+        theme,
+        highlights,
+        clip,
     );
 
     // Horizontal rule through the middle of the line, inset by the margins.
     if line.rule {
         let mid = (top + line.height / 2.0).floor();
-        let rule_x = origin_x + line.x;
-        let rule_w = (origin_x + view.width - theme.margin - rule_x).max(0.0);
+        let rule_x = line_origin_x + line.x;
+        let rule_w = (line_origin_x + view.width - theme.margin - rule_x).max(0.0);
         fill_rect(canvas, rule_x, mid, rule_w, 1.0, theme.rule, clip);
     }
 
     // List marker.
     if let Some(marker) = &line.marker {
         for glyph in &marker.glyphs {
-            draw_glyph(fonts, canvas, glyph, view, clip);
+            draw_glyph(fonts, canvas, glyph, &line_view, clip);
         }
     }
 
@@ -190,12 +270,12 @@ fn draw_line(
     if !image_ready {
         for fragment in &line.fragments {
             for glyph in &fragment.glyphs {
-                draw_glyph(fonts, canvas, glyph, view, clip);
+                draw_glyph(fonts, canvas, glyph, &line_view, clip);
                 if glyph.strike {
                     let gy =
                         (glyph.y as f32 + view.origin_y - view.scroll_y - glyph.font_size * 0.25)
                             .round();
-                    let gx = glyph.x as f32 + origin_x;
+                    let gx = glyph.x as f32 + line_origin_x;
                     fill_rect(
                         canvas,
                         gx,
@@ -230,14 +310,22 @@ fn draw_line(
     // line decorations + caption fragments).
     if let Some(placement) = &line.image {
         if let Some(image) = &placement.image {
-            draw_placement_image(canvas, image, placement, top, view, clip);
+            draw_placement_image(
+                canvas,
+                image,
+                placement,
+                top,
+                &line_view,
+                clip,
+                anim_elapsed_ms,
+            );
         }
     }
 
     // Rasterized formulas (inline or display; a line can hold several).
     for placement in &line.maths {
         if let Some(image) = &placement.image {
-            let x0 = view.origin_x + placement.x;
+            let x0 = line_origin_x + placement.x;
             let y0 = top + placement.y;
             // KaTeX PNGs are a HiDPI raster with (usually) the same aspect as
             // the reserved box. Fit them with `contain` so they are never
@@ -291,7 +379,9 @@ fn draw_highlights(
             // distribute the hit across the token fragments. Searching each
             // fragment in isolation misses matches that span syntect tokens
             // (`fn main` is two spans on one code row).
-            for (frag_index, from, to) in line_query_spans(line, query) {
+            for (frag_index, from, to) in
+                line_query_spans_with_options(line, query, highlights.search_options)
+            {
                 let fragment = &line.fragments[frag_index];
                 fill_glyph_range(
                     canvas,
@@ -321,50 +411,27 @@ fn draw_highlights(
                     return;
                 }
             }
-            for fragment in &line.fragments {
-                let text = &fragment.text[fragment.byte_range.clone()];
-                if text.is_empty() {
-                    continue;
-                }
-                let mut search = 0;
-                while let Some(offset) = current.line.get(search..).and_then(|rest| rest.find(text))
-                {
-                    let base = search + offset;
-                    if current.range.start >= base && current.range.end <= base + text.len() {
-                        fill_glyph_range(
-                            canvas,
-                            fragment,
-                            current.range.start - base + fragment.byte_range.start,
-                            current.range.end - base + fragment.byte_range.start,
-                            top,
-                            origin_x,
-                            line.height,
-                            theme.search_highlight_current,
-                            clip,
-                        );
-                        break;
-                    }
-                    let next = base + text.len().max(1);
-                    if next <= search {
-                        break;
-                    }
-                    search = next;
-                }
+            for (frag_index, from, to) in current_match_spans(line, current) {
+                let fragment = &line.fragments[frag_index];
+                fill_glyph_range(
+                    canvas,
+                    fragment,
+                    from,
+                    to,
+                    top,
+                    origin_x,
+                    line.height,
+                    theme.search_highlight_current,
+                    clip,
+                );
             }
         }
     }
 }
 
-/// Distribute query matches over a line's fragments.
-///
-/// The line's fragments are concatenated first, so a match that spans
-/// syntect token boundaries (`fn main`) is found; each hit is then clipped to
-/// the fragments it covers. Returns `(fragment index, from, to)` triples with
-/// fragment-local byte offsets.
-pub(crate) fn line_query_spans(
-    line: &Line,
-    query: &qmdv_core::search::SearchQuery,
-) -> Vec<(usize, usize, usize)> {
+/// Concatenate a line's active fragment slices and record `(start, len)` for
+/// each fragment in the combined string.
+fn concat_line_fragments(line: &Line) -> (String, Vec<(usize, usize)>) {
     let mut line_text = String::new();
     let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(line.fragments.len());
     for fragment in &line.fragments {
@@ -373,19 +440,86 @@ pub(crate) fn line_query_spans(
         line_text.push_str(slice);
         bounds.push((start, slice.len()));
     }
+    (line_text, bounds)
+}
+
+/// Clip a byte range in concatenated line coordinates onto each overlapping
+/// fragment, returning `(fragment index, from, to)` with fragment-local bytes.
+fn range_to_fragment_spans(
+    line: &Line,
+    bounds: &[(usize, usize)],
+    range: std::ops::Range<usize>,
+) -> Vec<(usize, usize, usize)> {
     let mut spans = Vec::new();
-    for range in qmdv_core::search::find_matches_in(&line_text, query) {
-        for (index, (fragment, (start, len))) in
-            line.fragments.iter().zip(bounds.iter()).enumerate()
-        {
-            let end = start + len;
-            if range.start >= end || range.end <= *start {
-                continue;
-            }
-            let from = range.start.max(*start) - start + fragment.byte_range.start;
-            let to = range.end.min(end) - start + fragment.byte_range.start;
-            spans.push((index, from, to));
+    for (index, (fragment, (start, len))) in line.fragments.iter().zip(bounds.iter()).enumerate() {
+        let end = start + len;
+        if range.start >= end || range.end <= *start {
+            continue;
         }
+        let from = range.start.max(*start) - start + fragment.byte_range.start;
+        let to = range.end.min(end) - start + fragment.byte_range.start;
+        spans.push((index, from, to));
+    }
+    spans
+}
+
+/// Distribute the active match range across every fragment it intersects on
+/// `line`. Matches that cross syntect token or inline-style boundaries are
+/// found on the concatenated line text and split per fragment.
+pub(crate) fn current_match_spans(
+    line: &Line,
+    current: &CurrentMatch<'_>,
+) -> Vec<(usize, usize, usize)> {
+    let (line_text, bounds) = concat_line_fragments(line);
+    if line_text.is_empty() || current.range.start >= current.range.end {
+        return Vec::new();
+    }
+    let mut search = 0;
+    while let Some(offset) = current
+        .line
+        .get(search..)
+        .and_then(|rest| rest.find(&line_text))
+    {
+        let base = search + offset;
+        let line_end = base + line_text.len();
+        let hit_start = current.range.start.max(base);
+        let hit_end = current.range.end.min(line_end);
+        if hit_start < hit_end {
+            return range_to_fragment_spans(line, &bounds, (hit_start - base)..(hit_end - base));
+        }
+        let step = line_text.chars().next().map_or(1, char::len_utf8);
+        search = base + step;
+    }
+    Vec::new()
+}
+
+/// Distribute query matches over a line's fragments.
+///
+/// The line's fragments are concatenated first, so a match that spans
+/// syntect token boundaries (`fn main`) is found; each hit is then clipped to
+/// the fragments it covers. Returns `(fragment index, from, to)` triples with
+/// fragment-local byte offsets.
+#[cfg(test)]
+pub(crate) fn line_query_spans(
+    line: &Line,
+    query: &qmdv_core::search::SearchQuery,
+) -> Vec<(usize, usize, usize)> {
+    line_query_spans_with_options(line, query, qmdv_core::search::SearchOptions::default())
+}
+
+pub(crate) fn line_query_spans_with_options(
+    line: &Line,
+    query: &qmdv_core::search::SearchQuery,
+    options: qmdv_core::search::SearchOptions,
+) -> Vec<(usize, usize, usize)> {
+    let (line_text, bounds) = concat_line_fragments(line);
+    let mut spans = Vec::new();
+    let Ok(matches) = qmdv_core::search::find_matches_with_options(&line_text, query, options)
+    else {
+        return spans;
+    };
+    for range in matches {
+        spans.extend(range_to_fragment_spans(line, &bounds, range));
     }
     spans
 }
@@ -439,7 +573,7 @@ fn draw_glyph(
     view: &Viewport,
     clip: &Clip,
 ) {
-    let x0 = glyph.x + view.origin_x.floor() as i32;
+    let x0 = glyph.x + glyph.x_offset + view.origin_x.floor() as i32;
     let y0 = (glyph.y as f32 + view.origin_y - view.scroll_y).floor() as i32;
     draw_cached_glyph(fonts, canvas, glyph.cache_key, x0, y0, glyph.color, clip);
 }
@@ -589,10 +723,20 @@ fn draw_placement_image(
     line_top: f32,
     view: &Viewport,
     clip: &Clip,
+    anim_elapsed_ms: u64,
 ) {
     let x0 = view.origin_x + placement.x;
     let y0 = line_top + placement.y;
-    blit_image(canvas, image, x0, y0, placement.w, placement.h, clip);
+    blit_image_at(
+        canvas,
+        image,
+        anim_elapsed_ms,
+        x0,
+        y0,
+        placement.w,
+        placement.h,
+        clip,
+    );
 }
 
 /// Aspect-preserving rectangle that fits `src_w × src_h` into
@@ -625,9 +769,23 @@ fn contain_rect(
 ///
 /// Downscaling uses bilinear filtering instead of nearest-neighbour so 2x HiDPI
 /// KaTeX rasters keep their fraction bars / thin strokes.
-fn blit_image(
+pub(crate) fn blit_image(
     canvas: &mut CanvasMut<'_>,
     image: &DecodedImage,
+    x0: f32,
+    y0: f32,
+    width: f32,
+    height: f32,
+    clip: &Clip,
+) {
+    blit_image_at(canvas, image, 0, x0, y0, width, height, clip);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blit_image_at(
+    canvas: &mut CanvasMut<'_>,
+    image: &DecodedImage,
+    anim_elapsed_ms: u64,
     x0: f32,
     y0: f32,
     width: f32,
@@ -649,7 +807,7 @@ fn blit_image(
     if right <= left || bottom <= top {
         return;
     }
-    let pixels = image.pixels();
+    let pixels = image.pixels_at(anim_elapsed_ms);
     let source_width = image.width() as usize;
     let source_height = image.height() as usize;
     let max_u = (source_width - 1) as f32;
@@ -945,6 +1103,7 @@ mod tests {
             logical: 1,
             soft_break: false,
             x_range: None,
+            h_region: None,
             fragments: vec![
                 Fragment {
                     text: "fn ".to_owned(),
@@ -952,6 +1111,7 @@ mod tests {
                     style: Default::default(),
                     link: None,
                     glyphs: Vec::new(),
+                    source_span: None,
                 },
                 Fragment {
                     text: "main() {}".to_owned(),
@@ -959,6 +1119,7 @@ mod tests {
                     style: Default::default(),
                     link: None,
                     glyphs: Vec::new(),
+                    source_span: None,
                 },
             ],
             background: None,
@@ -982,6 +1143,69 @@ mod tests {
         assert_eq!(spans[1], (1, 0, 4));
         // No query, no spans.
         assert!(line_query_spans(&line, &qmdv_core::search::SearchQuery::new("")).is_empty());
+
+        // Current match spanning syntect token boundaries is split across both fragments.
+        let current = CurrentMatch {
+            block: 0,
+            line_index: Some(0),
+            line: "fn main() {}",
+            range: 0..7,
+        };
+        assert_eq!(
+            current_match_spans(&line, &current),
+            vec![(0, 0, 3), (1, 0, 4)]
+        );
+
+        // Current match strictly inside the second fragment stays local.
+        let inner = CurrentMatch {
+            block: 0,
+            line_index: Some(0),
+            line: "fn main() {}",
+            range: 3..7,
+        };
+        assert_eq!(current_match_spans(&line, &inner), vec![(1, 0, 4)]);
+
+        // Wrapped line picks up the overlapping slice of a match across multiple
+        // inline-styled fragments, and ignores non-overlapping occurrences.
+        let wrapped = Line {
+            fragments: vec![
+                Fragment {
+                    text: "a ".to_owned(),
+                    byte_range: 0..2,
+                    style: Default::default(),
+                    link: None,
+                    glyphs: Vec::new(),
+                    source_span: None,
+                },
+                Fragment {
+                    text: "b".to_owned(),
+                    byte_range: 0..1,
+                    style: Default::default(),
+                    link: None,
+                    glyphs: Vec::new(),
+                    source_span: None,
+                },
+                Fragment {
+                    text: " c".to_owned(),
+                    byte_range: 0..2,
+                    style: Default::default(),
+                    link: None,
+                    glyphs: Vec::new(),
+                    source_span: None,
+                },
+            ],
+            ..line
+        };
+        let multi = CurrentMatch {
+            block: 0,
+            line_index: None,
+            line: "x a b c y",
+            range: 2..7,
+        };
+        assert_eq!(
+            current_match_spans(&wrapped, &multi),
+            vec![(0, 0, 2), (1, 0, 1), (2, 0, 2)]
+        );
     }
 
     #[test]

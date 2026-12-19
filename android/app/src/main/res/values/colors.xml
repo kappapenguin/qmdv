@@ -5,21 +5,21 @@
     <color name="qmdv_tab_active">#04377A</color>
 
     <!-- Neutral GitHub-like chrome (light). values-night/colors.xml overrides. -->
-    <color name="qmdv_surface">#FFFFFF</color>
-    <color name="qmdv_surface_alt">#F6F8FA</color>
-    <color name="qmdv_border">#D0D7DE</color>
-    <color name="qmdv_text">#1F2328</color>
-    <color name="qmdv_muted">#59636E</color>
+    <color name="qmdv_surface">#F6F7F9</color>
+    <color name="qmdv_surface_alt">#ECEFF3</color>
+    <color name="qmdv_border">#C8D0DA</color>
+    <color name="qmdv_text">#24292F</color>
+    <color name="qmdv_muted">#57606A</color>
     <color name="qmdv_accent">#0969DA</color>
 
     <!-- Explicit palette steps. Unlike qmdv_surface above these are not
          overridden by values-night, so the in-app theme picker can switch
          light / dark / AMOLED without waiting for an Activity recreation. -->
-    <color name="qmdv_light_surface">#FFFFFF</color>
-    <color name="qmdv_light_surface_alt">#F6F8FA</color>
-    <color name="qmdv_light_border">#D0D7DE</color>
-    <color name="qmdv_light_text">#1F2328</color>
-    <color name="qmdv_light_muted">#59636E</color>
+    <color name="qmdv_light_surface">#F6F7F9</color>
+    <color name="qmdv_light_surface_alt">#ECEFF3</color>
+    <color name="qmdv_light_border">#C8D0DA</color>
+    <color name="qmdv_light_text">#24292F</color>
+    <color name="qmdv_light_muted">#57606A</color>
     <color name="qmdv_light_accent">#0969DA</color>
 
     <color name="qmdv_dark_surface">#0D1117</color>

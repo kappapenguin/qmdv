@@ -18,3 +18,8 @@ pub mod version;
 
 /// Re-exported crate version string (from Cargo.toml).
 pub use version::VERSION;
+
+/// Whether a path has an image extension supported by the standalone viewer.
+pub use tree::is_image_extension;
+
+pub use doc::{toggle_task_checkbox, toggle_task_checkbox_bytes};

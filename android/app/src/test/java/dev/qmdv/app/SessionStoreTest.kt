@@ -1,8 +1,11 @@
 package dev.qmdv.app
 
 import android.net.Uri
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -11,6 +14,7 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 
 /**
  * Pure logic tests for [SessionStore]: JSON round-trips, dedupe, caps and the
@@ -26,6 +30,8 @@ class SessionStoreTest {
 
     @Test
     fun encodeDecodeRoundTripsTabsTreeAndRecent() {
+        val recentDoc = "content://qmdv/doc/b.md"
+        val recentTree = "content://qmdv/tree/docs"
         val state = SessionState(
             tabs = listOf(
                 SavedTab("content://qmdv/doc/a.md", "a.md", 120),
@@ -38,8 +44,20 @@ class SessionStoreTest {
                 "content://qmdv/tree/docs/document/sub2"
             ),
             recent = listOf(
-                SavedRecent("content://qmdv/doc/b.md", "b.md", false, 1_000L),
-                SavedRecent("content://qmdv/tree/docs", "docs", true, 900L)
+                SavedRecent(
+                    recentDoc,
+                    "b.md",
+                    false,
+                    1_000L,
+                    parentKey = SessionStore.deriveParentKey(recentDoc)
+                ),
+                SavedRecent(
+                    recentTree,
+                    "docs",
+                    true,
+                    900L,
+                    parentKey = SessionStore.deriveParentKey(recentTree)
+                )
             )
         )
 
@@ -51,7 +69,68 @@ class SessionStoreTest {
         assertEquals(SessionState(), SessionStore.decode(null))
         assertEquals(SessionState(), SessionStore.decode(""))
         assertEquals(SessionState(), SessionStore.decode("not json"))
-        assertEquals(SessionState(), SessionStore.decode("""{"version":99,"tabs":[]}"""))
+    }
+
+    @Test
+    fun decodeRejectsWrongOrMissingSchemaVersion() {
+        val tabs = """[{"uri":"content://qmdv/doc/a.md","name":"a.md","scrollY":0}]"""
+        assertEquals(
+            SessionState(),
+            SessionStore.decode("""{"version":1,"tabs":$tabs}""")
+        )
+        assertEquals(
+            SessionState(),
+            SessionStore.decode("""{"version":3,"tabs":$tabs}""")
+        )
+        assertEquals(
+            SessionState(),
+            SessionStore.decode("""{"tabs":$tabs}""")
+        )
+        assertTrue(
+            SessionStore.decode("""{"version":${SessionStore.VERSION},"tabs":$tabs}""")
+                .tabs.isNotEmpty()
+        )
+    }
+
+    @Test
+    fun encodeWritesCurrentSchemaVersionAndFileName() {
+        assertEquals("session.json", SessionStore.FILE_NAME)
+        val json = JSONObject(SessionStore.encode(SessionState()))
+        assertEquals(2, json.getInt("version"))
+    }
+
+    @Test
+    fun decodeStrictReturnsNullForEmptyMalformedWrongVersionOrNonObjectRoot() {
+        val tabs = """[{"uri":"content://qmdv/doc/a.md","name":"a.md","scrollY":0}]"""
+        for (bad in listOf(
+            null,
+            "",
+            "   ",
+            "\uFEFF",
+            "not json",
+            "{\"version\":2,",
+            "[]",
+            "null",
+            "123",
+            "\"text\"",
+            """{"version":1,"tabs":$tabs}""",
+            """{"version":3,"tabs":$tabs}""",
+            """{"version":"2","tabs":$tabs}""",
+            """{"tabs":$tabs}"""
+        )) {
+            assertNull("decodeStrict must reject: $bad", SessionStore.decodeStrict(bad))
+        }
+        val decoded = SessionStore.decodeStrict(
+            """{"version":${SessionStore.VERSION},"tabs":$tabs}"""
+        )
+        assertNotNull(decoded)
+        assertEquals(1, decoded!!.tabs.size)
+        // A BOM / surrounding whitespace is tolerated for a valid payload.
+        assertNotNull(
+            SessionStore.decodeStrict(
+                "\uFEFF  {\"version\":${SessionStore.VERSION},\"tabs\":$tabs}  "
+            )
+        )
     }
 
     @Test
@@ -231,7 +310,7 @@ class SessionStoreTest {
         assertFalse(SessionStore.isGrantedUri(other, setOf(tree)))
         assertFalse(SessionStore.isGrantedUri("content://qmdv/doc/a.md", setOf(tree)))
 
-        // Legacy sessions stored a document URI; normalise it back to the tree.
+        // A tree-scoped document URI normalises back to its tree URI.
         assertEquals(
             Uri.parse(tree),
             SessionStore.treeUriOf(Uri.parse(child))
@@ -240,12 +319,101 @@ class SessionStoreTest {
     }
 
     @Test
+    fun recentParentKeysAreStableAndRoundTripInV2() {
+        val uri = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3Awork/document/primary%3Awork%2Fa%2Fnotes%2F1.md"
+        val keyA = SessionStore.deriveParentKey(uri)
+        assertEquals(
+            "com.android.externalstorage.documents|primary|work/a/notes",
+            keyA
+        )
+        val saved = SavedRecent(
+            uri = uri,
+            name = "1.md",
+            isFolder = false,
+            openedAtMs = 5L,
+            parentDir = "notes",
+            parentKey = keyA
+        )
+        val decoded = SessionStore.decode(
+            SessionStore.encode(SessionState(recent = listOf(saved)))
+        )
+        assertEquals(saved, decoded.recent[0])
+        assertEquals("notes", SessionStore.parentDirLabel(decoded.recent[0]))
+        assertEquals(keyA, SessionStore.parentDirKey(decoded.recent[0]))
+
+        val keyB = SessionStore.deriveParentKey(
+            "content://com.android.externalstorage.documents/tree/primary%3Awork" +
+                "/document/primary%3Awork%2Fb%2Fnotes%2F2.md"
+        )
+        assertNotEquals("distinct folders with the same label stay distinct", keyA, keyB)
+        assertNotEquals(
+            "same tree id under a different authority must not collide",
+            keyA,
+            SessionStore.deriveParentKey(
+                "content://com.other.documents/tree/primary%3Awork" +
+                    "/document/primary%3Awork%2Fa%2Fnotes%2F1.md"
+            )
+        )
+    }
+
+    @Test
+    fun sameFileOpenedViaOpenDocumentOrDifferentTreeRootsHasOneParentKey() {
+        val openDocument = "content://com.android.externalstorage.documents" +
+            "/document/primary%3Awork%2Fnotes%2Freadme.md"
+        val treeRootA = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3Awork/document/primary%3Awork%2Fnotes%2Freadme.md"
+        val treeRootB = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3Awork%2Fnotes/document/primary%3Awork%2Fnotes%2Freadme.md"
+        val expected = "com.android.externalstorage.documents|primary|work/notes"
+        assertEquals(expected, SessionStore.deriveParentKey(openDocument))
+        assertEquals(expected, SessionStore.deriveParentKey(treeRootA))
+        assertEquals(expected, SessionStore.deriveParentKey(treeRootB))
+
+        // A file sitting directly under a volume root (`primary:`) has no
+        // parent folder: never leak `"primary:"` as its display label.
+        val volumeRootFile = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3A/document/primary%3Aa.md"
+        assertEquals("", SessionStore.deriveParentDirLabel(volumeRootFile))
+        assertEquals(
+            "com.android.externalstorage.documents|primary|",
+            SessionStore.deriveParentKey(volumeRootFile)
+        )
+
+        // All three URIs persist and round-trip the same directory group key.
+        val saved = listOf(openDocument, treeRootA, treeRootB).mapIndexed { index, uri ->
+            SavedRecent(
+                uri = uri,
+                name = "readme.md",
+                isFolder = false,
+                openedAtMs = (3 - index).toLong(),
+                parentDir = "notes",
+                parentKey = SessionStore.deriveParentKey(uri)
+            )
+        }
+        val decoded = SessionStore.decode(
+            SessionStore.encode(SessionState(recent = saved))
+        )
+        assertEquals(3, decoded.recent.size)
+        assertTrue(decoded.recent.all { it.parentKey == expected })
+    }
+
+    @Test
     fun saveAndLoadRoundTripThroughTheFile() {
-        val file = folder.newFile("session_v1.json")
+        val file = folder.newFile(SessionStore.FILE_NAME)
+        val recentUri = "content://qmdv/doc/a.md"
         val state = SessionState(
             tabs = listOf(SavedTab("content://qmdv/doc/a.md", "a.md", 42)),
             activeIndex = 0,
-            recent = listOf(SavedRecent("content://qmdv/doc/a.md", "a.md", false, 7L))
+            recent = listOf(
+                SavedRecent(
+                    recentUri,
+                    "a.md",
+                    false,
+                    7L,
+                    parentKey = SessionStore.deriveParentKey(recentUri)
+                )
+            )
         )
 
         SessionStore.save(file, state)
@@ -258,7 +426,158 @@ class SessionStoreTest {
     }
 
     @Test
+    fun parentDirRoundTrips() {
+        val state = SessionState(
+            recent = listOf(
+                SavedRecent(
+                    "content://qmdv/doc/notes/a.md",
+                    "a.md",
+                    false,
+                    10L,
+                    parentDir = "notes"
+                )
+            )
+        )
+        val decoded = SessionStore.decode(SessionStore.encode(state))
+        assertEquals("notes", decoded.recent.first().parentDir)
+    }
+
+    @Test
+    fun deleteLegacySessionFileRemovesStaleV1AndV2FilesAndKeepsCurrent() {
+        val dir = folder.newFolder("files")
+        val legacyV1 = File(dir, "session_v1.json").apply { writeText("{}") }
+        val legacyV1Tmp = File(dir, "session_v1.json.tmp").apply { writeText("{}") }
+        val legacyV2 = File(dir, "session_v2.json").apply { writeText("{}") }
+        val legacyV2Tmp = File(dir, "session_v2.json.tmp").apply { writeText("{}") }
+        val current = File(dir, SessionStore.FILE_NAME).apply { writeText("{}") }
+
+        SessionStore.deleteLegacySessionFile(dir)
+
+        assertFalse("stale session_v1.json must be removed", legacyV1.exists())
+        assertFalse("stale session_v1.json.tmp must be removed", legacyV1Tmp.exists())
+        assertFalse("stale session_v2.json must be removed", legacyV2.exists())
+        assertFalse("stale session_v2.json.tmp must be removed", legacyV2Tmp.exists())
+        assertTrue("current session.json must be kept", current.isFile)
+        // Idempotent when no legacy file remains.
+        SessionStore.deleteLegacySessionFile(dir)
+        assertTrue(current.isFile)
+    }
+
+    @Test
+    fun loadReplacesBrokenJsonWithEmptyV2SessionJson() {
+        val dir = folder.newFolder("corrupt-json")
+        val file = File(dir, SessionStore.FILE_NAME).apply {
+            writeText("{broken json")
+        }
+
+        assertEquals(SessionState(), SessionStore.load(file))
+
+        assertTrue("broken session.json must be recreated", file.isFile)
+        val raw = file.readText(Charsets.UTF_8)
+        val json = JSONObject(raw)
+        assertEquals(SessionStore.VERSION, json.getInt("version"))
+        assertEquals(SessionState(), SessionStore.decodeStrict(raw))
+        assertFalse(File(dir, "${SessionStore.FILE_NAME}.tmp").exists())
+    }
+
+    @Test
+    fun loadReplacesWrongVersionOrNonObjectSessionJsonWithEmptyV2() {
+        val tabs = """[{"uri":"content://qmdv/doc/a.md","name":"a.md","scrollY":0}]"""
+        for (payload in listOf(
+            """{"version":1,"tabs":$tabs}""",
+            """{"version":99,"tabs":$tabs}""",
+            """{"tabs":$tabs}""",
+            "[]",
+            ""
+        )) {
+            val dir = folder.newFolder()
+            val file = File(dir, SessionStore.FILE_NAME).apply { writeText(payload) }
+
+            assertEquals("payload=$payload", SessionState(), SessionStore.load(file))
+
+            assertTrue("payload=$payload", file.isFile)
+            val raw = file.readText(Charsets.UTF_8)
+            val json = JSONObject(raw)
+            assertEquals(SessionStore.VERSION, json.getInt("version"))
+            assertEquals(SessionState(), SessionStore.decodeStrict(raw))
+        }
+    }
+
+    @Test
+    fun parentDirLabelDerivesFromSafDocumentAndTreeUris() {
+        val safFile = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3ADocuments/document/" +
+            "primary%3ADocuments%2Fnotes%2Freadme.md"
+        assertEquals("notes", SessionStore.deriveParentDirLabel(safFile))
+
+        val safRootFile = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3ADocuments/document/" +
+            "primary%3ADocuments%2Freadme.md"
+        assertEquals("Documents", SessionStore.deriveParentDirLabel(safRootFile))
+
+        val safTree = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3ADocuments%2Fnotes"
+        // A tree folder's parent label is the folder that contains it.
+        assertEquals("Documents", SessionStore.deriveParentDirLabel(safTree))
+        assertEquals(
+            "Documents",
+            SessionStore.deriveParentDirLabel(
+                "content://com.android.externalstorage.documents/tree/primary%3ADocuments"
+            )
+        )
+
+        assertEquals("notes", SessionStore.deriveParentDirLabel("content://qmdv/doc/notes/a.md"))
+        // SAF structural segments must never be shown as a parent folder label.
+        assertEquals(
+            "",
+            SessionStore.deriveParentDirLabel("content://qmdv.provider/document/primary%3ADocuments")
+        )
+        assertEquals(
+            "",
+            SessionStore.deriveParentDirLabel("content://qmdv.provider/tree/document")
+        )
+        assertEquals("", SessionStore.deriveParentDirLabel(""))
+        // Explicit recorded parentDir wins over derivation.
+        assertEquals(
+            "記録済み",
+            SessionStore.parentDirLabel(
+                SavedRecent(safFile, "readme.md", false, 1L, parentDir = "記録済み")
+            )
+        )
+    }
+
+    @Test
+    fun safFolderNamesDocumentAndTreeAreKeptInDocumentIds() {
+        val docInDocumentFolder = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3ADownload/document/" +
+            "primary%3ADownload%2Fdocument%2Fa.md"
+        val docInTreeFolder = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3ADownload/document/" +
+            "primary%3ADownload%2Ftree%2Fa.md"
+        val sibling = "content://com.android.externalstorage.documents" +
+            "/tree/primary%3ADownload/document/primary%3ADownload%2Fb.md"
+        assertEquals("document", SessionStore.deriveParentDirLabel(docInDocumentFolder))
+        assertEquals("tree", SessionStore.deriveParentDirLabel(docInTreeFolder))
+        assertEquals("Download", SessionStore.deriveParentDirLabel(sibling))
+        assertNotEquals(
+            "a folder named document must not group with its parent Download",
+            SessionStore.deriveParentKey(docInDocumentFolder),
+            SessionStore.deriveParentKey(sibling)
+        )
+        assertNotEquals(
+            "a folder named tree must not group with its parent Download",
+            SessionStore.deriveParentKey(docInTreeFolder),
+            SessionStore.deriveParentKey(sibling)
+        )
+        // Real SAF URI structural segments still never become folder labels.
+        assertEquals(
+            "",
+            SessionStore.deriveParentDirLabel("content://qmdv.provider/tree/document")
+        )
+    }
+
+    @Test
     fun loadReturnsNullForAMissingFile() {
-        assertNull(SessionStore.load(folder.newFolder("empty").resolve("session_v1.json")))
+        assertNull(SessionStore.load(folder.newFolder("empty").resolve(SessionStore.FILE_NAME)))
     }
 }

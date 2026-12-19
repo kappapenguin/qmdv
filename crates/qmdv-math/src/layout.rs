@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 
-use crate::ast::{big_op_text, AccentKind, Expr, MathStyle, Symbol};
+use crate::ast::{AccentKind, Expr, MathStyle, Symbol, big_op_text};
 
 /// Metrics of a text run, in em units for the requested size.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

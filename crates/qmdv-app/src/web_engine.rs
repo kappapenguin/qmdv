@@ -20,7 +20,10 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use qmdv_render::{MathKey, MathRequest, MermaidKey, MermaidRequest};
+use qmdv_render::{
+    ImageKey, MAX_WEBVIEW_IMAGE_BYTES, MathKey, MathRequest, MermaidKey, MermaidRequest,
+    WEBVIEW_IMAGE_MAX_EDGE, WEBVIEW_IMAGE_MAX_PIXELS,
+};
 use serde_json::Value;
 use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
@@ -121,193 +124,30 @@ impl NavigationGate {
     }
 }
 
-const BRIDGE_JS: &str = r#"
-window.__qmdvQueue = Promise.resolve();
-window.__qmdvNext = function (task) {
-  // Keep the chain alive even when a single task rejects; the task itself
-  // reports its own errors over IPC.
-  window.__qmdvQueue = window.__qmdvQueue.then(task).catch(function () {});
-};
-window.__qmdvTimeout = function (promise, ms, label) {
-  return Promise.race([promise, new Promise(function (_, reject) {
-    setTimeout(function () { reject(new Error(label + ' timed out')); }, ms);
-  })]);
-};
+const BRIDGE_JS: &str = include_str!("web_bridge.js");
 
-window.__qmdvRender = function (id, src, dark) {
-  window.__qmdvNext(async function () {
-    try {
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: 'strict',
-        theme: dark ? 'dark' : 'default',
-        htmlLabels: false,
-        flowchart: { htmlLabels: false, useMaxWidth: false },
-        sequence: { useMaxWidth: false },
-        gantt: { useMaxWidth: false },
-        class: { useMaxWidth: false },
-        state: { useMaxWidth: false },
-        pie: { useMaxWidth: false },
-        er: { useMaxWidth: false }
-      });
-      const out = await window.__qmdvTimeout(
-        mermaid.render('qmdv_diagram_' + id, src),
-        15000,
-        'Mermaid'
-      );
-      window.ipc.postMessage(JSON.stringify({ id: id, ok: true, svg: out.svg }));
-    } catch (error) {
-      window.ipc.postMessage(JSON.stringify({
-        id: id,
-        ok: false,
-        error: String((error && error.message) || error)
-      }));
-    }
-  });
-};
-
-// HiDPI canvas scale, bounded by the PNG budget enforced on the Rust side
-// (4096 px per side, 2 MP total).
-function qmdvKatexScale(width, height) {
-  let scale = Math.min(2, 4096 / Math.max(1, width), 4096 / Math.max(1, height));
-  const pixels = width * height * scale * scale;
-  if (pixels > 2000000) {
-    scale *= Math.sqrt(2000000 / pixels);
-  }
-  return Math.max(0.05, scale);
+/// A validated image rasterization request for the shared WebView.
+#[derive(Debug, Clone)]
+pub struct WebImageRequest {
+    pub key: ImageKey,
+    /// `data:image/...;base64,...` URL (bounded by `MAX_WEBVIEW_IMAGE_BYTES`).
+    pub data_url: String,
+    /// Natural dimensions known before decoding (the browser's values win).
+    pub natural: (u32, u32),
+    pub max_edge: u32,
+    pub max_pixels: u64,
 }
-
-async function qmdvKatexRasterize(tex, displayMode, fontSizePx, colorHex, maxWidthPx) {
-  if (!window.katex || typeof window.katex.renderToString !== 'function') {
-    throw new Error('katex.js is unavailable');
-  }
-  const html = window.katex.renderToString(tex, {
-    displayMode: !!displayMode,
-    throwOnError: false,
-    strict: false,
-    trust: false,
-    output: 'html'
-  });
-
-  let host = document.getElementById('qmdv-measure');
-  if (!host) {
-    host = document.createElement('div');
-    host.id = 'qmdv-measure';
-    host.style.cssText = 'position:fixed;left:-100000px;top:0;visibility:hidden;' +
-      'display:inline-block;white-space:nowrap;line-height:1;';
-    document.body.appendChild(host);
-  }
-  const basePx = Math.max(1, fontSizePx || 16);
-  let sizePx = basePx;
-  host.style.fontSize = sizePx + 'px';
-  host.style.color = colorHex || '#000000';
-  host.innerHTML = html;
-
-  // Force a layout pass so the KaTeX fonts referenced by this formula start
-  // loading, then wait for them: metrics and rasterization must use the real
-  // glyphs, not a fallback font.
-  let rect = host.getBoundingClientRect();
-  if (document.fonts && document.fonts.ready) {
-    await document.fonts.ready;
-    rect = host.getBoundingClientRect();
-  }
-  let width = Math.max(1, rect.width);
-  let height = Math.max(1, rect.height);
-  const maxWidth = Math.max(1, maxWidthPx || width);
-  if (width > maxWidth) {
-    sizePx = basePx * (maxWidth / width);
-    host.style.fontSize = sizePx + 'px';
-    rect = host.getBoundingClientRect();
-    width = Math.max(1, rect.width);
-    height = Math.max(1, rect.height);
-  }
-  // Do not keep the formula HTML around in the measurement host.
-  host.textContent = '';
-
-  const css = document.getElementById('qmdv-katex-css');
-  const pad = 1;
-  const svgWidth = Math.ceil(width) + pad * 2;
-  const svgHeight = Math.ceil(height) + pad * 2;
-  const inner = '<div xmlns="http://www.w3.org/1999/xhtml" ' +
-    'style="margin:0;padding:' + pad + 'px;display:inline-block;white-space:nowrap;' +
-    'line-height:1;font-size:' + sizePx + 'px;color:' + (colorHex || '#000000') + ';">' +
-    html + '</div>';
-  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + svgWidth + '" height="' +
-    svgHeight + '"><style type="text/css"><![CDATA[' + (css ? css.textContent : '') +
-    ']]></style><foreignObject width="100%" height="100%">' + inner +
-    '</foreignObject></svg>';
-  const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-
-  const image = await new Promise(function (resolve, reject) {
-    const img = new Image();
-    img.onload = function () { resolve(img); };
-    img.onerror = function () { reject(new Error('KaTeX SVG rasterization failed')); };
-    img.src = url;
-  });
-
-  // The canvas is tainted only if the SVG references an external resource.
-  // Every KaTeX font is a data URI and nothing else is referenced, so
-  // `toDataURL` is guaranteed to work fully offline.
-  const scale = qmdvKatexScale(svgWidth, svgHeight);
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(svgWidth * scale));
-  canvas.height = Math.max(1, Math.round(svgHeight * scale));
-  const context = canvas.getContext('2d');
-  context.clearRect(0, 0, canvas.width, canvas.height);
-  context.drawImage(image, 0, 0, canvas.width, canvas.height);
-  const data = canvas.toDataURL('image/png');
-  const comma = data.indexOf(',');
-  if (comma < 0) {
-    throw new Error('PNG encoding failed');
-  }
-  return {
-    png: data.substring(comma + 1),
-    width: canvas.width,
-    height: canvas.height,
-    boxWidth: svgWidth,
-    boxHeight: svgHeight
-  };
-}
-
-window.__qmdvKatex = function (id, tex, displayMode, fontSizePx, colorHex, maxWidthPx) {
-  window.__qmdvNext(async function () {
-    try {
-      const out = await window.__qmdvTimeout(
-        qmdvKatexRasterize(tex, displayMode, fontSizePx, colorHex, maxWidthPx),
-        15000,
-        'KaTeX'
-      );
-      window.ipc.postMessage(JSON.stringify({
-        id: id,
-        kind: 'math',
-        ok: true,
-        png: out.png,
-        width: out.width,
-        height: out.height,
-        boxWidth: out.boxWidth,
-        boxHeight: out.boxHeight
-      }));
-    } catch (error) {
-      window.ipc.postMessage(JSON.stringify({
-        id: id,
-        kind: 'math',
-        ok: false,
-        error: String((error && error.message) || error)
-      }));
-    }
-  });
-};
-"#;
 
 /// One job waiting for the bridge to become ready.
 #[derive(Debug, Clone)]
 enum Job {
     Mermaid(MermaidRequest),
     Math(Box<MathRequest>),
+    Image(Box<WebImageRequest>),
 }
 
 /// Bookkeeping for an in-flight request (resolved by its numeric id).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Pending {
     Mermaid {
         key: MermaidKey,
@@ -316,6 +156,10 @@ enum Pending {
     },
     Math {
         key: MathKey,
+    },
+    Image {
+        key: ImageKey,
+        natural: (u32, u32),
     },
 }
 
@@ -332,6 +176,13 @@ enum IpcPayload {
         id: u64,
         error: Option<String>,
         png: String,
+    },
+    Image {
+        id: u64,
+        error: Option<String>,
+        png: String,
+        natural_width: u32,
+        natural_height: u32,
     },
 }
 
@@ -369,6 +220,25 @@ fn parse_ipc(body: &str) -> Option<IpcPayload> {
                 .unwrap_or("")
                 .to_owned(),
         }),
+        "image" => Some(IpcPayload::Image {
+            id,
+            error,
+            png: value
+                .get("png")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            natural_width: value
+                .get("naturalWidth")
+                .and_then(Value::as_u64)
+                .and_then(|width| u32::try_from(width).ok())
+                .unwrap_or(0),
+            natural_height: value
+                .get("naturalHeight")
+                .and_then(Value::as_u64)
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0),
+        }),
         _ => Some(IpcPayload::Mermaid {
             id,
             error,
@@ -395,6 +265,21 @@ struct RequestBook {
     mermaid_failed: HashSet<MermaidKey>,
     math_in_flight: HashSet<MathKey>,
     math_failed: HashSet<MathKey>,
+    image_in_flight: HashSet<ImageKey>,
+    image_failed: HashSet<ImageKey>,
+}
+
+/// Largest base64 data URL accepted for a WebView image (16 MiB binary cap
+/// plus a small data-URL header allowance).
+const MAX_WEBVIEW_IMAGE_DATA_URL_LEN: usize = MAX_WEBVIEW_IMAGE_BYTES.div_ceil(3) * 4 + 128;
+
+/// Whether a data URL is a bounded `data:image/...` payload.
+fn valid_image_data_url(data_url: &str) -> bool {
+    data_url.starts_with("data:image/")
+        && data_url.len() <= MAX_WEBVIEW_IMAGE_DATA_URL_LEN
+        && !data_url
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b'\n' || byte == b'\r')
 }
 
 /// Upper bound on remembered failures (see [`RequestBook`]).
@@ -443,6 +328,22 @@ impl RequestBook {
         self.math_in_flight.remove(&key);
         remember_failed(&mut self.math_failed, key);
     }
+
+    fn admit_image(&mut self, key: ImageKey) -> bool {
+        if self.image_failed.contains(&key) {
+            return false;
+        }
+        self.image_in_flight.insert(key)
+    }
+
+    fn complete_image(&mut self, key: ImageKey) {
+        self.image_in_flight.remove(&key);
+    }
+
+    fn fail_image(&mut self, key: ImageKey) {
+        self.image_in_flight.remove(&key);
+        remember_failed(&mut self.image_failed, key);
+    }
 }
 
 /// Result of one IPC message from the WebView.
@@ -461,6 +362,13 @@ pub enum WebIpc {
     /// A base64 PNG formula raster is ready for decoding.
     Math {
         key: MathKey,
+        error: Option<String>,
+        png: String,
+    },
+    /// A base64 PNG image raster (natural dimensions included) is ready.
+    Image {
+        key: ImageKey,
+        natural: (u32, u32),
         error: Option<String>,
         png: String,
     },
@@ -605,6 +513,20 @@ impl WebEngine {
         self.issue(job);
     }
 
+    /// Queue or immediately issue an image rasterization fallback. Duplicate,
+    /// failed and already in-flight keys are ignored.
+    pub fn request_image(&mut self, request: WebImageRequest) {
+        if !self.book.admit_image(request.key.clone()) {
+            return;
+        }
+        let job = Job::Image(Box::new(request));
+        if !self.ready {
+            self.queued.push(job);
+            return;
+        }
+        self.issue(job);
+    }
+
     fn issue(&mut self, job: Job) {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -657,6 +579,30 @@ impl WebEngine {
                     ),
                 )
             }
+            Job::Image(request) => {
+                if !valid_image_data_url(&request.data_url) {
+                    self.book.fail_image(request.key);
+                    return;
+                }
+                let data_url = match serde_json::to_string(&request.data_url) {
+                    Ok(encoded) => encoded,
+                    Err(_) => {
+                        self.book.fail_image(request.key);
+                        return;
+                    }
+                };
+                let max_edge = request.max_edge.clamp(1, WEBVIEW_IMAGE_MAX_EDGE);
+                let max_pixels = request.max_pixels.clamp(1, WEBVIEW_IMAGE_MAX_PIXELS);
+                (
+                    Pending::Image {
+                        key: request.key,
+                        natural: request.natural,
+                    },
+                    format!(
+                        "window.__qmdvImageRasterize({id}, {data_url}, {max_edge}, {max_pixels});"
+                    ),
+                )
+            }
         };
         self.pending.insert(id, pending);
         if self.webview.evaluate_script(&script).is_err() {
@@ -669,6 +615,7 @@ impl WebEngine {
         match self.pending.remove(&id) {
             Some(Pending::Mermaid { key, .. }) => self.book.fail_mermaid(key),
             Some(Pending::Math { key }) => self.book.fail_math(key),
+            Some(Pending::Image { key, .. }) => self.book.fail_image(key),
             None => {}
         }
     }
@@ -732,6 +679,46 @@ impl WebEngine {
                 }
                 Some(WebIpc::Math { key, error, png })
             }
+            IpcPayload::Image {
+                id,
+                error,
+                png,
+                natural_width,
+                natural_height,
+            } => {
+                let Some(Pending::Image {
+                    key,
+                    natural: fallback_natural,
+                }) = self.pending.remove(&id)
+                else {
+                    return None;
+                };
+                if error.is_none() && png.is_empty() {
+                    self.book.fail_image(key.clone());
+                    return Some(WebIpc::Image {
+                        key,
+                        natural: fallback_natural,
+                        error: Some("empty PNG".to_owned()),
+                        png: String::new(),
+                    });
+                }
+                if error.is_some() {
+                    self.book.fail_image(key.clone());
+                } else {
+                    self.book.complete_image(key.clone());
+                }
+                let natural = if natural_width > 0 && natural_height > 0 {
+                    (natural_width, natural_height)
+                } else {
+                    fallback_natural
+                };
+                Some(WebIpc::Image {
+                    key,
+                    natural,
+                    error,
+                    png,
+                })
+            }
         }
     }
 
@@ -744,6 +731,11 @@ impl WebEngine {
     /// Same as [`Self::note_mermaid_failed`] for KaTeX PNGs.
     pub fn note_math_failed(&mut self, key: MathKey) {
         self.book.fail_math(key);
+    }
+
+    /// Same as [`Self::note_mermaid_failed`] for image fallback rasters.
+    pub fn note_image_failed(&mut self, key: ImageKey) {
+        self.book.fail_image(key);
     }
 }
 
@@ -961,5 +953,91 @@ mod tests {
         let csp = html.find("Content-Security-Policy").expect("csp");
         let style = html.find("<style").expect("style");
         assert!(csp < style, "the CSP must precede the stylesheets");
+    }
+
+    #[test]
+    fn image_ipc_messages_and_fallbacks_are_parsed_and_bounded() {
+        let image = parse_ipc(
+            r#"{"id":11,"kind":"image","ok":true,"png":"iVBORw0KGgo=","width":32,"height":16,"naturalWidth":64,"naturalHeight":32}"#,
+        )
+        .expect("image ipc");
+        assert_eq!(
+            image,
+            IpcPayload::Image {
+                id: 11,
+                error: None,
+                png: "iVBORw0KGgo=".to_owned(),
+                natural_width: 64,
+                natural_height: 32,
+            }
+        );
+        let failed =
+            parse_ipc(r#"{"id":12,"kind":"image","ok":false,"error":"decode failed","png":""}"#)
+                .expect("image failure");
+        assert_eq!(
+            failed,
+            IpcPayload::Image {
+                id: 12,
+                error: Some("decode failed".to_owned()),
+                png: String::new(),
+                natural_width: 0,
+                natural_height: 0,
+            }
+        );
+        // Image fallback data URLs must be bounded data:image payloads.
+        assert!(valid_image_data_url("data:image/avif;base64,AAAA"));
+        assert!(valid_image_data_url("data:image/png;base64,AAAA"));
+        assert!(!valid_image_data_url("https://example.com/a.png"));
+        assert!(!valid_image_data_url("data:text/html;base64,AAAA"));
+        assert!(!valid_image_data_url("data:image/png;base64,AA\nAA"));
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_WEBVIEW_IMAGE_DATA_URL_LEN)
+        );
+        assert!(!valid_image_data_url(&huge));
+    }
+
+    #[test]
+    fn image_request_book_dedupes_and_never_retries_failures() {
+        let mut book = RequestBook::default();
+        let key = ImageKey {
+            path: PathBuf::from("photo.avif"),
+            mtime: 7,
+            width: 64,
+            height: 32,
+        };
+        assert!(book.admit_image(key.clone()));
+        assert!(
+            !book.admit_image(key.clone()),
+            "in-flight image key must not be issued twice"
+        );
+        book.complete_image(key.clone());
+        assert!(book.admit_image(key.clone()));
+        book.fail_image(key.clone());
+        assert!(!book.admit_image(key.clone()), "failed keys never retry");
+        // A distinct key is unaffected by the failed one.
+        let other = ImageKey {
+            path: PathBuf::from("other.heic"),
+            mtime: 7,
+            width: 64,
+            height: 32,
+        };
+        assert!(book.admit_image(other));
+    }
+
+    #[test]
+    fn bridge_exposes_offline_image_rasterizer_with_timeout_and_canvas_budget() {
+        assert!(BRIDGE_JS.contains("window.__qmdvImageRasterize"));
+        assert!(BRIDGE_JS.contains("img.decode()"));
+        assert!(BRIDGE_JS.contains("toDataURL('image/png')"));
+        assert!(BRIDGE_JS.contains("naturalWidth"));
+        assert!(BRIDGE_JS.contains("naturalHeight"));
+        assert!(BRIDGE_JS.contains("10000"));
+        assert!(BRIDGE_JS.contains("data:image/"));
+        // Strict offline CSP remains in the page.
+        let html = page_html("/* css */");
+        assert!(html.contains("default-src 'none'"));
+        assert!(html.contains("img-src data:"));
+        assert!(html.contains("connect-src 'none'"));
     }
 }

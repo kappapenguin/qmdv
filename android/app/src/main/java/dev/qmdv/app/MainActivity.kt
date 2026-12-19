@@ -1,6 +1,5 @@
 package dev.qmdv.app
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -13,7 +12,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.OpenableColumns
+import android.provider.DocumentsContract
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.HapticFeedbackConstants
@@ -63,6 +62,7 @@ import com.google.android.material.appbar.AppBarLayout
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.slider.Slider
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.switchmaterial.SwitchMaterial
@@ -70,9 +70,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InputStream
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.Locale
@@ -102,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bottomBar: LinearLayout
     private lateinit var bottomNavButton: TextView
     private lateinit var bottomOpenButton: TextView
+    private lateinit var bottomRecentButton: TextView
     private lateinit var bottomSearchButton: TextView
     private lateinit var bottomDisplayButton: TextView
     private lateinit var bottomTabsButton: TextView
@@ -113,6 +112,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var searchPrev: ImageButton
     private lateinit var searchNext: ImageButton
     private lateinit var searchClose: ImageButton
+    private lateinit var searchCaseSensitiveButton: MaterialButton
+    private lateinit var searchWholeWordButton: MaterialButton
+    private lateinit var searchRegexButton: MaterialButton
+    private lateinit var searchError: TextView
 
     private val tabs = mutableListOf<DocTab>()
     private var activeIndex = -1
@@ -122,14 +125,42 @@ class MainActivity : AppCompatActivity() {
 
     /** Lightweight persisted settings (theme, text zoom, toggles, recent). */
     private val preferences: SharedPreferences by lazy {
-        getSharedPreferences("qmdv_settings", MODE_PRIVATE)
+        getSharedPreferences(ViewerSettingsStore.PREFS_NAME, MODE_PRIVATE)
     }
-    private var textZoomPercent = 100
+    /** Remembers a renderer-crashing tab across the recovery `recreate()`. */
+    private val crashGuard: RenderCrashGuard by lazy {
+        RenderCrashGuard(getSharedPreferences("qmdv_crash_guard", MODE_PRIVATE))
+    }
+    private var textZoomPercent = ViewerSettingsStore.DEFAULT_TEXT_ZOOM
+    private var tabWidth = NativeBridge.DEFAULT_TAB_WIDTH
     private var wordWrap = false
+    /** "auto" | "readable" | "fixed"; Android defaults to responsive auto fit. */
+    private var pageWidth = ViewerSettingsStore.PAGE_WIDTH_AUTO
+    /** Render single Markdown newlines as real line breaks. */
+    private var hardBreaks = false
     private var keepScreenOn = false
     /** Floating "current chapter" badge at the top of the reading area. */
     private var chapterBadge = true
     private var hideBarsOnScroll = true
+    private var showHiddenFiles = true
+    /** Fetch remote Markdown images through the bounded `/remote-media/` proxy. */
+    @Volatile
+    private var loadRemoteImages = true
+    /**
+     * UTF-8 bytes (without leading BOM) of the active Markdown tab for raw
+     * Markdown source copying from the WebView JS bridge thread.
+     */
+    @Volatile
+    private var activeSourceUtf8: ByteArray? = null
+    private var searchCaseSensitive = false
+    private var searchWholeWord = false
+    private var searchRegex = false
+    /** Opaque token -> allowed content URI map for local image requests. */
+    private val localMediaStore = LocalMediaStore()
+    /** Opaque token -> validated remote URL map for proxied remote images. */
+    private val remoteMediaStore = RemoteMediaStore()
+    /** SSRF-safe fetcher + bounded in-memory LRU cache for remote images. */
+    private val remoteImageLoader = RemoteImageLoader()
     private var pendingScroll = 0
     private var pendingSearch = ""
     private var suppressSearchWatcher = false
@@ -166,6 +197,11 @@ class MainActivity : AppCompatActivity() {
     private var pageIsPlaceholder = false
     /** A dead renderer is not reused; the activity is recreated instead. */
     private var rendererGone = false
+    /**
+     * Bumped by [clearCaches]; a background render started before the bump
+     * must never cache or display its now-stale local-media tokens.
+     */
+    private var cacheGeneration = 0
 
     private val renderExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -205,7 +241,7 @@ class MainActivity : AppCompatActivity() {
         object : LinkedHashMap<String, List<CachedEntry>>(16, 0.75f, true) {
             override fun removeEldestEntry(
                 eldest: MutableMap.MutableEntry<String, List<CachedEntry>>?
-            ): Boolean = size > DIR_CACHE_MAX_ENTRIES
+            ): Boolean = size > SafDocumentHelper.DIR_CACHE_MAX_ENTRIES
         }
     )
 
@@ -223,8 +259,9 @@ class MainActivity : AppCompatActivity() {
     private var tabsSheet: BottomSheetDialog? = null
     private var tabsAdapter: TabsAdapter? = null
     private var pendingClose: PendingClose? = null
+    private var activeCloseSnackbar: Snackbar? = null
 
-    private data class PendingClose(val tab: DocTab, val index: Int)
+    private data class PendingClose(val tab: DocTab, val index: Int, val wasActive: Boolean)
 
     private data class Palette(
         val surface: Int,
@@ -241,13 +278,15 @@ class MainActivity : AppCompatActivity() {
         WebViewAssetLoader.Builder()
             .setDomain(ASSET_HOST)
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .addPathHandler("/local-media/", LocalMediaPathHandler())
+            .addPathHandler(REMOTE_MEDIA_PATH_PREFIX, RemoteMediaPathHandler())
             .build()
     }
 
     private val openDocumentLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
-                persistRead(uri)
+                SafDocumentHelper.persistRead(contentResolver, uri)
                 openUri(uri)
             }
         }
@@ -261,10 +300,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        themeMode = loadThemeMode()
+        SessionStore.deleteLegacySessionFile(filesDir)
+        val settings = ViewerSettingsStore.load(preferences)
+        themeMode = settings.themeMode
         // Align the resource configuration with the saved palette before the
         // first inflation; the in-app picker repaints in place afterwards.
-        AppCompatDelegate.setDefaultNightMode(nightModeFor(themeMode))
+        AppCompatDelegate.setDefaultNightMode(ViewerSettingsStore.nightModeFor(themeMode))
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             // Punch-hole camera: draw into the cutout and apply the safe
@@ -287,11 +328,16 @@ class MainActivity : AppCompatActivity() {
             scheduleContentMargins()
         }
         darkTheme = isDarkFor(themeMode)
-        textZoomPercent = preferences.getInt("text_zoom", 100).coerceIn(80, 200)
-        wordWrap = preferences.getBoolean("word_wrap", false)
-        keepScreenOn = preferences.getBoolean("keep_screen_on", false)
-        chapterBadge = preferences.getBoolean("chapter_badge", true)
-        hideBarsOnScroll = preferences.getBoolean("hide_bars_on_scroll", true)
+        textZoomPercent = settings.textZoomPercent
+        tabWidth = settings.tabWidth
+        wordWrap = settings.wordWrap
+        pageWidth = settings.pageWidth
+        hardBreaks = settings.hardBreaks
+        keepScreenOn = settings.keepScreenOn
+        chapterBadge = settings.chapterBadge
+        hideBarsOnScroll = settings.hideBarsOnScroll
+        showHiddenFiles = settings.showHiddenFiles
+        loadRemoteImages = settings.loadRemoteImages
 
         setSupportActionBar(toolbar)
         setupInsets()
@@ -302,21 +348,34 @@ class MainActivity : AppCompatActivity() {
         toolbar.setOnClickListener { showTabsSheet() }
 
         // セッションは毎回復元する。savedInstanceState だけではタブの URI 一覧
-        // を持てないため、旧実装ではプロセス再生成時にタブが消えていた。
-        // 起動インテント (ACTION_VIEW) の処理だけを初回起動に限定する。
+        // を持てないため、起動インテント (ACTION_VIEW) の処理だけを初回起動に限定する。
+        val guardedKey = crashGuard.guardedKey()
         val restored = restoreSession()
+        val restoredActive = tabs.getOrNull(activeIndex)
+        val guardedTab = restoredActive?.takeIf {
+            guardedKey != null && crashGuardKey(it) == guardedKey
+        }
+        if (guardedTab != null) {
+            // Show a safe error page instead of auto-rendering the tab that
+            // just killed the renderer (prevents an infinite recreate loop).
+            guardedTab.html = guardedCrashPage()
+            guardedTab.toc = emptyList()
+            guardedTab.renderedDark = darkTheme
+        }
         if (savedInstanceState == null) {
             handleIntent(intent)
         }
         if (tabs.isEmpty()) {
-            ensureWelcomeTab()
-        } else if (restored && tabs.getOrNull(activeIndex)?.html == null) {
-            // No launch intent replaced the restored tab: display it now. Tabs
-            // opened from an intent already have their placeholder page.
-            showTab(tabs[activeIndex])
-        }
-        if (recentEntries.isEmpty() && !sessionFile().isFile) {
-            recentEntries = legacyRecent()
+            ensureWelcomeTab(guardedKey)
+        } else {
+            val activeTab = tabs.getOrNull(activeIndex)
+            if (guardedTab != null && activeTab === guardedTab) {
+                showTab(activeTab)
+            } else if (restored && activeTab != null && activeTab.html == null) {
+                // No launch intent replaced the restored tab: display it now.
+                // Tabs opened from an intent already have their placeholder page.
+                showTab(activeTab)
+            }
         }
         refreshUi()
         applyChromeTheme()
@@ -338,6 +397,7 @@ class MainActivity : AppCompatActivity() {
         bottomBar = findViewById(R.id.bottomBar)
         bottomNavButton = findViewById(R.id.bottomNavButton)
         bottomOpenButton = findViewById(R.id.bottomOpenButton)
+        bottomRecentButton = findViewById(R.id.bottomRecentButton)
         bottomSearchButton = findViewById(R.id.bottomSearchButton)
         bottomDisplayButton = findViewById(R.id.bottomDisplayButton)
         bottomTabsButton = findViewById(R.id.bottomTabsButton)
@@ -349,6 +409,10 @@ class MainActivity : AppCompatActivity() {
         searchPrev = findViewById(R.id.searchPrev)
         searchNext = findViewById(R.id.searchNext)
         searchClose = findViewById(R.id.searchClose)
+        searchCaseSensitiveButton = findViewById(R.id.searchCaseSensitive)
+        searchWholeWordButton = findViewById(R.id.searchWholeWord)
+        searchRegexButton = findViewById(R.id.searchRegex)
+        searchError = findViewById(R.id.searchError)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -395,6 +459,7 @@ class MainActivity : AppCompatActivity() {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.removeJavascriptInterface("QmdvClipboard")
             webView.removeJavascriptInterface("QmdvHost")
+            webView.removeJavascriptInterface("QmdvAndroid")
             webView.stopLoading()
             webView.webViewClient = WebViewClientCompat()
             webView.destroy()
@@ -533,7 +598,13 @@ class MainActivity : AppCompatActivity() {
             @Suppress("DEPRECATION")
             allowUniversalAccessFromFileURLs = false
             loadsImagesAutomatically = true
-            blockNetworkImage = true
+            // Never set `blockNetworkImage = true`: Blink drops every non-data:
+            // image URL (including the local `https://appassets.androidplatform.net/
+            // local-media/<token>` origin) before `shouldInterceptRequest` runs.
+            // External origins stay blocked by `QmdvWebViewClient`'s 403 for
+            // non-appassets hosts (only the validated `/remote-media/` proxy
+            // handler may reach the network, and only when enabled).
+            blockNetworkImage = false
             builtInZoomControls = true
             displayZoomControls = false
             setSupportZoom(true)
@@ -550,6 +621,8 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(ClipboardBridge(this), "QmdvClipboard")
         // The Mermaid lightbox reports open/close so Android back can close it.
         webView.addJavascriptInterface(LightboxBridge(), "QmdvHost")
+        // Editable task checkboxes + raw Markdown source copy bridge.
+        webView.addJavascriptInterface(QmdvAndroidBridge(), "QmdvAndroid")
         webView.setBackgroundColor(pageBackground())
         webView.isLongClickable = true
         webView.isFocusable = true
@@ -570,14 +643,26 @@ class MainActivity : AppCompatActivity() {
         searchPrev.setOnClickListener {
             if (pendingSearch.isNotEmpty()) {
                 suppressChromeAutoHide()
-                webView.findNext(false)
+                stepSearch(forward = false)
             }
         }
         searchNext.setOnClickListener {
             if (pendingSearch.isNotEmpty()) {
                 suppressChromeAutoHide()
-                webView.findNext(true)
+                stepSearch(forward = true)
             }
+        }
+        searchCaseSensitiveButton.addOnCheckedChangeListener { _, isChecked ->
+            searchCaseSensitive = isChecked
+            runSearch(pendingSearch)
+        }
+        searchWholeWordButton.addOnCheckedChangeListener { _, isChecked ->
+            searchWholeWord = isChecked
+            runSearch(pendingSearch)
+        }
+        searchRegexButton.addOnCheckedChangeListener { _, isChecked ->
+            searchRegex = isChecked
+            runSearch(pendingSearch)
         }
         searchClear.setOnClickListener {
             setSearchTextSilently("")
@@ -622,7 +707,11 @@ class MainActivity : AppCompatActivity() {
     private fun setupBottomBar() {
         bottomNavButton.setOnClickListener { showNavigationSheet(navMode) }
         bottomOpenButton.setOnClickListener {
-            openDocumentLauncher.launch(arrayOf("*/*"))
+            openDocumentLauncher.launch(arrayOf("*/*", "image/*"))
+        }
+        // One-tap shortcut straight to the "最近" segment of the nav sheet.
+        bottomRecentButton.setOnClickListener {
+            showNavigationSheet(DrawerMode.RECENT)
         }
         bottomSearchButton.setOnClickListener { openSearch() }
         bottomDisplayButton.setOnClickListener { showDisplaySettingsSheet() }
@@ -670,7 +759,14 @@ class MainActivity : AppCompatActivity() {
     // Tabs
     // ------------------------------------------------------------------
 
-    private fun ensureWelcomeTab() {
+    /** Safe static error page shown after a renderer crash on the active tab. */
+    private fun guardedCrashPage(): String = messagePage(
+        "表示できませんでした",
+        "前回の表示で問題が発生したため、このタブを自動で再読み込みしませんでした。再読み込みから再試行できます。",
+        if (darkTheme) "dark" else "light"
+    )
+
+    private fun ensureWelcomeTab(guardedKey: String? = null) {
         if (tabs.isNotEmpty()) {
             return
         }
@@ -686,6 +782,13 @@ class MainActivity : AppCompatActivity() {
             renderToken = 0,
             renderedDark = darkTheme
         )
+        if (guardedKey != null && crashGuardKey(tab) == guardedKey) {
+            // The Welcome asset itself killed the renderer: show the static
+            // error page instead of loading (and crashing) it again.
+            tab.html = guardedCrashPage()
+            tab.toc = emptyList()
+            tab.renderedDark = darkTheme
+        }
         tabs.add(tab)
         activeIndex = 0
         showTab(tab)
@@ -704,7 +807,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         saveActiveScroll()
-        val name = displayName(uri) ?: "document"
+        val name = SafDocumentHelper.displayName(contentResolver, uri) ?: "document"
         recordRecent(uri, name)
         val existing = tabs.indexOfFirst { it.uri == uri }
         if (existing >= 0) {
@@ -712,6 +815,9 @@ class MainActivity : AppCompatActivity() {
             scheduleSessionSave()
             return
         }
+        // Opening a different file is an explicit action; drop a guard left by
+        // an earlier crash in another tab.
+        crashGuard.clearUnless(uri.toString())
         val tab = DocTab(
             id = nextTabId++,
             uri = uri,
@@ -764,16 +870,26 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.last_tab_cannot_close, Toast.LENGTH_SHORT).show()
             return
         }
+        // A second close replaces the undo target: commit the previous one and
+        // dismiss its Snackbar first so a stale Undo cannot resurrect the old tab.
+        if (pendingClose != null) {
+            commitPendingClose()
+        }
         val wasActive = index == activeIndex
         if (wasActive) {
             saveActiveScroll()
         }
         val removed = tabs.removeAt(index)
+        if (!allowUndo) {
+            crashGuard.clearIf(crashGuardKey(removed))
+        }
+        // Keep the closed tab's image tokens pinned for the undo window.
+        pendingClose = if (allowUndo) PendingClose(removed, index, wasActive) else null
+        syncPinnedLocalMedia()
         when {
             index < activeIndex -> activeIndex -= 1
             index == activeIndex -> activeIndex = activeIndex.coerceAtMost(tabs.lastIndex)
         }
-        pendingClose = PendingClose(removed, index)
         refreshUi()
         if (wasActive) {
             showTab(tabs[activeIndex])
@@ -787,11 +903,27 @@ class MainActivity : AppCompatActivity() {
     private fun restoreClosedTab() {
         val pending = pendingClose ?: return
         pendingClose = null
+        activeCloseSnackbar = null
         if (tabs.any { it.id == pending.tab.id }) {
             return
         }
         val index = pending.index.coerceIn(0, tabs.size)
+        if (!pending.wasActive) {
+            // The closed tab was in the background: restore it in place while
+            // keeping the currently visible tab (and its scroll position) as is.
+            tabs.add(index, pending.tab)
+            syncPinnedLocalMedia()
+            if (index <= activeIndex) {
+                activeIndex += 1
+            }
+            refreshUi()
+            scheduleSessionSave()
+            return
+        }
+        // Restoring the tab that was closed while active switches back to it.
+        saveActiveScroll()
         tabs.add(index, pending.tab)
+        syncPinnedLocalMedia()
         activeIndex = index
         refreshUi()
         showTab(pending.tab)
@@ -808,11 +940,15 @@ class MainActivity : AppCompatActivity() {
         if (tabs.size <= 1) {
             return
         }
+        if (pendingClose != null) {
+            commitPendingClose()
+        }
+        tabs.filter { it !== keep }.forEach { crashGuard.clearIf(crashGuardKey(it)) }
         saveActiveScroll()
         tabs.clear()
         tabs.add(keep)
+        syncPinnedLocalMedia()
         activeIndex = 0
-        pendingClose = null
         refreshUi()
         showTab(keep)
         scheduleSessionSave()
@@ -872,11 +1008,50 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showUndoTabSnackbar() {
-        val dialog = tabsSheet ?: return
-        val root = dialog.findViewById<View>(R.id.tabsSheetRoot) ?: return
-        Snackbar.make(root, R.string.tab_closed, Snackbar.LENGTH_LONG)
-            .setAction(R.string.undo) { restoreClosedTab() }
-            .show()
+        val dialog = tabsSheet
+        val root = dialog?.findViewById<View>(R.id.tabsSheetRoot)
+        if (root == null) {
+            // No snackbar can be shown: the close is already committed.
+            commitPendingClose()
+            return
+        }
+        val captured = pendingClose ?: return
+        val snackbar = Snackbar.make(root, R.string.tab_closed, Snackbar.LENGTH_LONG)
+            .setAction(R.string.undo) {
+                // Only Undo for the still-current close may restore its tab.
+                if (pendingClose === captured) {
+                    restoreClosedTab()
+                }
+            }
+            .addCallback(object : Snackbar.Callback() {
+                override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
+                    if (activeCloseSnackbar === transientBottomBar) {
+                        activeCloseSnackbar = null
+                    }
+                    if (pendingClose === captured) {
+                        pendingClose = null
+                        // The undo window expired: the close is final.
+                        crashGuard.clearIf(crashGuardKey(captured.tab))
+                        syncPinnedLocalMedia()
+                    }
+                }
+            })
+        activeCloseSnackbar = snackbar
+        snackbar.show()
+    }
+
+    /** Commit a pending tab close once its undo window has expired. */
+    private fun commitPendingClose() {
+        val pending = pendingClose
+        val snackbar = activeCloseSnackbar
+        activeCloseSnackbar = null
+        pendingClose = null
+        snackbar?.dismiss()
+        if (pending != null) {
+            // The removal is final now: drop the closed tab's crash guard.
+            crashGuard.clearIf(crashGuardKey(pending.tab))
+            syncPinnedLocalMedia()
+        }
     }
 
     private fun refreshUi() {
@@ -901,6 +1076,13 @@ class MainActivity : AppCompatActivity() {
         if (isPageAlreadyDisplayed(tab)) {
             // Same tab, same cached HTML, same theme: reloading would reset
             // scroll/search and re-parse the whole document for no reason.
+            return
+        }
+        // A tab whose render previously crashed the renderer must never be
+        // auto-rendered again (its cached HTML may have been evicted); show the
+        // static error page instead. Explicit reload clears the guard first.
+        if (crashGuard.isGuarded(crashGuardKey(tab))) {
+            displayGuardedCrashPage(tab)
             return
         }
         touchTab(tab)
@@ -936,6 +1118,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * Show the static crash-guard error page for [tab] without invoking the
+     * renderer. Cache it like any other page so tab switches stay idempotent.
+     */
+    private fun displayGuardedCrashPage(tab: DocTab) {
+        val page = guardedCrashPage()
+        tab.html = page
+        tab.toc = emptyList()
+        tab.renderedDark = darkTheme
+        tab.localMediaTokens = emptySet()
+        tab.remoteMediaTokens = emptySet()
+        touchTab(tab)
+        trimTabHtmlCache()
+        showingPlaceholder = true
+        finishLoading()
+        pendingScroll = tab.scrollY
+        pendingSearch = tab.searchQuery
+        setSearchTextSilently(tab.searchQuery)
+        loadPage(rethemeCachedHtml(page), placeholder = false)
+        markPageDisplayed(tab, html = page, placeholder = false)
+    }
+
+    /**
      * True when the WebView already shows [tab] with the same cached HTML and
      * the same theme, so `showTab` must not call `loadDataWithBaseURL` again.
      */
@@ -955,6 +1159,7 @@ class MainActivity : AppCompatActivity() {
         displayedHtml = html
         displayedTheme = jsThemeName()
         displayedPlaceholder = placeholder
+        activeSourceUtf8 = if (placeholder || !tab.isMarkdownDoc) null else tab.sourceUtf8Bytes
     }
 
     /**
@@ -1013,6 +1218,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * Keep every token registered while rendering a cached/open tab pinned in
+     * [localMediaStore] and [remoteMediaStore] so LRU registration churn from
+     * other tabs never breaks images in a cached page. Uses the exact
+     * [DocTab.localMediaTokens] / [DocTab.remoteMediaTokens] sets, never
+     * scanning HTML text, so literal token text in a document cannot pin or
+     * keep arbitrary tokens alive. Called whenever the HTML cache changes.
+     */
+    private fun syncPinnedLocalMedia() {
+        val tokens = HashSet<String>()
+        val remoteTokens = HashSet<String>()
+        for (tab in tabs) {
+            if (tab.html == null) {
+                continue
+            }
+            tokens.addAll(tab.localMediaTokens)
+            remoteTokens.addAll(tab.remoteMediaTokens)
+        }
+        // A closed tab waiting in the undo window still owns cached HTML, so
+        // its image tokens must stay pinned until the close is undone or
+        // committed (otherwise Undo restores a page with broken 403 images).
+        pendingClose?.tab?.let { tab ->
+            if (tab.html != null) {
+                tokens.addAll(tab.localMediaTokens)
+                remoteTokens.addAll(tab.remoteMediaTokens)
+            }
+        }
+        localMediaStore.setPinned(tokens)
+        remoteMediaStore.setPinned(remoteTokens)
+    }
+
+    /**
      * Keep a bounded HTML cache: at most [MAX_CACHED_TAB_HTML] pages and
      * [MAX_CACHED_TAB_HTML_CHARS] characters in total. The active tab is never
      * evicted. Recency is the activity-wide [DocTab.accessSeq], not the
@@ -1022,7 +1258,11 @@ class MainActivity : AppCompatActivity() {
     private fun trimTabHtmlCache() {
         val active = tabs.getOrNull(activeIndex)
         val evictable = tabs
-            .filter { it.html != null && it !== active }
+            .filter {
+                it.html != null &&
+                    it !== active &&
+                    !crashGuard.isGuarded(crashGuardKey(it))
+            }
             .sortedBy { it.accessSeq }
         var count = tabs.count { it.html != null }
         var chars = tabs.sumOf { (it.html?.length ?: 0).toLong() }
@@ -1033,7 +1273,11 @@ class MainActivity : AppCompatActivity() {
             chars -= (tab.html?.length ?: 0).toLong()
             count -= 1
             tab.html = null
+            tab.localMediaTokens = emptySet()
+            tab.remoteMediaTokens = emptySet()
+            tab.sourceUtf8Bytes = null
         }
+        syncPinnedLocalMedia()
     }
 
     // ------------------------------------------------------------------
@@ -1071,88 +1315,198 @@ class MainActivity : AppCompatActivity() {
         loadingRunnable = null
     }
 
+    private data class RenderedTabPayload(
+        val html: String,
+        val toc: List<TocItem>,
+        val isMarkdownDoc: Boolean,
+        val sourceUtf8Bytes: ByteArray?,
+        val reservedLocalTokens: List<String>,
+        val reservedRemoteTokens: List<String>
+    )
+
     private fun renderTab(tab: DocTab) {
+        // Guarded tabs are never auto-rendered, even if a caller reaches
+        // renderTab directly. Explicit reload clears the guard before calling.
+        if (crashGuard.isGuarded(crashGuardKey(tab))) {
+            displayGuardedCrashPage(tab)
+            return
+        }
         beginLoading()
         val token = ++tab.renderToken
+        val generation = cacheGeneration
         val themeName = jsThemeName()
         val dark = themeName != "light"
-        val name = tab.name
+        val treeRootSnapshot = treeRoot
+        val remoteImagesEnabled = loadRemoteImages
+        val tabWidthSnapshot = tabWidth
         renderExecutor.execute {
-            var html: String
-            var toc: List<TocItem> = emptyList()
-            try {
+            val payload = renderTabPayload(
+                tab = tab,
+                themeName = themeName,
+                dark = dark,
+                treeRootSnapshot = treeRootSnapshot,
+                remoteImagesEnabled = remoteImagesEnabled,
+                tabWidthSnapshot = tabWidthSnapshot
+            )
+            runOnUiThread {
+                applyRenderResult(tab, token, generation, dark, payload)
+            }
+        }
+    }
+
+    private fun renderTabPayload(
+        tab: DocTab,
+        themeName: String,
+        dark: Boolean,
+        treeRootSnapshot: DocumentFile?,
+        remoteImagesEnabled: Boolean,
+        tabWidthSnapshot: Int
+    ): RenderedTabPayload {
+        // Every registration in this render is atomically reserved in the
+        // store (see LocalMediaStore.register) so LRU churn cannot evict a
+        // token before the result is cached on the UI thread.
+        val reservedTokens = ArrayList<String>()
+        val reservedRemoteTokens = ArrayList<String>()
+        val name = tab.name
+        var html: String
+        var toc: List<TocItem> = emptyList()
+        var isMarkdownDoc = false
+        var sourceUtf8Bytes: ByteArray? = null
+        val renderMarkdownPayload = fun(text: String, name: String, truncated: Boolean): Triple<String, List<TocItem>, Pair<Boolean, ByteArray?>> {
+            val json = NativeBridge.renderMarkdownJsonOrNull(text, dark, tabWidthSnapshot)
+            val rendered = json?.let { runCatching { JSONObject(it) }.getOrNull() }
+            val body = rendered?.optString("html").orEmpty()
+            if (body.isEmpty()) {
+                return Triple(plainPage(text, name, themeName, truncated), emptyList(), false to null)
+            }
+            val srcBytes = text.toByteArray(Charsets.UTF_8)
+                .takeIf { it.size <= TaskAndSourceHelper.MAX_SOURCE_COPY_BYTES }
+            val resolvedHtml = resolveMarkdownImagesInHtml(
+                tab,
+                body,
+                treeRootSnapshot,
+                reserveMedia = true,
+                remoteEnabled = remoteImagesEnabled,
+                onMediaToken = { reservedTokens.add(it) },
+                onRemoteToken = { reservedRemoteTokens.add(it) }
+            )
+            return Triple(resolvedHtml, parseToc(rendered), true to srcBytes)
+        }
+        try {
+            val imageMime = detectImageMime(tab, name)
+            if (imageMime != null) {
+                html = renderImageTabInternal(
+                    tab,
+                    name,
+                    imageMime,
+                    themeName,
+                    reserveMedia = true,
+                    onMediaToken = { reservedTokens.add(it) }
+                )
+            } else {
                 val read = readTabBytes(tab)
                     ?: throw IllegalStateException("ファイルを読み込めませんでした")
                 val bytes = read.bytes
-                if (isProbablyBinary(bytes)) {
+                if (SafDocumentHelper.isProbablyBinary(bytes)) {
                     html = messagePage(
                         "バイナリファイル",
                         "${name}（${bytes.size} バイト）は表示できません",
                         themeName
                     )
                 } else {
-                    var text = String(bytes, Charsets.UTF_8)
-                    if (text.startsWith("\uFEFF")) {
-                        text = text.substring(1)
-                    }
+                    val text = TaskAndSourceHelper.decodeUtf8StripBom(bytes)
                     // Asset pages (welcome.md) keep a display name without an
                     // extension; classify by the asset file name in that case.
-                    if (isMarkdownName(tab.assetName ?: name)) {
-                        val json = NativeBridge.renderMarkdownJsonOrNull(text, dark)
-                        val rendered = if (json != null) {
-                            runCatching { JSONObject(json) }.getOrNull()
-                        } else {
-                            null
-                        }
-                        val body = rendered?.optString("html").orEmpty()
-                        if (body.isNotEmpty()) {
-                            html = body
-                            toc = parseToc(rendered)
-                        } else {
-                            html = plainPage(text, name, themeName, read.truncated)
-                        }
+                    if (SafDocumentHelper.isMarkdownName(tab.assetName ?: name)) {
+                        val (mdHtml, mdToc, docMeta) = renderMarkdownPayload(text, name, read.truncated)
+                        html = mdHtml
+                        toc = mdToc
+                        isMarkdownDoc = docMeta.first
+                        sourceUtf8Bytes = docMeta.second
                     } else {
-                        html = NativeBridge.renderCodeHtmlOrNull(text, name, dark)
-                            ?: plainPage(text, name, themeName, read.truncated)
+                        html = NativeBridge.renderCodeHtmlOrNull(
+                            text,
+                            name,
+                            dark,
+                            tabWidthSnapshot
+                        ) ?: plainPage(text, name, themeName, read.truncated)
                     }
                 }
-            } catch (error: Throwable) {
-                html = messagePage(
-                    "表示できませんでした",
-                    error.message ?: name,
-                    themeName
-                )
             }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) {
-                    return@runOnUiThread
-                }
-                if (tab.renderToken != token || tabs.none { it.id == tab.id }) {
-                    return@runOnUiThread
-                }
-                tab.html = html
-                tab.toc = toc
-                tab.renderedDark = dark
-                touchTab(tab)
-                trimTabHtmlCache()
-                if (tabs.getOrNull(activeIndex)?.id == tab.id) {
-                    // Only the visible tab owns the loading bar; a background
-                    // render finishing must not hide the active tab's spinner.
-                    finishLoading()
-                    showingPlaceholder = true
-                    pendingScroll = tab.scrollY
-                    pendingSearch = tab.searchQuery
-                    setSearchTextSilently(tab.searchQuery)
-                    loadPage(rethemeCachedHtml(html), placeholder = false)
-                    markPageDisplayed(tab, html = html, placeholder = false)
-                }
-                refreshUi()
-            }
+        } catch (error: Throwable) {
+            html = messagePage("表示できませんでした", error.message ?: name, themeName)
         }
+        return RenderedTabPayload(
+            html = html,
+            toc = toc,
+            isMarkdownDoc = isMarkdownDoc,
+            sourceUtf8Bytes = sourceUtf8Bytes,
+            reservedLocalTokens = reservedTokens.toList(),
+            reservedRemoteTokens = reservedRemoteTokens.toList()
+        )
+    }
+
+    private fun applyRenderResult(
+        tab: DocTab,
+        token: Int,
+        generation: Int,
+        dark: Boolean,
+        payload: RenderedTabPayload
+    ) {
+        val releaseReservations = {
+            localMediaStore.release(payload.reservedLocalTokens)
+            remoteMediaStore.release(payload.reservedRemoteTokens)
+        }
+        if (isFinishing || isDestroyed ||
+            tab.renderToken != token ||
+            tabs.none { it.id == tab.id } ||
+            generation != cacheGeneration
+        ) {
+            releaseReservations()
+            return
+        }
+        // Defensive verification: never cache or show HTML whose injected
+        // `/local-media/<token>` or `/remote-media/<token>` references no
+        // longer resolve.
+        if (payload.reservedLocalTokens.any { localMediaStore.get(it) == null } ||
+            payload.reservedRemoteTokens.any { remoteMediaStore.get(it) == null }
+        ) {
+            releaseReservations()
+            if (!isFinishing && !isDestroyed && generation == cacheGeneration) {
+                renderTab(tab)
+            }
+            return
+        }
+        tab.html = payload.html
+        tab.localMediaTokens = payload.reservedLocalTokens.toSet()
+        tab.remoteMediaTokens = payload.reservedRemoteTokens.toSet()
+        tab.toc = payload.toc
+        tab.renderedDark = dark
+        tab.isMarkdownDoc = payload.isMarkdownDoc
+        tab.sourceUtf8Bytes = payload.sourceUtf8Bytes
+        crashGuard.clearIf(crashGuardKey(tab))
+        touchTab(tab)
+        trimTabHtmlCache()
+        // trimTabHtmlCache has pinned every token of this cached page;
+        // release the in-flight reservations now that they are pinned.
+        releaseReservations()
+        if (tabs.getOrNull(activeIndex)?.id == tab.id) {
+            finishLoading()
+            showingPlaceholder = true
+            pendingScroll = tab.scrollY
+            pendingSearch = tab.searchQuery
+            setSearchTextSilently(tab.searchQuery)
+            loadPage(rethemeCachedHtml(payload.html), placeholder = false)
+            markPageDisplayed(tab, html = payload.html, placeholder = false)
+        }
+        refreshUi()
     }
 
     private fun reloadActive() {
         val tab = tabs.getOrNull(activeIndex) ?: return
+        // Explicit user reload lifts the crash guard for this tab; if it still
+        // crashes, onRenderProcessGone marks it again.
+        crashGuard.clearIf(crashGuardKey(tab))
         tab.scrollY = 0
         renderTab(tab)
     }
@@ -1160,93 +1514,349 @@ class MainActivity : AppCompatActivity() {
     private fun readTabBytes(tab: DocTab): LimitedRead? {
         val asset = tab.assetName
         if (asset != null) {
-            return assets.open(asset).use { readLimited(it) }
+            return assets.open(asset).use { SafDocumentHelper.readLimited(it) }
         }
         val uri = tab.uri ?: return null
-        return contentResolver.openInputStream(uri)?.use { readLimited(it) }
+        return contentResolver.openInputStream(uri)?.use { SafDocumentHelper.readLimited(it) }
     }
 
-    /**
-     * Read at most [MAX_FILE_BYTES] (plus a few bytes so the Rust-side
-     * truncation banner can detect the overflow). The last partial UTF-8
-     * sequence is padded with spaces (see [padIncompleteUtf8Tail]) so the page
-     * never ends with U+FFFD, while keeping the byte count above the limit.
-     */
-    private fun readLimited(input: InputStream): LimitedRead {
-        val output = ByteArrayOutputStream()
-        val buffer = ByteArray(64 * 1024)
-        val limit = MAX_FILE_BYTES + 4
-        var total = 0
-        var truncated = false
-        while (true) {
-            val read = input.read(buffer)
-            if (read <= 0) {
-                break
-            }
-            if (total + read > limit) {
-                val allowed = limit - total
-                if (allowed > 0) {
-                    output.write(buffer, 0, allowed)
-                }
-                truncated = true
-                break
-            }
-            output.write(buffer, 0, read)
-            total += read
-            if (total > MAX_FILE_BYTES) {
-                truncated = true
-            }
+    // ------------------------------------------------------------------
+    // Images (standalone viewer + local Markdown images)
+    // ------------------------------------------------------------------
+
+    /** Detect supported image documents by file extension first, then MIME. */
+    private fun detectImageMime(tab: DocTab, name: String): String? {
+        imageMimeForName(name)?.let { return it }
+        val uri = tab.uri ?: return null
+        return normalizeImageMime(runCatching { contentResolver.getType(uri) }.getOrNull())
+    }
+
+    private fun localMediaUrl(token: String): String = "https://$ASSET_HOST/local-media/$token"
+
+    private fun remoteMediaUrl(token: String): String =
+        "https://$ASSET_HOST$REMOTE_MEDIA_PATH_PREFIX$token"
+
+    private data class ImageDocumentInfo(
+        val sizeBytes: Long,
+        val width: Int?,
+        val height: Int?
+    )
+
+    private fun renderImageTab(tab: DocTab, name: String, mime: String, theme: String): String =
+        renderImageTabInternal(
+            tab,
+            name,
+            mime,
+            theme,
+            reserveMedia = false,
+            onMediaToken = {}
+        )
+
+    private fun renderImageTabInternal(
+        tab: DocTab,
+        name: String,
+        mime: String,
+        theme: String,
+        reserveMedia: Boolean,
+        onMediaToken: (String) -> Unit
+    ): String {
+        val uri = tab.uri ?: return messagePage("表示できませんでした", name, theme)
+        val info = readImageInfo(uri, mime)
+        imageLimitError(info.sizeBytes, info.width, info.height)?.let { reason ->
+            return messagePage("表示できませんでした", "$name: $reason", theme)
         }
-        return LimitedRead(
-            output.toByteArray().also { bytes ->
-                if (truncated) {
-                    padIncompleteUtf8Tail(bytes)
-                }
-            },
-            truncated
+        val token = localMediaStore.register(uri, mime, reserve = reserveMedia)
+        onMediaToken(token)
+        return buildImageViewerPage(
+            theme = theme,
+            name = name,
+            imageUrl = localMediaUrl(token),
+            meta = formatImageMeta(info.sizeBytes, info.width, info.height),
+            pageVars = pageStyleVars(),
+            themeScript = themeScript(),
+            toggleActualLabel = getString(R.string.image_viewer_toggle_actual),
+            toggleFitLabel = getString(R.string.image_viewer_toggle_fit),
+            hint = getString(R.string.image_viewer_hint),
+            loadErrorLabel = getString(R.string.image_viewer_load_error)
         )
     }
 
-    /**
-     * When the byte limit cuts a multi-byte character, decoding the raw bytes
-     * would end the page with U+FFFD (`�`). Replace only the incomplete tail
-     * with spaces; the length still exceeds [MAX_FILE_BYTES], so the Rust
-     * `clamp_source` keeps emitting the truncation banner.
-     */
-    private fun padIncompleteUtf8Tail(bytes: ByteArray) {
-        val boundary = utf8Boundary(bytes)
-        if (boundary >= bytes.size) {
-            return
+    private fun readImageInfo(uri: Uri, mime: String): ImageDocumentInfo {
+        val size = runCatching {
+            DocumentFile.fromSingleUri(this, uri)?.length() ?: -1L
+        }.getOrNull() ?: -1L
+        // Already over the byte ceiling: skip decoding just to measure it.
+        if (size > MAX_IMAGE_BYTES) {
+            return ImageDocumentInfo(size, null, null)
         }
-        for (index in boundary until bytes.size) {
-            bytes[index] = ' '.code.toByte()
+        val (width, height) = decodeImageDimensions(mime) {
+            runCatching { contentResolver.openInputStream(uri) }.getOrNull()
+        }
+        return ImageDocumentInfo(sizeBytes = size, width = width, height = height)
+    }
+
+    private fun resolveMarkdownImagesInHtml(
+        tab: DocTab,
+        body: String,
+        treeRootSnapshot: DocumentFile?,
+        reserveMedia: Boolean,
+        remoteEnabled: Boolean,
+        onMediaToken: (String) -> Unit,
+        onRemoteToken: (String) -> Unit
+    ): String {
+        if (!body.contains("qmdv-md-img")) {
+            return body
+        }
+        var result = body
+        // Local SAF images: resolve the tree root and document folder ONCE per
+        // document, not once per image placeholder (a page can have hundreds).
+        val imageContext = markdownImageContext(tab, treeRootSnapshot)
+        if (imageContext != null) {
+            val pixelBudget = PageImagePixelBudget()
+            result = injectResolvedImages(result) { rawSrc ->
+                val resolved = resolveMarkdownImage(imageContext, rawSrc)
+                    ?: return@injectResolvedImages null
+                // Reject oversized / pixel-bomb images and pages exceeding the
+                // cumulative decoded-pixel budget before registering a token;
+                // `null` leaves the styled placeholder instead of crashing WebView.
+                val info = readImageInfo(resolved.uri, resolved.mimeType)
+                if (imageLimitError(info.sizeBytes, info.width, info.height) != null ||
+                    !pixelBudget.tryConsume(info.width, info.height)
+                ) {
+                    return@injectResolvedImages null
+                }
+                val token = localMediaStore.register(
+                    resolved.uri,
+                    resolved.mimeType,
+                    reserve = reserveMedia
+                )
+                onMediaToken(token)
+                localMediaUrl(token)
+            }
+        }
+        // Remote images: register validated URLs as opaque tokens whose bytes
+        // are fetched lazily by the `/remote-media/<token>` proxy handler.
+        if (remoteEnabled) {
+            result = injectRemoteImages(result) { rawSrc ->
+                val token = remoteMediaStore.register(rawSrc, reserve = reserveMedia)
+                    ?: return@injectRemoteImages null
+                onRemoteToken(token)
+                remoteMediaUrl(token)
+            }
+        }
+        return result
+    }
+
+    private data class ResolvedMarkdownImage(val uri: Uri, val mimeType: String)
+
+    private data class MarkdownImageContext(
+        val root: DocumentFile,
+        val baseSegments: List<String>
+    )
+
+    private fun markdownImageContext(
+        tab: DocTab,
+        treeRootSnapshot: DocumentFile?
+    ): MarkdownImageContext? {
+        val tabUri = tab.uri ?: return null
+        val root = if (treeRootSnapshot != null &&
+            SafDocumentHelper.sameTreeDocument(tabUri, treeRootSnapshot)
+        ) {
+            treeRootSnapshot
+        } else {
+            runCatching {
+                SessionStore.treeUriOf(tabUri)?.let { DocumentFile.fromTreeUri(this, it) }
+            }.getOrNull() ?: return null
+        }
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(tabUri) }.getOrNull()
+            ?: SafDocumentHelper.treeIdOfDocument(root)
+        val documentId = runCatching { DocumentsContract.getDocumentId(tabUri) }.getOrNull()
+        return MarkdownImageContext(root, relativeFolderSegments(treeId, documentId))
+    }
+
+    private fun resolveMarkdownImage(
+        context: MarkdownImageContext,
+        rawSrc: String
+    ): ResolvedMarkdownImage? {
+        val segments = resolveRelativePath(context.baseSegments, rawSrc) ?: return null
+        return navigateToImage(context.root, segments)
+    }
+
+    private fun sameTreeDocument(tabUri: Uri, root: DocumentFile): Boolean =
+        SafDocumentHelper.sameTreeDocument(tabUri, root)
+
+    private fun navigateToImage(
+        root: DocumentFile,
+        segments: List<String>
+    ): ResolvedMarkdownImage? {
+        var current = root
+        for ((index, segment) in segments.withIndex()) {
+            if (segment.isEmpty() || segment == "." || segment == "..") {
+                return null
+            }
+            val child = runCatching { current.findFile(segment) }.getOrNull() ?: return null
+            if (index == segments.lastIndex) {
+                if (child.isDirectory) {
+                    return null
+                }
+                val mime = imageMimeForName(segment)
+                    ?: normalizeImageMime(runCatching { contentResolver.getType(child.uri) }.getOrNull())
+                    ?: return null
+                return ResolvedMarkdownImage(child.uri, mime)
+            }
+            if (!child.isDirectory) {
+                return null
+            }
+            current = child
+        }
+        return null
+    }
+
+    /**
+     * Bounded token -> allowed content URI handler for `/local-media/<token>`.
+     * WebView-native formats stream directly (SVG is sanitized and served
+     * with a restrictive CSP); non-native formats (TIFF / HEIC / unknown
+     * `image/<subtype>`) are decoded within [MAX_IMAGE_BYTES] and
+     * [MAX_IMAGE_EDGE] / [MAX_IMAGE_PIXELS] bounds and transcoded to PNG.
+     */
+    private inner class LocalMediaPathHandler : WebViewAssetLoader.PathHandler {
+        override fun handle(path: String): WebResourceResponse? {
+            val token = path.trimStart('/')
+                .substringBefore('/')
+                .substringBefore('?')
+            if (token.isEmpty()) {
+                return null
+            }
+            val entry = localMediaStore.get(token) ?: return null
+            if (!isWebViewNativeImageMime(entry.mimeType)) {
+                val raw = runCatching {
+                    contentResolver.openInputStream(entry.uri)
+                }.getOrNull() ?: return imageErrorResponse(404, "Not Found")
+                val bytes = runCatching {
+                    raw.use { input ->
+                        BoundedInputStream(input, MAX_IMAGE_BYTES).use { it.readBytes() }
+                    }
+                }.getOrNull() ?: return imageErrorResponse(415, "Unsupported Media Type")
+                val png = transcodeImageToPng(bytes)
+                    ?: return imageErrorResponse(415, "Unsupported Media Type")
+                return WebResourceResponse(
+                    "image/png",
+                    null,
+                    200,
+                    "OK",
+                    mediaResponseHeaders(),
+                    ByteArrayInputStream(png)
+                )
+            }
+            if (normalizeImageMime(entry.mimeType) == "image/svg+xml") {
+                val raw = runCatching {
+                    contentResolver.openInputStream(entry.uri)
+                }.getOrNull() ?: return imageErrorResponse(404, "Not Found")
+                val bytes = runCatching {
+                    raw.use { input ->
+                        BoundedInputStream(input, MAX_REMOTE_SVG_BYTES).use { it.readBytes() }
+                    }
+                }.getOrNull() ?: return imageErrorResponse(415, "Unsupported Media Type")
+                val sanitized = sanitizeSvg(String(bytes, Charsets.UTF_8))
+                    .toByteArray(Charsets.UTF_8)
+                if (sanitized.size.toLong() > MAX_REMOTE_SVG_BYTES) {
+                    return imageErrorResponse(415, "Unsupported Media Type")
+                }
+                return WebResourceResponse(
+                    "image/svg+xml",
+                    "utf-8",
+                    200,
+                    "OK",
+                    mediaResponseHeaders(includeSvgCsp = true),
+                    ByteArrayInputStream(sanitized)
+                )
+            }
+            val rawStream = runCatching {
+                contentResolver.openInputStream(entry.uri)
+            }.getOrNull() ?: return null
+            // `DocumentFile.length()` is -1 for some providers; cap the stream
+            // so a hostile / gigantic image cannot be streamed without bound.
+            val stream = BoundedInputStream(rawStream, MAX_IMAGE_BYTES)
+            return WebResourceResponse(
+                entry.mimeType,
+                null,
+                200,
+                "OK",
+                mediaResponseHeaders(),
+                stream
+            )
         }
     }
 
-    /** Largest prefix length of [bytes] that ends on a complete UTF-8 sequence. */
-    private fun utf8Boundary(bytes: ByteArray): Int {
-        if (bytes.isEmpty()) {
-            return 0
+    /** Shared security headers for local/remote media responses. */
+    private fun mediaResponseHeaders(includeSvgCsp: Boolean = false): Map<String, String> {
+        val headers = mutableMapOf(
+            "Cache-Control" to "no-store",
+            "X-Content-Type-Options" to "nosniff"
+        )
+        if (includeSvgCsp) {
+            headers["Content-Security-Policy"] =
+                "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
         }
-        var index = bytes.size - 1
-        var continuations = 0
-        while (index > 0 && continuations < 3) {
-            val byte = bytes[index].toInt() and 0xff
-            if (byte and 0xC0 != 0x80) {
-                break
+        return headers
+    }
+
+    /** Empty error response for missing or undecodable media (no crash). */
+    private fun imageErrorResponse(statusCode: Int, reason: String): WebResourceResponse =
+        WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            statusCode,
+            reason,
+            mapOf(
+                "Cache-Control" to "no-store",
+                "X-Content-Type-Options" to "nosniff"
+            ),
+            ByteArrayInputStream(ByteArray(0))
+        )
+
+    /**
+     * Bounded token -> validated remote URL handler for `/remote-media/<token>`.
+     * Only opaque tokens registered by the host resolve; the fetcher enforces
+     * scheme, per-hop IP (SSRF), redirect, size, format and pixel limits, and
+     * bytes come from a bounded in-memory LRU cache. Non-native formats are
+     * transcoded to PNG through the same bounded decoder as local media.
+     */
+    private inner class RemoteMediaPathHandler : WebViewAssetLoader.PathHandler {
+        override fun handle(path: String): WebResourceResponse? {
+            if (!loadRemoteImages) {
+                return null
             }
-            index--
-            continuations++
+            val token = path.trimStart('/')
+                .substringBefore('/')
+                .substringBefore('?')
+            if (token.isEmpty()) {
+                return null
+            }
+            val entry = remoteMediaStore.get(token) ?: return null
+            val image = remoteImageLoader.load(entry.url) ?: return null
+            if (!isWebViewNativeImageMime(image.mimeType)) {
+                val png = transcodeImageToPng(image.bytes)
+                    ?: return imageErrorResponse(415, "Unsupported Media Type")
+                return WebResourceResponse(
+                    "image/png",
+                    null,
+                    200,
+                    "OK",
+                    mediaResponseHeaders(),
+                    ByteArrayInputStream(png)
+                )
+            }
+            val isSvg = normalizeImageMime(image.mimeType) == "image/svg+xml"
+            return WebResourceResponse(
+                image.mimeType,
+                if (isSvg) "utf-8" else null,
+                200,
+                "OK",
+                mediaResponseHeaders(includeSvgCsp = isSvg),
+                ByteArrayInputStream(image.bytes)
+            )
         }
-        val lead = bytes[index].toInt() and 0xff
-        val needed = when {
-            lead and 0x80 == 0 -> 1
-            lead and 0xE0 == 0xC0 -> 2
-            lead and 0xF0 == 0xE0 -> 3
-            lead and 0xF8 == 0xF0 -> 4
-            else -> 1
-        }
-        return if (index + needed <= bytes.size) bytes.size else index
     }
 
     private fun parseToc(json: JSONObject?): List<TocItem> {
@@ -1272,25 +1882,6 @@ class MainActivity : AppCompatActivity() {
     // Theme
     // ------------------------------------------------------------------
 
-    private fun loadThemeMode(): ThemeMode {
-        val saved = preferences.getString("theme_mode", null)
-        if (saved != null) {
-            return ThemeMode.fromKey(saved)
-        }
-        // Migrate the old two-way "theme" preference.
-        return when (preferences.getString("theme", "system")) {
-            "light" -> ThemeMode.LIGHT
-            "dark" -> ThemeMode.DARK
-            else -> ThemeMode.SYSTEM
-        }
-    }
-
-    private fun nightModeFor(mode: ThemeMode): Int = when (mode) {
-        ThemeMode.LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
-        ThemeMode.DARK, ThemeMode.AMOLED -> AppCompatDelegate.MODE_NIGHT_YES
-        ThemeMode.SYSTEM -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-    }
-
     private fun isDarkFor(mode: ThemeMode): Boolean = when (mode) {
         ThemeMode.LIGHT -> false
         ThemeMode.DARK, ThemeMode.AMOLED -> true
@@ -1301,11 +1892,7 @@ class MainActivity : AppCompatActivity() {
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
 
-    private fun jsThemeName(): String = when {
-        themeMode == ThemeMode.AMOLED -> "amoled"
-        darkTheme -> "dark"
-        else -> "light"
-    }
+    private fun jsThemeName(): String = ViewerSettingsStore.jsThemeName(themeMode, darkTheme)
 
     private fun color(id: Int): Int = ContextCompat.getColor(this, id)
 
@@ -1391,6 +1978,7 @@ class MainActivity : AppCompatActivity() {
         for (button in listOf(
             bottomNavButton,
             bottomOpenButton,
+            bottomRecentButton,
             bottomSearchButton,
             bottomDisplayButton
         )) {
@@ -1435,10 +2023,7 @@ class MainActivity : AppCompatActivity() {
         }
         themeMode = mode
         darkTheme = isDarkFor(mode)
-        preferences.edit()
-            .putString("theme_mode", mode.key)
-            .remove("theme")
-            .apply()
+        ViewerSettingsStore.saveThemeMode(preferences, mode)
         applyChromeTheme()
         applyThemeToPage()
     }
@@ -1465,14 +2050,14 @@ class MainActivity : AppCompatActivity() {
     private fun pageBackground(): Int = currentPalette().page
 
     private fun setTextZoom(percent: Int) {
-        textZoomPercent = percent.coerceIn(80, 200)
+        textZoomPercent = ViewerSettingsStore.normalizeTextZoom(percent)
         webView.settings.textZoom = textZoomPercent
-        preferences.edit().putInt("text_zoom", textZoomPercent).apply()
+        ViewerSettingsStore.saveTextZoom(preferences, textZoomPercent)
     }
 
     private fun setWordWrap(enabled: Boolean) {
         wordWrap = enabled
-        preferences.edit().putBoolean("word_wrap", enabled).apply()
+        ViewerSettingsStore.saveWordWrap(preferences, enabled)
         applyWordWrap()
     }
 
@@ -1487,15 +2072,50 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun setPageWidth(mode: String) {
+        val normalized = ViewerSettingsStore.normalizePageWidth(mode)
+        pageWidth = normalized
+        ViewerSettingsStore.savePageWidth(preferences, normalized)
+        applyPageWidth()
+    }
+
+    private fun applyPageWidth() {
+        if (!::webView.isInitialized) {
+            return
+        }
+        val mode = JSONObject.quote(pageWidth)
+        webView.evaluateJavascript(
+            "(function(){try{if(window.qmdvSetPageWidth){window.qmdvSetPageWidth($mode);}}catch(e){}})()",
+            null
+        )
+    }
+
+    private fun setHardBreaks(enabled: Boolean) {
+        hardBreaks = enabled
+        ViewerSettingsStore.saveHardBreaks(preferences, enabled)
+        applyHardBreaks()
+    }
+
+    private fun applyHardBreaks() {
+        if (!::webView.isInitialized) {
+            return
+        }
+        val js = if (hardBreaks) "true" else "false"
+        webView.evaluateJavascript(
+            "(function(){try{if(window.qmdvSetHardBreaks){window.qmdvSetHardBreaks($js);}}catch(e){}})()",
+            null
+        )
+    }
+
     private fun setKeepScreenOn(enabled: Boolean) {
         keepScreenOn = enabled
-        preferences.edit().putBoolean("keep_screen_on", enabled).apply()
+        ViewerSettingsStore.saveKeepScreenOn(preferences, enabled)
         applyKeepScreenOn()
     }
 
     private fun setChapterBadge(enabled: Boolean) {
         chapterBadge = enabled
-        preferences.edit().putBoolean("chapter_badge", enabled).apply()
+        ViewerSettingsStore.saveChapterBadge(preferences, enabled)
         applyChapterBadge()
     }
 
@@ -1524,9 +2144,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun setHideBarsOnScroll(enabled: Boolean) {
         hideBarsOnScroll = enabled
-        preferences.edit().putBoolean("hide_bars_on_scroll", enabled).apply()
+        ViewerSettingsStore.saveHideBarsOnScroll(preferences, enabled)
         barScrollAccum = 0
         showChrome()
+    }
+
+    private fun setShowHiddenFiles(enabled: Boolean) {
+        showHiddenFiles = enabled
+        ViewerSettingsStore.saveShowHiddenFiles(preferences, enabled)
+        // Directory listings are cached unfiltered; rebuild the tree with the
+        // new filter so dot-files appear / disappear immediately.
+        dirCache.clear()
+        if (treeRoot != null) {
+            rebuildTreeAsync()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1708,8 +2339,14 @@ class MainActivity : AppCompatActivity() {
         bottomBar.visibility = View.VISIBLE
         pendingSearch = ""
         searchCount.text = ""
+        searchError.text = ""
+        searchError.visibility = View.GONE
         tabs.getOrNull(activeIndex)?.searchQuery = ""
         webView.clearMatches()
+        webView.evaluateJavascript(
+            "(function(){try{if(window.qmdvFindClear){window.qmdvFindClear();}}catch(e){}})()",
+            null
+        )
         hideKeyboard()
         updateBackCallback()
     }
@@ -1731,11 +2368,65 @@ class MainActivity : AppCompatActivity() {
         tab.searchQuery = query
         if (query.isEmpty()) {
             webView.clearMatches()
+            webView.evaluateJavascript(
+                "(function(){try{if(window.qmdvFindClear){window.qmdvFindClear();}}catch(e){}})()",
+                null
+            )
             searchCount.text = ""
+            searchError.text = ""
+            searchError.visibility = View.GONE
             return
         }
         suppressChromeAutoHide()
-        webView.findAllAsync(query)
+        val quoted = JSONObject.quote(query)
+        val opts = "{\"caseSensitive\":$searchCaseSensitive," +
+            "\"wholeWord\":$searchWholeWord,\"regex\":$searchRegex}"
+        webView.evaluateJavascript(
+            "(function(){try{if(typeof window.qmdvFind==='function'){" +
+                "return window.qmdvFind($quoted,$opts);}}catch(e){" +
+                "return {count:0,active:-1,error:String(e)};}return null;})()"
+        ) { raw ->
+            if (isFinishing || isDestroyed) {
+                return@evaluateJavascript
+            }
+            if (pendingSearch != query) {
+                return@evaluateJavascript
+            }
+            val parsed = parseSearchResultJson(raw)
+            if (parsed == null) {
+                searchError.text = ""
+                searchError.visibility = View.GONE
+                webView.findAllAsync(query)
+            } else if (parsed.error != null) {
+                searchCount.text = getString(R.string.search_regex_error)
+                searchError.text = parsed.error
+                searchError.visibility = View.VISIBLE
+            } else {
+                searchError.text = ""
+                searchError.visibility = View.GONE
+                searchCount.text = formatSearchResultCount(parsed.count, parsed.active)
+            }
+        }
+    }
+
+    private fun stepSearch(forward: Boolean) {
+        val fn = if (forward) "qmdvFindNext" else "qmdvFindPrev"
+        webView.evaluateJavascript(
+            "(function(){try{if(typeof window.$fn==='function'){" +
+                "return window.$fn();}}catch(e){}return null;})()"
+        ) { raw ->
+            if (isFinishing || isDestroyed) {
+                return@evaluateJavascript
+            }
+            val parsed = parseSearchResultJson(raw)
+            if (parsed == null) {
+                webView.findNext(forward)
+            } else if (parsed.error == null) {
+                searchError.text = ""
+                searchError.visibility = View.GONE
+                searchCount.text = formatSearchResultCount(parsed.count, parsed.active)
+            }
+        }
     }
 
     private fun showKeyboard(view: View) {
@@ -1753,10 +2444,7 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------
 
     private fun showNavigationSheet(initialMode: DrawerMode = navMode) {
-        if (isFinishing || isDestroyed) {
-            return
-        }
-        if (navSheet?.isShowing == true) {
+        if (isFinishing || isDestroyed || navSheet?.isShowing == true) {
             return
         }
         showChrome()
@@ -1765,6 +2453,32 @@ class MainActivity : AppCompatActivity() {
         val view = LayoutInflater.from(context).inflate(R.layout.sheet_navigation, null)
         dialog.setContentView(view)
 
+        val outlineAdapter = bindNavigationLists(context, view, dialog)
+        navSheet = dialog
+        bindNavigationFilterAndButtons(view, dialog)
+
+        dialog.setOnDismissListener {
+            if (navSheet === dialog) {
+                navSheet = null
+                navTreeAdapter = null
+                navOutlineAdapter = null
+                navRecentAdapter = null
+            }
+        }
+
+        navMode = initialMode
+        setNavMode(initialMode)
+        dialog.show()
+        if (initialMode == DrawerMode.OUTLINE) {
+            syncOutlineScrollSpy(outlineAdapter)
+        }
+    }
+
+    private fun bindNavigationLists(
+        context: Context,
+        view: View,
+        dialog: BottomSheetDialog
+    ): OutlineAdapter {
         val treeList = view.findViewById<RecyclerView>(R.id.navTreeList)
         val outlineList = view.findViewById<RecyclerView>(R.id.navOutlineList)
         val recentList = view.findViewById<RecyclerView>(R.id.navRecentList)
@@ -1795,12 +2509,13 @@ class MainActivity : AppCompatActivity() {
         treeList.adapter = treeAdapter
         outlineList.adapter = outlineAdapter
         recentList.adapter = recentAdapter
-
-        navSheet = dialog
         navTreeAdapter = treeAdapter
         navOutlineAdapter = outlineAdapter
         navRecentAdapter = recentAdapter
+        return outlineAdapter
+    }
 
+    private fun bindNavigationFilterAndButtons(view: View, dialog: BottomSheetDialog) {
         // The filter is per-sheet; reopening starts unfiltered so the tree is
         // never mysteriously empty because of an old query.
         navFilterQuery = ""
@@ -1834,21 +2549,6 @@ class MainActivity : AppCompatActivity() {
             // cached listings otherwise survive expand / collapse.
             dirCache.clear()
             rebuildTreeAsync()
-        }
-        dialog.setOnDismissListener {
-            if (navSheet === dialog) {
-                navSheet = null
-                navTreeAdapter = null
-                navOutlineAdapter = null
-                navRecentAdapter = null
-            }
-        }
-
-        navMode = initialMode
-        setNavMode(initialMode)
-        dialog.show()
-        if (initialMode == DrawerMode.OUTLINE) {
-            syncOutlineScrollSpy(outlineAdapter)
         }
     }
 
@@ -2012,27 +2712,49 @@ class MainActivity : AppCompatActivity() {
         val view = LayoutInflater.from(context).inflate(R.layout.sheet_display_settings, null)
         dialog.setContentView(view)
 
+        bindDisplayZoomControls(view)
+        bindDisplayThemeControls(view, dialog)
+        bindDisplayPageWidthControls(view)
+        bindDisplayTabWidthControls(view)
+        bindDisplayToggleControls(view)
+
+        view.findViewById<View>(R.id.displayClearCache).setOnClickListener {
+            clearCaches()
+        }
+
+        displaySheet = dialog
+        dialog.setOnDismissListener {
+            if (displaySheet === dialog) {
+                displaySheet = null
+            }
+        }
+        dialog.show()
+    }
+
+    private fun bindDisplayZoomControls(view: View) {
         val slider = view.findViewById<Slider>(R.id.displayZoomSlider)
         val valueLabel = view.findViewById<TextView>(R.id.displayZoomValue)
-        val initialZoom = (textZoomPercent.coerceIn(80, 200) / 10 * 10)
+        val initialZoom = (ViewerSettingsStore.normalizeTextZoom(textZoomPercent) / 10 * 10)
         if (initialZoom != textZoomPercent) {
             setTextZoom(initialZoom)
         }
         valueLabel.text = "$initialZoom%"
         slider.value = initialZoom.toFloat()
         slider.addOnChangeListener { _, value, fromUser ->
-            val percent = value.toInt().coerceIn(80, 200)
+            val percent = ViewerSettingsStore.normalizeTextZoom(value.toInt())
             valueLabel.text = "$percent%"
             if (fromUser) {
                 setTextZoom(percent)
             }
         }
         view.findViewById<MaterialButton>(R.id.displayZoomReset).setOnClickListener {
-            setTextZoom(100)
-            slider.value = 100f
-            valueLabel.text = "100%"
+            setTextZoom(ViewerSettingsStore.DEFAULT_TEXT_ZOOM)
+            slider.value = ViewerSettingsStore.DEFAULT_TEXT_ZOOM.toFloat()
+            valueLabel.text = "${ViewerSettingsStore.DEFAULT_TEXT_ZOOM}%"
         }
+    }
 
+    private fun bindDisplayThemeControls(view: View, dialog: BottomSheetDialog) {
         val themeGroup = view.findViewById<RadioGroup>(R.id.displayThemeGroup)
         val checked = when (themeMode) {
             ThemeMode.SYSTEM -> R.id.displayThemeSystem
@@ -2056,42 +2778,101 @@ class MainActivity : AppCompatActivity() {
             // re-themed sheet.
             mainHandler.post { showDisplaySettingsSheet() }
         }
+    }
 
-        val wrapSwitch = view.findViewById<SwitchMaterial>(R.id.displayWordWrap)
-        wrapSwitch.isChecked = wordWrap
-        wrapSwitch.setOnCheckedChangeListener { _, checkedNow ->
-            setWordWrap(checkedNow)
+    private fun bindDisplayPageWidthControls(view: View) {
+        val pageWidthGroup = view.findViewById<MaterialButtonToggleGroup>(
+            R.id.displayPageWidthGroup
+        )
+        val checkedWidth = when (pageWidth) {
+            ViewerSettingsStore.PAGE_WIDTH_AUTO -> R.id.displayPageWidthAuto
+            ViewerSettingsStore.PAGE_WIDTH_READABLE -> R.id.displayPageWidthReadable
+            else -> R.id.displayPageWidthFixed
         }
-
-        val keepSwitch = view.findViewById<SwitchMaterial>(R.id.displayKeepScreenOn)
-        keepSwitch.isChecked = keepScreenOn
-        keepSwitch.setOnCheckedChangeListener { _, checkedNow ->
-            setKeepScreenOn(checkedNow)
+        pageWidthGroup.check(checkedWidth)
+        pageWidthGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) {
+                return@addOnButtonCheckedListener
+            }
+            val mode = when (checkedId) {
+                R.id.displayPageWidthAuto -> ViewerSettingsStore.PAGE_WIDTH_AUTO
+                R.id.displayPageWidthReadable -> ViewerSettingsStore.PAGE_WIDTH_READABLE
+                else -> ViewerSettingsStore.PAGE_WIDTH_FIXED
+            }
+            setPageWidth(mode)
         }
+    }
 
-        val chapterSwitch = view.findViewById<SwitchMaterial>(R.id.displayChapterBadge)
-        chapterSwitch.isChecked = chapterBadge
-        chapterSwitch.setOnCheckedChangeListener { _, checkedNow ->
-            setChapterBadge(checkedNow)
+    private fun bindDisplayTabWidthControls(view: View) {
+        val tabWidthGroup = view.findViewById<MaterialButtonToggleGroup>(
+            R.id.displayTabWidthGroup
+        )
+        val checkedTabWidth = when (tabWidth) {
+            2 -> R.id.displayTabWidth2
+            8 -> R.id.displayTabWidth8
+            else -> R.id.displayTabWidth4
         }
-
-        val hideSwitch = view.findViewById<SwitchMaterial>(R.id.displayHideBars)
-        hideSwitch.isChecked = hideBarsOnScroll
-        hideSwitch.setOnCheckedChangeListener { _, checkedNow ->
-            setHideBarsOnScroll(checkedNow)
+        tabWidthGroup.check(checkedTabWidth)
+        tabWidthGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) {
+                return@addOnButtonCheckedListener
+            }
+            val width = when (checkedId) {
+                R.id.displayTabWidth2 -> 2
+                R.id.displayTabWidth8 -> 8
+                else -> 4
+            }
+            setTabWidth(width)
         }
+    }
 
-        view.findViewById<View>(R.id.displayClearCache).setOnClickListener {
-            clearCaches()
+    private fun bindDisplayToggleControls(view: View) {
+        fun bindSwitch(id: Int, initial: Boolean, onChange: (Boolean) -> Unit) {
+            val switch = view.findViewById<SwitchMaterial>(id)
+            switch.isChecked = initial
+            switch.setOnCheckedChangeListener { _, checkedNow -> onChange(checkedNow) }
         }
+        bindSwitch(R.id.displayHardBreaks, hardBreaks, ::setHardBreaks)
+        bindSwitch(R.id.displayWordWrap, wordWrap, ::setWordWrap)
+        bindSwitch(R.id.displayKeepScreenOn, keepScreenOn, ::setKeepScreenOn)
+        bindSwitch(R.id.displayChapterBadge, chapterBadge, ::setChapterBadge)
+        bindSwitch(R.id.displayHideBars, hideBarsOnScroll, ::setHideBarsOnScroll)
+        bindSwitch(R.id.displayShowHiddenFiles, showHiddenFiles, ::setShowHiddenFiles)
+        bindSwitch(R.id.displayLoadRemoteImages, loadRemoteImages, ::setLoadRemoteImages)
+    }
 
-        displaySheet = dialog
-        dialog.setOnDismissListener {
-            if (displaySheet === dialog) {
-                displaySheet = null
+    /**
+     * Invalidate cached HTML and media token references for all open tabs (and
+     * any pending-close tab) and restart rendering of the active tab.
+     */
+    private fun invalidateRenderedTabs(
+        resetSourceBytes: Boolean,
+        clearLocalMedia: Boolean = false,
+        clearRemoteMedia: Boolean = false
+    ) {
+        cacheGeneration++
+        tabs.forEach { it.renderToken++ }
+        if (clearLocalMedia) {
+            localMediaStore.clear()
+        }
+        if (clearRemoteMedia) {
+            remoteMediaStore.clear()
+            remoteImageLoader.clearCache()
+        }
+        val resetTab: (DocTab) -> Unit = {
+            it.html = null
+            it.localMediaTokens = emptySet()
+            it.remoteMediaTokens = emptySet()
+            if (resetSourceBytes) {
+                it.sourceUtf8Bytes = null
             }
         }
-        dialog.show()
+        tabs.forEach(resetTab)
+        pendingClose?.tab?.let(resetTab)
+        syncPinnedLocalMedia()
+        displayedTabId = -1L
+        displayedHtml = null
+        displayedPlaceholder = false
     }
 
     /**
@@ -2102,17 +2883,56 @@ class MainActivity : AppCompatActivity() {
         webView.clearCache(true)
         webView.clearHistory()
         WebStorage.getInstance().deleteAllData()
+        crashGuard.clear()
         dirCache.clear()
-        tabs.forEach { it.html = null }
-        displayedTabId = -1L
-        displayedHtml = null
-        displayedPlaceholder = false
+        invalidateRenderedTabs(
+            resetSourceBytes = false,
+            clearLocalMedia = true,
+            clearRemoteMedia = true
+        )
         // The clear action also resets the user-visible recent history.
         recentEntries = emptyList()
         updateRecent()
         writeSessionAsync()
         tabs.getOrNull(activeIndex)?.let { renderTab(it) }
         Toast.makeText(this, getString(R.string.cache_cleared), Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * Persist the remote-image toggle and rebuild rendered Markdown pages so
+     * enabling/disabling it takes effect immediately. Cached HTML embeds the
+     * proxy URLs (or not), so every tab's cached page and remote tokens are
+     * invalidated and the active tab is re-rendered.
+     */
+    private fun setLoadRemoteImages(enabled: Boolean) {
+        if (loadRemoteImages == enabled) {
+            return
+        }
+        loadRemoteImages = enabled
+        ViewerSettingsStore.saveLoadRemoteImages(preferences, enabled)
+        if (!::webView.isInitialized) {
+            return
+        }
+        invalidateRenderedTabs(resetSourceBytes = true, clearRemoteMedia = true)
+        tabs.getOrNull(activeIndex)?.let { renderTab(it) }
+    }
+
+    /**
+     * Persist the code tab width (`2` / `4` / `8`) and re-render tabs so both
+     * standalone code files and Markdown fenced code blocks update immediately.
+     */
+    private fun setTabWidth(width: Int) {
+        val sanitized = ViewerSettingsStore.sanitizePresetTabWidth(width)
+        if (tabWidth == sanitized) {
+            return
+        }
+        tabWidth = sanitized
+        ViewerSettingsStore.saveTabWidth(preferences, sanitized)
+        if (!::webView.isInitialized) {
+            return
+        }
+        invalidateRenderedTabs(resetSourceBytes = true)
+        tabs.getOrNull(activeIndex)?.let { renderTab(it) }
     }
 
     private fun showTabsSheet() {
@@ -2144,7 +2964,7 @@ class MainActivity : AppCompatActivity() {
         tabsAdapter = adapter
         view.findViewById<MaterialButton>(R.id.tabsOpenFile).setOnClickListener {
             dialog.dismiss()
-            openDocumentLauncher.launch(arrayOf("*/*"))
+            openDocumentLauncher.launch(arrayOf("*/*", "image/*"))
         }
         view.findViewById<MaterialButton>(R.id.tabsCloseOthers).setOnClickListener {
             closeOtherTabs()
@@ -2171,7 +2991,7 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------
 
     private fun setTreeRoot(uri: Uri) {
-        persistRead(uri)
+        SafDocumentHelper.persistRead(contentResolver, uri)
         dirCache.clear()
         // Keep the raw `tree/…` URI (what SAF persists) separate from the
         // `DocumentFile` (whose `.uri` is a `tree/…/document/…` URI).
@@ -2179,7 +2999,11 @@ class MainActivity : AppCompatActivity() {
         treeRoot = DocumentFile.fromTreeUri(this, uri)
         treeGeneration++
         expandedTreeKeys.clear()
-        recordRecent(uri, displayName(uri) ?: getString(R.string.recent_folder), isFolder = true)
+        recordRecent(
+            uri,
+            SafDocumentHelper.displayName(contentResolver, uri) ?: getString(R.string.recent_folder),
+            isFolder = true
+        )
         navMode = DrawerMode.TREE
         if (navSheet?.isShowing == true) {
             setNavMode(DrawerMode.TREE)
@@ -2203,7 +3027,7 @@ class MainActivity : AppCompatActivity() {
      * shown without any other access check).
      */
     private fun verifyTreeAccess() {
-        val allowed = persistedReadUris()
+        val allowed = SafDocumentHelper.persistedReadUris(contentResolver)
         val keptRecent = recentEntries.filter { SessionStore.isGrantedUri(it.uri, allowed) }
         if (keptRecent.size != recentEntries.size) {
             recentEntries = keptRecent
@@ -2245,14 +3069,22 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.execute {
             val rows = ArrayList<TreeRow>()
             try {
-                collectTreeRows(root, 0, expanded, rows)
+                SafDocumentHelper.collectTreeRows(
+                    context = this,
+                    dir = root,
+                    depth = 0,
+                    expanded = expanded,
+                    showHiddenFiles = showHiddenFiles,
+                    dirCache = dirCache,
+                    out = rows
+                )
             } catch (_: Throwable) {
                 // A revoked SAF permission or an unreadable folder simply ends
                 // the tree at the last level that could be listed.
             }
             // Touching the root last keeps the directory the tree is rooted at
             // from being the LRU victim after walking >200 expanded folders.
-            cachedEntries(root)
+            SafDocumentHelper.cachedEntries(root, dirCache)
             runOnUiThread {
                 if (isFinishing || isDestroyed) {
                     return@runOnUiThread
@@ -2270,76 +3102,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun collectTreeRows(
-        dir: DocumentFile,
-        depth: Int,
-        expanded: Set<String>,
-        out: MutableList<TreeRow>
-    ) {
-        if (depth > TREE_MAX_DEPTH || out.size > TREE_MAX_ENTRIES) {
-            return
-        }
-        val entries = cachedEntries(dir) ?: return
-        for (entry in entries) {
-            if (out.size > TREE_MAX_ENTRIES) {
-                return
-            }
-            val key = entry.uri.toString()
-            val isExpanded = expanded.contains(key)
-            out.add(
-                TreeRow(
-                    uri = entry.uri,
-                    name = entry.name.ifEmpty { "(無名)" },
-                    depth = depth,
-                    isDirectory = entry.isDirectory,
-                    expanded = isExpanded,
-                    key = key
-                )
-            )
-            if (entry.isDirectory && isExpanded) {
-                // Child directories are represented by tree-scoped document
-                // URIs; `fromTreeUri` rebuilds a TreeDocumentFile so the next
-                // `listFiles()` can query its children over SAF.
-                val child = runCatching { DocumentFile.fromTreeUri(this, entry.uri) }
-                    .getOrNull() ?: continue
-                collectTreeRows(child, depth + 1, expanded, out)
-            }
-        }
-    }
-
-    /**
-     * Return one directory's child entries from [dirCache], listing it once
-     * with `listFiles()` on a miss. Metadata (`name` / `isDirectory`) is read
-     * once per child and stored, so sorting / expanding never repeats IPC.
-     */
-    private fun cachedEntries(dir: DocumentFile): List<CachedEntry>? {
-        val cacheKey = dir.uri.toString()
-        dirCache[cacheKey]?.let { return it }
-        val children = try {
-            dir.listFiles()
-        } catch (_: Throwable) {
-            // Revoked permission / unreadable folder: do not cache the failure.
-            return null
-        }
-        val entries = children
-            .map { child ->
-                CachedEntry(
-                    uri = child.uri,
-                    name = child.name ?: "",
-                    isDirectory = child.isDirectory
-                )
-            }
-            .sortedWith(
-                compareByDescending<CachedEntry> { it.isDirectory }
-                    .thenBy { it.name.lowercase(Locale.ROOT) }
-            )
-        dirCache[cacheKey] = entries
-        return entries
-    }
-
     private fun updateRecent() {
         val rows = recentEntries.map { entry ->
-            RecentEntry(name = entry.name, uri = Uri.parse(entry.uri), isFolder = entry.isFolder)
+            RecentEntry(
+                name = entry.name,
+                uri = Uri.parse(entry.uri),
+                isFolder = entry.isFolder,
+                parentDir = SessionStore.parentDirLabel(entry),
+                openedAtMs = entry.openedAtMs,
+                parentKey = SessionStore.parentDirKey(entry)
+            )
         }
         navRecentAdapter?.submit(rows)
         if (navMode == DrawerMode.RECENT) {
@@ -2347,9 +3119,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun recordRecent(uri: Uri, name: String, isFolder: Boolean = false) {
+    private fun recordRecent(
+        uri: Uri,
+        name: String,
+        isFolder: Boolean = false,
+        parentDir: String = ""
+    ) {
         if (uri.scheme?.lowercase(Locale.ROOT) != "content") {
             return
+        }
+        val resolvedParent = parentDir.trim().ifBlank {
+            SessionStore.deriveParentDirLabel(uri.toString())
         }
         recentEntries = SessionStore.addRecent(
             recentEntries,
@@ -2357,40 +3137,15 @@ class MainActivity : AppCompatActivity() {
                 uri = uri.toString(),
                 name = name,
                 isFolder = isFolder,
-                openedAtMs = System.currentTimeMillis()
+                openedAtMs = System.currentTimeMillis(),
+                parentDir = resolvedParent,
+                parentKey = SessionStore.deriveParentKey(uri.toString())
             )
         )
         if (navMode == DrawerMode.RECENT) {
             updateRecent()
         }
         scheduleSessionSave()
-    }
-
-    /** One-time import of the pre-session SharedPreferences history. */
-    private fun legacyRecent(): List<SavedRecent> {
-        val raw = preferences.getString("recent_json", null) ?: return emptyList()
-        val allowed = persistedReadUris()
-        val entries = runCatching {
-            val array = JSONArray(raw)
-            val rows = ArrayList<SavedRecent>(array.length())
-            for (index in 0 until array.length()) {
-                val item = array.optJSONObject(index) ?: continue
-                val uri = item.optString("uri")
-                if (uri.isEmpty() || !SessionStore.isGrantedUri(uri, allowed)) {
-                    continue
-                }
-                rows.add(
-                    SavedRecent(
-                        uri = uri,
-                        name = item.optString("name").ifEmpty { uri },
-                        isFolder = false,
-                        openedAtMs = 0L
-                    )
-                )
-            }
-            rows
-        }.getOrDefault(emptyList())
-        return SessionStore.normalizeRecent(entries)
     }
 
     // ------------------------------------------------------------------
@@ -2413,7 +3168,7 @@ class MainActivity : AppCompatActivity() {
         if (!file.isFile) {
             return false
         }
-        val allowed = persistedReadUris()
+        val allowed = SafDocumentHelper.persistedReadUris(contentResolver)
         // A file opened inside a SAF folder inherits the folder's persisted
         // tree grant, so exact-match-only filtering dropped it on restart.
         val state = SessionStore.load(file) {
@@ -2424,7 +3179,6 @@ class MainActivity : AppCompatActivity() {
         state.treeRootUri?.let { text ->
             val raw = runCatching { Uri.parse(text) }.getOrNull() ?: return@let
             // SAF persists the raw tree URI; restore the DocumentFile from it.
-            // (Legacy sessions stored a document URI, normalised here.)
             val uri = SessionStore.treeUriOf(raw) ?: return@let
             val doc = runCatching { DocumentFile.fromTreeUri(this, uri) }.getOrNull()
             if (doc != null && runCatching { doc.exists() }.getOrDefault(false)) {
@@ -2480,7 +3234,7 @@ class MainActivity : AppCompatActivity() {
         }
         ioExecutor.execute {
             val missing = snapshot.mapNotNull { (_, uriText) ->
-                uriText?.takeIf { !uriExists(it) }
+                uriText?.takeIf { !SafDocumentHelper.uriExists(this, it) }
             }.toHashSet()
             if (missing.isEmpty()) {
                 return@execute
@@ -2492,6 +3246,7 @@ class MainActivity : AppCompatActivity() {
                 val active = tabs.getOrNull(activeIndex)
                 val activeMissing = active?.uri?.toString()?.let { it in missing } == true
                 tabs.removeAll { it.uri?.toString()?.let { uri -> uri in missing } == true }
+                syncPinnedLocalMedia()
                 when {
                     tabs.isEmpty() -> {
                         activeIndex = -1
@@ -2602,23 +3357,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun persistedReadUris(): Set<String> =
-        contentResolver.persistedUriPermissions
-            .asSequence()
-            .filter { it.isReadPermission }
-            .mapTo(HashSet()) { it.uri.toString() }
-
     private fun hasPersistedRead(uri: Uri): Boolean =
-        SessionStore.isGrantedUri(uri.toString(), persistedReadUris())
+        SafDocumentHelper.hasPersistedRead(contentResolver, uri)
 
-    private fun uriExists(uriText: String): Boolean {
-        val uri = runCatching { Uri.parse(uriText) }.getOrNull() ?: return false
-        return runCatching {
-            DocumentFile.fromSingleUri(this, uri)?.exists() == true
-        }.getOrDefault(false)
-    }
+    private fun isMarkdownName(name: String): Boolean =
+        SafDocumentHelper.isMarkdownName(name)
 
-    // ------------------------------------------------------------------
     // Intents / files
     // ------------------------------------------------------------------
 
@@ -2633,78 +3377,9 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "content:// のファイルのみ開けます", Toast.LENGTH_LONG).show()
                 return
             }
-            persistRead(uri)
+            SafDocumentHelper.persistRead(contentResolver, uri)
             openUri(uri)
         }
-    }
-
-    private fun persistRead(uri: Uri) {
-        try {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        } catch (_: SecurityException) {
-            // ACTION_VIEW grants are usually not persistable; reading still
-            // works for the lifetime of this task.
-        }
-    }
-
-    private fun displayName(uri: Uri): String? {
-        try {
-            contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (column >= 0) {
-                        val name = cursor.getString(column)
-                        if (!name.isNullOrEmpty()) {
-                            return name
-                        }
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-            // Fall through to the path segment below.
-        }
-        return uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
-    }
-
-    private fun isMarkdownName(name: String): Boolean {
-        // Rust `is_markdown_filename` requires a non-empty stem, so ".md" is
-        // not Markdown (Kotlin's old substringAfterLast('.') returned "md").
-        val dot = name.lastIndexOf('.')
-        if (dot <= 0) {
-            return false
-        }
-        val extension = name.substring(dot + 1).lowercase(Locale.ROOT)
-        return extension in setOf("md", "markdown", "mdown", "mkd", "mkdn", "mdx", "mdtxt", "mdtext")
-    }
-
-    private fun isProbablyBinary(bytes: ByteArray): Boolean {
-        val length = minOf(bytes.size, 8192)
-        if (length == 0) {
-            return false
-        }
-        var suspicious = 0
-        for (index in 0 until length) {
-            val byte = bytes[index].toInt() and 0xff
-            if (byte == 0) {
-                return true
-            }
-            val control = byte < 0x20 &&
-                byte != 0x09 && byte != 0x0a && byte != 0x0d &&
-                byte != 0x0c && byte != 0x08 && byte != 0x1b
-            if (control || byte == 0x7f) {
-                suspicious++
-            }
-        }
-        return suspicious * 100 >= length * 15
     }
 
     // ------------------------------------------------------------------
@@ -2781,9 +3456,18 @@ class MainActivity : AppCompatActivity() {
      * Rust-rendered Markdown pages do.
      */
     private fun pageStyleVars(): String =
-        ":root{--bg:#ffffff;--fg:#1f2328;--muted:#59636e;--code-bg:#f6f8fa}" +
-            "html[data-theme=\"dark\"]{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--code-bg:#151b23}" +
-            "html[data-theme=\"amoled\"]{--bg:#000000;--fg:#e6edf3;--muted:#8b949e;--code-bg:#0a0d12}"
+        ":root{--bg:#f6f7f9;--fg:#24292f;--muted:#57606a;--code-bg:#eceff3;" +
+            "--surface-alt:#eceff3;--border:#c8d0da;--link:#0969da;" +
+            "--inline-code-bg:rgba(140,149,159,0.22);--checker-a:rgba(127,127,127,0.14);" +
+            "--checker-b:rgba(127,127,127,0.04)}" +
+            "html[data-theme=\"dark\"]{--bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;" +
+            "--code-bg:#151b23;--surface-alt:#161b22;--border:#3d444d;--link:#4493f8;" +
+            "--inline-code-bg:rgba(101,108,118,0.35);--checker-a:rgba(255,255,255,0.10);" +
+            "--checker-b:rgba(255,255,255,0.03)}" +
+            "html[data-theme=\"amoled\"]{--bg:#000000;--fg:#e6edf3;--muted:#8b949e;" +
+            "--code-bg:#0a0d12;--surface-alt:#0a0d12;--border:#21262d;--link:#58a6ff;" +
+            "--inline-code-bg:rgba(110,118,129,0.3);--checker-a:rgba(255,255,255,0.10);" +
+            "--checker-b:rgba(255,255,255,0.03)}"
 
     private fun escapeHtml(text: String): String {
         val builder = StringBuilder(text.length + 16)
@@ -2816,8 +3500,10 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Only the local `appassets.androidplatform.net` origin is served (from the
-     * APK's asset directory). Every other request gets an empty 403, and the
-     * app has no INTERNET permission at all.
+     * APK's asset directory, `/local-media/` and the `/remote-media/` proxy).
+     * Every direct external request from the WebView gets an empty 403; the
+     * fetcher never runs on WebView's behalf except for tokenized
+     * `/remote-media/<token>` URLs registered by the host.
      */
     private inner class QmdvWebViewClient : WebViewClientCompat() {
 
@@ -2875,6 +3561,8 @@ class MainActivity : AppCompatActivity() {
             // freshly loaded page starts with its baked-in defaults.
             applyThemeToPage()
             applyWordWrap()
+            applyPageWidth()
+            applyHardBreaks()
             applyChapterBadge()
             if (pageIsPlaceholder) {
                 // The real render is still running; the placeholder has no
@@ -2894,10 +3582,12 @@ class MainActivity : AppCompatActivity() {
             pendingScroll = 0
             if (pendingSearch.isNotEmpty()) {
                 suppressChromeAutoHide()
-                view.findAllAsync(pendingSearch)
+                runSearch(pendingSearch)
             } else {
                 view.clearMatches()
                 searchCount.text = ""
+                searchError.text = ""
+                searchError.visibility = View.GONE
             }
         }
 
@@ -2917,6 +3607,9 @@ class MainActivity : AppCompatActivity() {
             }
             rendererGone = true
             if (!isFinishing && !isDestroyed) {
+                // Record the offending tab so the recreated Activity shows a
+                // safe error page instead of auto-loading it into a crash loop.
+                crashGuard.mark(tabs.getOrNull(activeIndex)?.let { crashGuardKey(it) })
                 saveActiveScroll()
                 mainHandler.post {
                     if (!isFinishing && !isDestroyed) {
@@ -2938,28 +3631,125 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleNavigation(uri: Uri): Boolean {
-        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return true
-        // The only in-WebView navigation allowed is a same-document anchor on
-        // the rendered page (`#slug`); everything else leaves the WebView. The
-        // load token lives in the query string, so a same-document anchor may
-        // legitimately carry it too.
-        val sameDocumentAnchor = scheme == "https" &&
-            ASSET_HOST.equals(uri.host, ignoreCase = true) &&
-            uri.path == "/assets/" &&
-            !uri.fragment.isNullOrEmpty()
-        if (sameDocumentAnchor) {
-            return false
-        }
-        if (scheme == "http" || scheme == "https" || scheme == "mailto") {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, uri))
-            } catch (_: ActivityNotFoundException) {
-                Toast.makeText(this, "リンクを開けるアプリが見つかりません", Toast.LENGTH_SHORT).show()
-            }
+        if (uri.scheme.isNullOrEmpty()) {
             return true
         }
-        // javascript:, file:, content:, data:, intent:, blob:, ... are refused.
+        if (ExternalLinkPolicy.isSameDocumentAnchor(uri, ASSET_HOST)) {
+            return false
+        }
+        if (!ExternalLinkPolicy.isAllowedExternalScheme(uri.toString())) {
+            return true
+        }
+        ExternalLinkPolicy.launchExternalUri(this, uri) { messageResId ->
+            showInfoSnackbar(getString(messageResId))
+        }
         return true
+    }
+
+    private fun showInfoSnackbar(message: String) {
+        if (isFinishing || isDestroyed || !::rootLayout.isInitialized) {
+            return
+        }
+        Snackbar.make(rootLayout, message, Snackbar.LENGTH_SHORT).show()
+    }
+
+    private fun revertTaskInWebView(byteOffset: Int, checked: Boolean) {
+        if (!::webView.isInitialized || isFinishing || isDestroyed) {
+            return
+        }
+        webView.evaluateJavascript(
+            "(function(){try{if(window.qmdvRevertTask){" +
+                "window.qmdvRevertTask($byteOffset,$checked);}}catch(e){}})()",
+            null
+        )
+    }
+
+    private fun handleTaskToggleOutcome(
+        tabId: Long,
+        byteOffset: Int,
+        checked: Boolean,
+        outcome: TaskAndSourceHelper.TaskToggleOutcome
+    ) {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+        when (outcome) {
+            is TaskAndSourceHelper.TaskToggleOutcome.Success -> {
+                val liveTab = tabs.firstOrNull { it.id == tabId } ?: return
+                liveTab.sourceUtf8Bytes = outcome.updatedSourceUtf8
+                // Drop cached HTML so switching away and back reflects
+                // the persisted file state rather than the initial render.
+                liveTab.html = null
+                if (tabs.getOrNull(activeIndex)?.id == tabId) {
+                    activeSourceUtf8 = outcome.updatedSourceUtf8
+                }
+            }
+            TaskAndSourceHelper.TaskToggleOutcome.Conflict,
+            TaskAndSourceHelper.TaskToggleOutcome.Failed -> {
+                tabs.firstOrNull { it.id == tabId }?.html = null
+                if (tabs.getOrNull(activeIndex)?.id != tabId) {
+                    return
+                }
+                revertTaskInWebView(byteOffset, !checked)
+                if (outcome === TaskAndSourceHelper.TaskToggleOutcome.Conflict &&
+                    ::rootLayout.isInitialized
+                ) {
+                    Snackbar.make(
+                        rootLayout,
+                        R.string.task_write_conflict,
+                        Snackbar.LENGTH_LONG
+                    ).setAction(R.string.reload_action) {
+                        reloadActive()
+                    }.show()
+                } else {
+                    showInfoSnackbar(getString(R.string.task_write_failed))
+                }
+            }
+        }
+    }
+
+    /**
+     * JavaScript bridge exposed as `window.QmdvAndroid` for:
+     * 1. Editing GFM task-list checkboxes back into SAF `content://` documents.
+     * 2. Extracting the verbatim original Markdown slice when copying text.
+     */
+    private inner class QmdvAndroidBridge {
+        @android.webkit.JavascriptInterface
+        fun toggleTask(byteOffset: Int, checked: Boolean) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                val tab = tabs.getOrNull(activeIndex)
+                val uri = tab?.uri
+                if (tab == null ||
+                    !tab.isMarkdownDoc ||
+                    uri == null ||
+                    !uri.scheme.equals("content", ignoreCase = true) ||
+                    byteOffset < 0
+                ) {
+                    revertTaskInWebView(byteOffset, !checked)
+                    showInfoSnackbar(getString(R.string.task_write_unsupported))
+                    return@runOnUiThread
+                }
+                val tabId = tab.id
+                ioExecutor.execute {
+                    val outcome = TaskAndSourceHelper.toggleTaskInSafUri(
+                        contentResolver = contentResolver,
+                        uri = uri,
+                        byteOffset = byteOffset,
+                        checked = checked
+                    )
+                    runOnUiThread {
+                        handleTaskToggleOutcome(tabId, byteOffset, checked, outcome)
+                    }
+                }
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun extractSourceSlice(startByte: Int, endByte: Int): String? =
+            TaskAndSourceHelper.extractSourceSliceFromBytes(activeSourceUtf8, startByte, endByte)
     }
 
     /**
@@ -2986,14 +3776,53 @@ class MainActivity : AppCompatActivity() {
         private const val WELCOME_ASSET = "welcome.md"
         /** Query key carrying the per-load token in `loadDataWithBaseURL`. */
         private const val LOAD_TOKEN_PARAM = "qmdv-load"
-        private const val MAX_FILE_BYTES = 4 * 1024 * 1024
         private const val PLAIN_PAGE_MAX_CHARS = 200_000
         private const val MAX_CACHED_TAB_HTML = 3
         /** Total resident HTML chars across all cached tabs (~8 MiB UTF-16). */
         private const val MAX_CACHED_TAB_HTML_CHARS = 8_000_000L
-        private const val DIR_CACHE_MAX_ENTRIES = 200
-        private const val TREE_MAX_DEPTH = 24
-        private const val TREE_MAX_ENTRIES = 4000
+
+        internal fun sanitizePresetTabWidth(width: Int): Int =
+            ViewerSettingsStore.sanitizePresetTabWidth(width)
+
+        internal fun isAllowedExternalScheme(uriString: String): Boolean =
+            ExternalLinkPolicy.isAllowedExternalScheme(uriString)
+
+        internal fun decodeUtf8StripBom(bytes: ByteArray): String =
+            TaskAndSourceHelper.decodeUtf8StripBom(bytes)
+
+        internal fun extractSourceSliceFromBytes(
+            source: ByteArray?,
+            startByte: Int,
+            endByte: Int
+        ): String? = TaskAndSourceHelper.extractSourceSliceFromBytes(source, startByte, endByte)
+
+        internal data class SearchEvalResult(
+            val count: Int,
+            val active: Int,
+            val error: String?
+        )
+
+        internal fun parseSearchResultJson(raw: String?): SearchEvalResult? {
+            if (raw.isNullOrBlank() || raw == "null") {
+                return null
+            }
+            return try {
+                val obj = JSONObject(raw)
+                val error = if (obj.isNull("error")) null else obj.optString("error").takeIf { it.isNotEmpty() }
+                SearchEvalResult(
+                    count = obj.optInt("count", 0).coerceAtLeast(0),
+                    active = obj.optInt("active", -1),
+                    error = error
+                )
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        internal fun formatSearchResultCount(count: Int, active: Int): String = when {
+            count <= 0 -> "0件"
+            else -> "${(active + 1).coerceIn(1, count)}/$count"
+        }
         private const val SESSION_SAVE_DEBOUNCE_MS = 300L
         private const val SESSION_SHUTDOWN_TIMEOUT_MS = 500L
         private const val CHROME_ANIM_MS = 180L

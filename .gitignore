@@ -1,11 +1,11 @@
 /target
 **/*.rs.bk
-TEMP.md
 # Local test/build logs
 *.log
 
 # Android build outputs and generated native libraries (never committed).
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties

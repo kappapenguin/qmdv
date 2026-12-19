@@ -13,9 +13,9 @@ pub mod ast;
 pub mod layout;
 pub mod parser;
 
-pub use ast::{big_op_text, AccentKind, Expr, MathStyle, Symbol};
+pub use ast::{AccentKind, Expr, MathStyle, Symbol, big_op_text};
 pub use layout::{
-    layout, layout_inline, layout_with_style, ApproxMeasurer, Item, LayoutStyle, MathBox,
-    TextMeasurer, TextMetrics,
+    ApproxMeasurer, Item, LayoutStyle, MathBox, TextMeasurer, TextMetrics, layout, layout_inline,
+    layout_with_style,
 };
-pub use parser::{parse, MathError};
+pub use parser::{MathError, parse};

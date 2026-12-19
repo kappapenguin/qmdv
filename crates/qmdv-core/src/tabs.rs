@@ -25,6 +25,9 @@ pub enum TabKind {
     Markdown,
     /// Read-only source-code / plain-text view with a line-number gutter.
     Code,
+    /// Standalone image viewer (PNG / JPEG / WebP / GIF / SVG). The raw file
+    /// bytes are never read or UTF-8 decoded by the tab model.
+    Image,
     /// The file could not be read, or is binary (contains NUL bytes).
     Error,
 }
@@ -49,7 +52,8 @@ pub struct Tab {
     /// `Arc` so background highlight jobs can borrow the text without copying
     /// the whole file; the tab and the job both only keep a reference.
     pub code: Option<Arc<LineSource>>,
-    /// Code view soft-wrap toggle (Alt+Z). Always `true` for new tabs.
+    /// Code view soft-wrap toggle (Alt+Z). New tabs inherit
+    /// `Settings::wrap_lines` (default `false`, horizontal scroll).
     pub wrap: bool,
     /// Vertical scroll offset in logical pixels.
     pub scroll_y: f32,
@@ -85,6 +89,11 @@ impl Tab {
         self.kind == TabKind::Code
     }
 
+    /// Whether this tab displays a standalone image.
+    pub fn is_image(&self) -> bool {
+        self.kind == TabKind::Image
+    }
+
     /// Whether rendering this tab can benefit from the syntax highlighter.
     ///
     /// Code tabs always do (subject to the caller's size limit); full Markdown
@@ -95,7 +104,7 @@ impl Tab {
         match self.kind {
             TabKind::Code => self.code.is_some(),
             TabKind::Markdown => self.chunked.is_none() && self.document.has_code,
-            TabKind::Error => false,
+            TabKind::Image | TabKind::Error => false,
         }
     }
 
@@ -113,6 +122,11 @@ impl Tab {
 /// generic token colouring instead of being rejected. Only binary content
 /// (NUL bytes) produces an error tab.
 pub fn classify(path: Option<&Path>, text: &str) -> TabKind {
+    if let Some(path) = path {
+        if crate::tree::is_image_extension(path) {
+            return TabKind::Image;
+        }
+    }
     if text.as_bytes().contains(&0) {
         return TabKind::Error;
     }
@@ -128,15 +142,18 @@ pub fn classify(path: Option<&Path>, text: &str) -> TabKind {
     TabKind::Code
 }
 
-/// Whether a path would be displayed by qmdv (Markdown or the code viewer).
+/// Whether a path would be displayed by qmdv (Markdown, the code viewer or
+/// the standalone image viewer).
 ///
 /// This is a path-only check used by the sidebar to hide binary files without
-/// reading them. Known binary extensions are rejected up front; every other
-/// path is displayable because the code viewer accepts arbitrary text.
-/// Directories are not covered here; callers decide how to display them.
+/// reading them. Supported image extensions open in the image viewer, known
+/// binary extensions are rejected up front, and every other path is
+/// displayable because the code viewer accepts arbitrary text. Directories
+/// are not covered here; callers decide how to display them.
 pub fn is_viewable_path(path: &Path) -> bool {
-    !crate::tree::is_binary_extension(path)
-        && matches!(classify(Some(path), ""), TabKind::Markdown | TabKind::Code)
+    crate::tree::is_image_extension(path)
+        || (!crate::tree::is_binary_extension(path)
+            && matches!(classify(Some(path), ""), TabKind::Markdown | TabKind::Code))
 }
 
 /// Result of [`TabSet::close`].
@@ -166,11 +183,24 @@ pub struct TabSet {
     tabs: Vec<Tab>,
     active: Option<TabId>,
     next_id: TabId,
+    /// Soft-wrap default for code tabs opened from now on
+    /// (`Settings::wrap_lines`; `false` = horizontal scroll).
+    wrap_default: bool,
 }
 
 impl TabSet {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the soft-wrap value inherited by newly opened tabs.
+    pub fn set_wrap_default(&mut self, wrap: bool) {
+        self.wrap_default = wrap;
+    }
+
+    /// Soft-wrap value inherited by newly opened tabs.
+    pub fn wrap_default(&self) -> bool {
+        self.wrap_default
     }
 
     pub fn len(&self) -> usize {
@@ -245,7 +275,7 @@ impl TabSet {
             document,
             chunked,
             code,
-            wrap: true,
+            wrap: self.wrap_default,
             scroll_y: 0.0,
             updated: false,
             error: None,
@@ -271,7 +301,7 @@ impl TabSet {
             document: Document::parse(&body),
             chunked: None,
             code: None,
-            wrap: true,
+            wrap: self.wrap_default,
             scroll_y: 0.0,
             updated: false,
             error: Some(message),
@@ -294,7 +324,7 @@ impl TabSet {
             document: Document::default(),
             chunked: None,
             code: None,
-            wrap: true,
+            wrap: self.wrap_default,
             scroll_y: 0.0,
             updated: false,
             error: None,
@@ -306,9 +336,41 @@ impl TabSet {
         id
     }
 
+    /// Open a standalone image tab. Only the path is stored; no bytes are
+    /// read or decoded here (the image viewer probes/decodes asynchronously
+    /// into the shared 10 MB LRU cache).
+    pub fn open_image(&mut self, path: &Path) -> TabId {
+        let id = self.alloc_id();
+        let path = path.to_path_buf();
+        let title = title_for(Some(&path));
+        let hash = content_hash(&path.to_string_lossy());
+        let tab = Tab {
+            id,
+            path: Some(path),
+            title,
+            kind: TabKind::Image,
+            document: Document::default(),
+            chunked: None,
+            code: None,
+            wrap: self.wrap_default,
+            scroll_y: 0.0,
+            updated: false,
+            error: None,
+            content_hash: hash,
+            placeholder: false,
+            loading: false,
+        };
+        self.push_active(tab);
+        id
+    }
+
     /// Read `path` from disk and open it. On I/O failure an error tab is
-    /// opened instead of failing the whole window.
+    /// opened instead of failing the whole window. Image extensions are
+    /// detected first so their raw bytes are never read as text.
     pub fn open_path(&mut self, path: &Path) -> TabId {
+        if crate::tree::is_image_extension(path) {
+            return self.open_image(path);
+        }
         match std::fs::read(path) {
             Ok(bytes) => {
                 let text = crate::lines::decode_utf8(bytes);
@@ -342,7 +404,7 @@ impl TabSet {
             document,
             chunked,
             code,
-            wrap: true,
+            wrap: self.wrap_default,
             scroll_y: 0.0,
             updated: false,
             error: None,
@@ -371,7 +433,7 @@ impl TabSet {
             document: Document::parse(LOADING_PLACEHOLDER),
             chunked: None,
             code: None,
-            wrap: true,
+            wrap: self.wrap_default,
             scroll_y: 0.0,
             updated: false,
             error: None,
@@ -628,8 +690,8 @@ fn content_for(
             Some(Arc::new(LineSource::from_text(text))),
             None,
         ),
-        // Error tabs show their generated Markdown body, never code.
-        TabKind::Error => (Document::default(), None, None),
+        // Error and image tabs keep no parsed content.
+        TabKind::Error | TabKind::Image => (Document::default(), None, None),
     }
 }
 
@@ -655,7 +717,7 @@ fn content_for_owned(
             Some(Arc::new(LineSource::from_owned_string(text))),
             None,
         ),
-        TabKind::Error => (Document::default(), None, None),
+        TabKind::Error | TabKind::Image => (Document::default(), None, None),
     }
 }
 
@@ -888,6 +950,34 @@ mod tests {
             classify(Some(Path::new("project/Makefile")), "all:\n"),
             TabKind::Code
         );
+        // Supported standalone images classify as image tabs regardless of
+        // whether they were handed binary text.
+        for path in [
+            "photo.png",
+            "PIC.JPG",
+            "anim.gif",
+            "pic.webp",
+            "logo.svg",
+            "scan.bmp",
+            "icon.ico",
+            "pointer.cur",
+            "scan.tiff",
+            "photo.avif",
+            "photo.heic",
+            "photo.heif",
+            "tex.tga",
+            "fast.qoi",
+            "bitmap.pnm",
+            "wide.exr",
+            "sky.hdr",
+            "tex.dds",
+        ] {
+            assert_eq!(
+                classify(Some(Path::new(path)), ""),
+                TabKind::Image,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -901,7 +991,50 @@ mod tests {
         let code = tab.code.as_ref().expect("code source");
         assert_eq!(code.text(), "fn main() {}\n");
         assert_eq!(code.line(0), Some("fn main() {}"));
-        assert!(tab.wrap, "code wrapping is on by default");
+        assert!(
+            !tab.wrap,
+            "new code tabs inherit wrap_lines (default false: horizontal scroll)"
+        );
+
+        let mut wrapped = TabSet::new();
+        wrapped.set_wrap_default(true);
+        assert!(wrapped.wrap_default());
+        let id = wrapped.open_text(Some(PathBuf::from("src/lib.rs")), "fn main() {}\n");
+        assert!(wrapped.tab(id).unwrap().wrap, "settings.wrap_lines = true");
+    }
+
+    #[test]
+    fn open_image_stores_only_the_path_and_never_reads_bytes() {
+        let temp = std::env::temp_dir().join(format!(
+            "qmdv-tabs-image-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // Raw bytes that are not valid UTF-8 and contain NULs: reading them
+        // as text would have produced an error tab.
+        std::fs::write(&temp, b"\x89PNG\r\n\x1a\n\0\0\0\xff\xfe").expect("write png fixture");
+
+        let mut set = TabSet::new();
+        let id = set.open_path(&temp);
+        let tab = set.tab(id).unwrap();
+        assert_eq!(tab.kind, TabKind::Image);
+        assert!(tab.is_image());
+        assert!(tab.error.is_none());
+        assert!(tab.code.is_none());
+        assert!(tab.chunked.is_none());
+        assert!(tab.document.blocks.is_empty());
+        assert_eq!(tab.title, temp.file_name().unwrap().to_string_lossy());
+        assert_eq!(tab.path.as_deref(), Some(temp.as_path()));
+        assert!(!tab.wants_highlighting());
+
+        let direct = set.open_image(Path::new("art/logo.SVG"));
+        let tab = set.tab(direct).unwrap();
+        assert_eq!(tab.kind, TabKind::Image);
+        assert_eq!(tab.title, "logo.SVG");
+        let _ = std::fs::remove_file(&temp);
     }
 
     #[test]
@@ -933,10 +1066,10 @@ mod tests {
         let mut set = TabSet::new();
         let a = set.open_text(Some(PathBuf::from("a.rs")), "fn a() {}\n");
         let b = set.open_text(Some(PathBuf::from("b.rs")), "fn b() {}\n");
-        assert!(set.tab(a).unwrap().wrap);
-        set.tab_mut(a).unwrap().wrap = false;
         assert!(!set.tab(a).unwrap().wrap);
-        assert!(set.tab(b).unwrap().wrap);
+        set.tab_mut(a).unwrap().wrap = true;
+        assert!(set.tab(a).unwrap().wrap);
+        assert!(!set.tab(b).unwrap().wrap);
     }
 
     #[test]
@@ -953,10 +1086,41 @@ mod tests {
         assert!(is_viewable_path(Path::new("LICENSE")));
         assert!(is_viewable_path(Path::new("no-extension")));
         // Known binary extensions stay hidden from the tree.
-        assert!(!is_viewable_path(Path::new("photo.png")));
+        assert!(!is_viewable_path(Path::new("photo.psd")));
         assert!(!is_viewable_path(Path::new("archive.zip")));
         assert!(!is_viewable_path(Path::new("bin/tool.EXE")));
         assert!(!is_viewable_path(Path::new("lib/libqmdv.so")));
+        // Supported standalone images are viewable (including the expanded
+        // Pure-Rust and WebView fallback formats).
+        for path in [
+            "photo.png",
+            "PIC.JPG",
+            "pic.jpeg",
+            "pic.jfif",
+            "pic.webp",
+            "anim.gif",
+            "anim.apng",
+            "logo.svg",
+            "photo.bmp",
+            "icon.ico",
+            "pointer.cur",
+            "scan.tif",
+            "scan.tiff",
+            "photo.avif",
+            "photo.heic",
+            "photo.heif",
+            "tex.tga",
+            "fast.qoi",
+            "bitmap.pnm",
+            "bitmap.ppm",
+            "bitmap.pgm",
+            "bitmap.pbm",
+            "sky.hdr",
+            "wide.exr",
+            "tex.dds",
+        ] {
+            assert!(is_viewable_path(Path::new(path)), "{path}");
+        }
     }
 
     // --- Phase 6b: context-menu bulk close -----------------------------

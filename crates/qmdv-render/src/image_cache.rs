@@ -63,6 +63,12 @@ pub enum MediaKey {
     Mermaid(MermaidKey),
 }
 
+impl From<&ImageKey> for ImageKey {
+    fn from(key: &ImageKey) -> Self {
+        key.clone()
+    }
+}
+
 impl From<ImageKey> for MediaKey {
     fn from(key: ImageKey) -> Self {
         MediaKey::Image(key)
@@ -79,12 +85,27 @@ impl MediaKey {
     }
 }
 
+/// One decoded frame of an animated image (straight, non-premultiplied RGBA).
+#[derive(Debug, Clone)]
+pub struct AnimationFrame {
+    pub pixels: Vec<u8>,
+    /// Display duration in milliseconds (always `>= 1` for animated entries).
+    pub delay_ms: u32,
+}
+
 /// A decoded, ready-to-blit RGBA image (straight, non-premultiplied alpha).
+///
+/// Animated GIF / WebP / APNG entries store frame 0 in `pixels` / `delay_ms`
+/// and subsequent frames in `extra_frames`, so static callers pay zero
+/// overhead while [`DecodedImage::byte_len`] accounts for every frame.
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    delay_ms: u32,
+    extra_frames: Vec<AnimationFrame>,
+    total_duration_ms: u64,
 }
 
 impl DecodedImage {
@@ -98,6 +119,44 @@ impl DecodedImage {
             width,
             height,
             pixels,
+            delay_ms: 0,
+            extra_frames: Vec::new(),
+            total_duration_ms: 0,
+        })
+    }
+
+    /// Build a decoded animated (or single-frame static) image from frames.
+    ///
+    /// Returns `None` if `frames` is empty, dimensions are zero/overflow, or
+    /// any frame buffer does not match `width * height * 4`. When only one
+    /// frame is given, a static image is returned.
+    pub fn new_animated(width: u32, height: u32, mut frames: Vec<AnimationFrame>) -> Option<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if width == 0 || height == 0 || frames.is_empty() {
+            return None;
+        }
+        if frames.iter().any(|frame| frame.pixels.len() != expected) {
+            return None;
+        }
+        let first = frames.remove(0);
+        if frames.is_empty() {
+            return Self::new(width, height, first.pixels);
+        }
+        let first_delay = first.delay_ms.max(1);
+        let mut total = u64::from(first_delay);
+        for frame in &mut frames {
+            frame.delay_ms = frame.delay_ms.max(1);
+            total = total.saturating_add(u64::from(frame.delay_ms));
+        }
+        Some(Self {
+            width,
+            height,
+            pixels: first.pixels,
+            delay_ms: first_delay,
+            extra_frames: frames,
+            total_duration_ms: total,
         })
     }
 
@@ -113,9 +172,96 @@ impl DecodedImage {
         &self.pixels
     }
 
-    /// Retained heap bytes (used for cache accounting).
+    /// Whether this entry has 2 or more animation frames.
+    pub fn is_animated(&self) -> bool {
+        !self.extra_frames.is_empty() && self.total_duration_ms > 0
+    }
+
+    /// Total number of frames (`1` for static images).
+    pub fn frame_count(&self) -> usize {
+        1 + self.extra_frames.len()
+    }
+
+    /// Total loop duration in milliseconds (`0` for static images).
+    pub fn total_duration_ms(&self) -> u64 {
+        self.total_duration_ms
+    }
+
+    /// Duration in milliseconds of frame `index`.
+    pub fn frame_delay_ms(&self, index: usize) -> Option<u32> {
+        if index == 0 {
+            Some(self.delay_ms)
+        } else {
+            self.extra_frames.get(index - 1).map(|f| f.delay_ms)
+        }
+    }
+
+    /// RGBA bytes of frame `index`.
+    pub fn frame_pixels(&self, index: usize) -> Option<&[u8]> {
+        if index == 0 {
+            Some(&self.pixels)
+        } else {
+            self.extra_frames
+                .get(index - 1)
+                .map(|f| f.pixels.as_slice())
+        }
+    }
+
+    /// Active frame index at `elapsed_ms` (wrapping by loop duration).
+    pub fn frame_index_at(&self, elapsed_ms: u64) -> usize {
+        if !self.is_animated() {
+            return 0;
+        }
+        let mut t = elapsed_ms % self.total_duration_ms;
+        if t < u64::from(self.delay_ms) {
+            return 0;
+        }
+        t -= u64::from(self.delay_ms);
+        for (i, frame) in self.extra_frames.iter().enumerate() {
+            let d = u64::from(frame.delay_ms);
+            if t < d {
+                return i + 1;
+            }
+            t -= d;
+        }
+        self.extra_frames.len()
+    }
+
+    /// RGBA bytes of the frame visible at `elapsed_ms`.
+    pub fn pixels_at(&self, elapsed_ms: u64) -> &[u8] {
+        let index = self.frame_index_at(elapsed_ms);
+        self.frame_pixels(index).unwrap_or(&self.pixels)
+    }
+
+    /// Milliseconds remaining until the next animation frame transition.
+    /// Returns `None` for static images.
+    pub fn next_frame_delay_ms(&self, elapsed_ms: u64) -> Option<u64> {
+        if !self.is_animated() {
+            return None;
+        }
+        let mut t = elapsed_ms % self.total_duration_ms;
+        if t < u64::from(self.delay_ms) {
+            return Some((u64::from(self.delay_ms) - t).max(1));
+        }
+        t -= u64::from(self.delay_ms);
+        for frame in &self.extra_frames {
+            let d = u64::from(frame.delay_ms);
+            if t < d {
+                return Some((d - t).max(1));
+            }
+            t -= d;
+        }
+        Some(1)
+    }
+
+    /// Retained heap bytes across all frames (used for cache accounting).
     pub fn byte_len(&self) -> usize {
-        self.pixels.len()
+        self.pixels.len().saturating_add(
+            self.extra_frames
+                .iter()
+                .map(|frame| frame.pixels.len())
+                .sum::<usize>(),
+        )
     }
 }
 
@@ -323,14 +469,47 @@ mod tests {
             image(400)
         ));
         assert_eq!(cache.used_bytes(), 1200);
-        assert!(cache
-            .get(&MediaKey::Math(MathKey {
-                source_hash: 7,
-                width: 10,
-                height: 10,
-                dark: false,
-            }))
-            .is_none());
+        assert!(
+            cache
+                .get(&MediaKey::Math(MathKey {
+                    source_hash: 7,
+                    width: 10,
+                    height: 10,
+                    dark: false,
+                }))
+                .is_none()
+        );
         assert!(cache.get_image(&key("img")).is_some());
+    }
+
+    #[test]
+    fn animated_image_tracks_frames_delays_and_total_bytes() {
+        let frames = vec![
+            AnimationFrame {
+                pixels: vec![10; 2 * 2 * 4],
+                delay_ms: 40,
+            },
+            AnimationFrame {
+                pixels: vec![20; 2 * 2 * 4],
+                delay_ms: 60,
+            },
+        ];
+        let anim = DecodedImage::new_animated(2, 2, frames).expect("animated");
+        assert!(anim.is_animated());
+        assert_eq!(anim.frame_count(), 2);
+        assert_eq!(anim.total_duration_ms(), 100);
+        assert_eq!(anim.byte_len(), 32);
+        assert_eq!(anim.frame_index_at(0), 0);
+        assert_eq!(anim.frame_index_at(39), 0);
+        assert_eq!(anim.frame_index_at(40), 1);
+        assert_eq!(anim.frame_index_at(100), 0);
+        assert_eq!(anim.pixels_at(0)[0], 10);
+        assert_eq!(anim.pixels_at(50)[0], 20);
+        assert_eq!(anim.next_frame_delay_ms(10), Some(30));
+        assert_eq!(anim.next_frame_delay_ms(50), Some(50));
+
+        let mut cache = ImageCache::new(48);
+        assert!(cache.insert_image(key("anim"), Arc::new(anim)));
+        assert_eq!(cache.used_bytes(), 32);
     }
 }

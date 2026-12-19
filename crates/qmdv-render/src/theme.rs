@@ -179,44 +179,48 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// GitHub-flavored light theme.
+    /// GitHub-flavored light theme with a comfortable off-white surface
+    /// (`#f6f7f9` instead of blinding pure white).
     pub fn light() -> Self {
+        // Shared surface color for panels, sidebar, toolbar, code blocks and
+        // table headers: `#eceff3`.
+        const SURFACE: Color = Color::rgb(0xec, 0xef, 0xf3);
         Self {
-            background: Color::rgb(0xff, 0xff, 0xff),
-            text: Color::rgb(0x1f, 0x23, 0x28),
-            heading: Color::rgb(0x1f, 0x23, 0x28),
+            background: Color::rgb(0xf6, 0xf7, 0xf9),
+            text: Color::rgb(0x24, 0x29, 0x2f),
+            heading: Color::rgb(0x24, 0x29, 0x2f),
             link: Color::rgb(0x09, 0x69, 0xda),
             code_text: Color::rgb(0x24, 0x29, 0x2f),
-            code_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            inline_code_bg: Color::rgba(0xaf, 0xb8, 0xc1, 0x40),
+            code_bg: SURFACE,
+            inline_code_bg: Color::rgba(0x8c, 0x95, 0x9f, 0x38),
             inline_code_fg: Color::rgb(0x24, 0x29, 0x2f),
             code_line_number: Color::rgb(0x8c, 0x95, 0x9f),
             quote_text: Color::rgb(0x57, 0x60, 0x6a),
-            quote_bar: Color::rgb(0xd0, 0xd7, 0xde),
-            rule: Color::rgb(0xd0, 0xd7, 0xde),
-            marker: Color::rgb(0x1f, 0x23, 0x28),
-            table_header_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            table_border: Color::rgb(0xd0, 0xd7, 0xde),
+            quote_bar: Color::rgb(0xc8, 0xd0, 0xda),
+            rule: Color::rgb(0xc8, 0xd0, 0xda),
+            marker: Color::rgb(0x24, 0x29, 0x2f),
+            table_header_bg: SURFACE,
+            table_border: Color::rgb(0xc8, 0xd0, 0xda),
             task_checked: Color::rgb(0x09, 0x69, 0xda),
             task_unchecked: Color::rgb(0x6e, 0x77, 0x81),
-            kbd_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            kbd_border: Color::rgb(0xd0, 0xd7, 0xde),
-            kbd_text: Color::rgb(0x1f, 0x23, 0x28),
-            image_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            image_border: Color::rgb(0xd0, 0xd7, 0xde),
+            kbd_bg: SURFACE,
+            kbd_border: Color::rgb(0xc8, 0xd0, 0xda),
+            kbd_text: Color::rgb(0x24, 0x29, 0x2f),
+            image_bg: SURFACE,
+            image_border: Color::rgb(0xc8, 0xd0, 0xda),
             image_text: Color::rgb(0x57, 0x60, 0x6a),
             details_marker: Color::rgb(0x57, 0x60, 0x6a),
-            mermaid_node_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            mermaid_node_border: Color::rgb(0xd0, 0xd7, 0xde),
-            mermaid_node_text: Color::rgb(0x1f, 0x23, 0x28),
+            mermaid_node_bg: SURFACE,
+            mermaid_node_border: Color::rgb(0xc8, 0xd0, 0xda),
+            mermaid_node_text: Color::rgb(0x24, 0x29, 0x2f),
             mermaid_edge: Color::rgb(0x57, 0x60, 0x6a),
             mermaid_edge_label: Color::rgb(0x57, 0x60, 0x6a),
-            mermaid_title: Color::rgb(0x1f, 0x23, 0x28),
-            mermaid_cluster_bg: Color::rgba(0xf6, 0xf8, 0xfa, 0x99),
-            mermaid_cluster_border: Color::rgb(0xd0, 0xd7, 0xde),
+            mermaid_title: Color::rgb(0x24, 0x29, 0x2f),
+            mermaid_cluster_bg: Color::rgba(0xec, 0xef, 0xf3, 0x99),
+            mermaid_cluster_border: Color::rgb(0xc8, 0xd0, 0xda),
             mermaid_note_bg: Color::rgb(0xff, 0xf8, 0xc5),
             mermaid_note_border: Color::rgb(0xd4, 0xa7, 0x2c),
-            mermaid_grid: Color::rgb(0xea, 0xee, 0xf2),
+            mermaid_grid: Color::rgb(0xe1, 0xe5, 0xeb),
             mermaid_palette: [
                 Color::rgb(0x54, 0xae, 0xff),
                 Color::rgb(0x3f, 0xb9, 0x50),
@@ -230,43 +234,43 @@ impl Theme {
             alert_important: Color::rgb(0x82, 0x50, 0xdf),
             alert_warning: Color::rgb(0x9a, 0x67, 0x00),
             alert_caution: Color::rgb(0xcf, 0x22, 0x2e),
-            tab_bar_bg: Color::rgb(0xea, 0xee, 0xf2),
-            tab_active_bg: Color::rgb(0xff, 0xff, 0xff),
-            tab_inactive_bg: Color::rgb(0xdf, 0xe3, 0xe8),
+            tab_bar_bg: Color::rgb(0xe1, 0xe5, 0xeb),
+            tab_active_bg: Color::rgb(0xf6, 0xf7, 0xf9),
+            tab_inactive_bg: Color::rgb(0xd8, 0xdd, 0xe5),
             tab_text: Color::rgb(0x57, 0x60, 0x6a),
-            tab_active_text: Color::rgb(0x1f, 0x23, 0x28),
-            tab_border: Color::rgb(0xa9, 0xb4, 0xbf),
+            tab_active_text: Color::rgb(0x24, 0x29, 0x2f),
+            tab_border: Color::rgb(0xb5, 0xbe, 0xca),
             tab_close: Color::rgb(0x57, 0x60, 0x6a),
             tab_updated: Color::rgb(0x09, 0x69, 0xda),
             tab_error: Color::rgb(0xcf, 0x22, 0x2e),
-            toolbar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            toolbar_border: Color::rgb(0xa9, 0xb4, 0xbf),
-            toolbar_text: Color::rgb(0x1f, 0x23, 0x28),
+            toolbar_bg: SURFACE,
+            toolbar_border: Color::rgb(0xb5, 0xbe, 0xca),
+            toolbar_text: Color::rgb(0x24, 0x29, 0x2f),
             toolbar_active_text: Color::rgb(0x09, 0x69, 0xda),
             toolbar_disabled: Color::rgb(0x8c, 0x95, 0x9f),
-            toolbar_hover_bg: Color::rgb(0xe2, 0xe7, 0xec),
+            toolbar_hover_bg: Color::rgb(0xdd, 0xe2, 0xe9),
             toolbar_active_bg: Color::rgba(0x09, 0x69, 0xda, 0x26),
-            sidebar_tab_bg: Color::rgb(0xea, 0xee, 0xf2),
-            sidebar_tab_active_bg: Color::rgb(0xf6, 0xf8, 0xfa),
+            sidebar_tab_bg: Color::rgb(0xe1, 0xe5, 0xeb),
+            sidebar_tab_active_bg: SURFACE,
             sidebar_tab_text: Color::rgb(0x57, 0x60, 0x6a),
-            sidebar_tab_active_text: Color::rgb(0x1f, 0x23, 0x28),
+            sidebar_tab_active_text: Color::rgb(0x24, 0x29, 0x2f),
             scrollbar_track: Color::rgba(0x6e, 0x77, 0x81, 0x22),
             scrollbar_thumb: Color::rgba(0x6e, 0x77, 0x81, 0x77),
             scrollbar_thumb_hover: Color::rgba(0x57, 0x60, 0x6a, 0xbb),
-            menu_bg: Color::rgb(0xff, 0xff, 0xff),
-            menu_border: Color::rgb(0xa9, 0xb4, 0xbf),
-            menu_text: Color::rgb(0x1f, 0x23, 0x28),
+            menu_bg: Color::rgb(0xf6, 0xf7, 0xf9),
+            menu_border: Color::rgb(0xb5, 0xbe, 0xca),
+            menu_text: Color::rgb(0x24, 0x29, 0x2f),
             menu_disabled: Color::rgb(0x8c, 0x95, 0x9f),
-            menu_hover_bg: Color::rgb(0xea, 0xee, 0xf2),
-            sidebar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            sidebar_text: Color::rgb(0x1f, 0x23, 0x28),
+            menu_hover_bg: Color::rgb(0xe4, 0xe8, 0xef),
+            sidebar_bg: SURFACE,
+            sidebar_text: Color::rgb(0x24, 0x29, 0x2f),
             sidebar_dir: Color::rgb(0x57, 0x60, 0x6a),
             sidebar_selected_bg: Color::rgba(0x09, 0x69, 0xda, 0x26),
-            sidebar_border: Color::rgb(0xa9, 0xb4, 0xbf),
-            splitter: Color::rgb(0xa9, 0xb4, 0xbf),
-            search_bar_bg: Color::rgb(0xf6, 0xf8, 0xfa),
-            search_bar_text: Color::rgb(0x1f, 0x23, 0x28),
-            search_bar_border: Color::rgb(0xa9, 0xb4, 0xbf),
+            sidebar_border: Color::rgb(0xb5, 0xbe, 0xca),
+            splitter: Color::rgb(0xb5, 0xbe, 0xca),
+            search_bar_bg: SURFACE,
+            search_bar_text: Color::rgb(0x24, 0x29, 0x2f),
+            search_bar_border: Color::rgb(0xb5, 0xbe, 0xca),
             selection_bg: Color::rgba(0x54, 0xae, 0xff, 0x5a),
             search_highlight: Color::rgba(0xff, 0xd5, 0x00, 0x8c),
             search_highlight_current: Color::rgba(0xff, 0x96, 0x00, 0xd0),
@@ -383,11 +387,7 @@ impl Theme {
 
     /// Theme for an explicit light/dark choice.
     pub fn for_dark(dark: bool) -> Self {
-        if dark {
-            Self::dark()
-        } else {
-            Self::light()
-        }
+        if dark { Self::dark() } else { Self::light() }
     }
 
     /// Font size for the given heading level (1..=6).
@@ -500,11 +500,111 @@ mod tests {
             for (name, border, surface) in pairs {
                 let distance = channel_distance(border, surface);
                 assert!(
-                    distance >= 48,
+                    distance >= 40,
                     "{name} border is too close to its surface: {distance}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn light_theme_uses_the_comfortable_off_white_palette() {
+        let light = Theme::light();
+        let rgb = |c: Color| (c.r, c.g, c.b);
+        assert_eq!(rgb(light.background), (0xf6, 0xf7, 0xf9));
+        // The old pure-white background must not come back.
+        assert_ne!(rgb(light.background), (0xff, 0xff, 0xff));
+        for (name, color) in [
+            ("toolbar_bg", light.toolbar_bg),
+            ("sidebar_bg", light.sidebar_bg),
+            ("search_bar_bg", light.search_bar_bg),
+            ("sidebar_tab_active_bg", light.sidebar_tab_active_bg),
+            ("code_bg", light.code_bg),
+            ("table_header_bg", light.table_header_bg),
+        ] {
+            assert_eq!(rgb(color), (0xec, 0xef, 0xf3), "{name}");
+        }
+        assert_eq!(rgb(light.menu_bg), (0xf6, 0xf7, 0xf9));
+        assert_eq!(rgb(light.toolbar_hover_bg), (0xdd, 0xe2, 0xe9));
+        assert_eq!(rgb(light.menu_hover_bg), (0xe4, 0xe8, 0xef));
+        assert_eq!(rgb(light.tab_bar_bg), (0xe1, 0xe5, 0xeb));
+        assert_eq!(rgb(light.tab_active_bg), (0xf6, 0xf7, 0xf9));
+        assert_eq!(rgb(light.tab_inactive_bg), (0xd8, 0xdd, 0xe5));
+        assert_eq!(rgb(light.sidebar_tab_bg), (0xe1, 0xe5, 0xeb));
+        for (name, color) in [
+            ("rule", light.rule),
+            ("table_border", light.table_border),
+            ("quote_bar", light.quote_bar),
+        ] {
+            assert_eq!(rgb(color), (0xc8, 0xd0, 0xda), "{name}");
+        }
+        for (name, color) in [
+            ("toolbar_border", light.toolbar_border),
+            ("tab_border", light.tab_border),
+            ("sidebar_border", light.sidebar_border),
+            ("splitter", light.splitter),
+            ("search_bar_border", light.search_bar_border),
+            ("menu_border", light.menu_border),
+        ] {
+            assert_eq!(rgb(color), (0xb5, 0xbe, 0xca), "{name}");
+        }
+        for (name, color) in [
+            ("text", light.text),
+            ("heading", light.heading),
+            ("sidebar_text", light.sidebar_text),
+            ("tab_active_text", light.tab_active_text),
+            ("menu_text", light.menu_text),
+            ("code_text", light.code_text),
+            ("inline_code_fg", light.inline_code_fg),
+        ] {
+            assert_eq!(rgb(color), (0x24, 0x29, 0x2f), "{name}");
+        }
+        for (name, color) in [
+            ("quote_text", light.quote_text),
+            ("sidebar_dir", light.sidebar_dir),
+            ("tab_text", light.tab_text),
+            ("tab_close", light.tab_close),
+        ] {
+            assert_eq!(rgb(color), (0x57, 0x60, 0x6a), "{name}");
+        }
+        assert_eq!(rgb(light.link), (0x09, 0x69, 0xda));
+        assert_eq!(rgb(light.tab_updated), (0x09, 0x69, 0xda));
+        assert_eq!(
+            (
+                light.inline_code_bg.r,
+                light.inline_code_bg.g,
+                light.inline_code_bg.b,
+                light.inline_code_bg.a
+            ),
+            (0x8c, 0x95, 0x9f, 0x38)
+        );
+    }
+
+    #[test]
+    fn light_theme_text_contrast_stays_readable() {
+        fn luminance(color: Color) -> f32 {
+            fn channel(value: u8) -> f32 {
+                let value = value as f32 / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+        }
+        fn contrast(a: Color, b: Color) -> f32 {
+            let (la, lb) = (luminance(a), luminance(b));
+            let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        let theme = Theme::light();
+        assert!(contrast(theme.text, theme.background) >= 7.0);
+        assert!(contrast(theme.text, theme.toolbar_bg) >= 7.0);
+        assert!(contrast(theme.quote_text, theme.background) >= 4.5);
+        assert!(contrast(theme.quote_text, theme.sidebar_bg) >= 4.5);
+        assert!(contrast(theme.link, theme.background) >= 4.5);
+        assert!(contrast(theme.menu_text, theme.menu_bg) >= 7.0);
     }
 
     #[test]

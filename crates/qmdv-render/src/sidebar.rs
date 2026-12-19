@@ -7,13 +7,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::canvas::CanvasMut;
-use qmdv_core::tree::{is_markdown, paths_equal, TreeRow};
+use qmdv_core::tree::{TreeRow, is_markdown, paths_equal};
 
-use crate::draw::{fill_rect, Clip};
+use crate::Rect;
+use crate::draw::{Clip, fill_rect};
 use crate::fonts::Fonts;
 use crate::theme::Theme;
-use crate::ui::{draw_text, UiText};
-use crate::Rect;
+use crate::ui::{UiText, draw_text};
 
 /// Logical width reserved for the sidebar toggle at the left of the main tab
 /// bar (used by the app's tab layout).
@@ -29,9 +29,6 @@ pub struct SidebarStyle {
     pub padding: f32,
     /// Height of the "ファイル / 目次" switcher strip at the top.
     pub tab_height: f32,
-    /// Legacy sidebar-toggle width. The toggle now lives in the tab bar, so
-    /// this field is kept only for API compatibility and is not drawn.
-    pub toggle_width: f32,
 }
 
 impl Default for SidebarStyle {
@@ -43,7 +40,6 @@ impl Default for SidebarStyle {
             icon_width: 16.0,
             padding: 8.0,
             tab_height: 26.0,
-            toggle_width: SIDEBAR_TOGGLE_WIDTH,
         }
     }
 }
@@ -63,7 +59,6 @@ impl SidebarStyle {
             icon_width: base.icon_width * scale,
             padding: base.padding * scale,
             tab_height: base.tab_height * scale,
-            toggle_width: base.toggle_width * scale,
         }
     }
 }
@@ -113,15 +108,13 @@ pub fn sidebar_tab_hit(x: f32, y: f32, rect: Rect, style: SidebarStyle) -> Optio
 /// Draw the switcher strip at the top of `rect`.
 ///
 /// The strip is a plain 50/50 split ("ファイル" / "目次") across its full
-/// width. The sidebar toggle is drawn in the main tab bar instead; the legacy
-/// `_show_toggle` argument is retained for API compatibility and ignored.
+/// width.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sidebar_tabs(
     fonts: &mut Fonts,
     canvas: &mut CanvasMut<'_>,
     rect: Rect,
     mode: SidebarMode,
-    _show_toggle: bool,
     theme: &Theme,
     style: SidebarStyle,
 ) {
@@ -235,7 +228,6 @@ pub fn draw_sidebar(
     scroll_y: f32,
     rect: Rect,
     mode: SidebarMode,
-    _show_toggle: bool,
     theme: &Theme,
     style: SidebarStyle,
     empty_text: &str,
@@ -243,7 +235,7 @@ pub fn draw_sidebar(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    draw_sidebar_tabs(fonts, canvas, rect, mode, _show_toggle, theme, style);
+    draw_sidebar_tabs(fonts, canvas, rect, mode, theme, style);
     let rect = sidebar_content_rect(rect, style);
     if rect.height <= 0.0 {
         return;
@@ -399,7 +391,6 @@ pub fn draw_outline(
     scroll_y: f32,
     rect: Rect,
     mode: SidebarMode,
-    _show_toggle: bool,
     theme: &Theme,
     style: SidebarStyle,
     empty_text: &str,
@@ -407,7 +398,7 @@ pub fn draw_outline(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    draw_sidebar_tabs(fonts, canvas, rect, mode, _show_toggle, theme, style);
+    draw_sidebar_tabs(fonts, canvas, rect, mode, theme, style);
     let rect = sidebar_content_rect(rect, style);
     if rect.height <= 0.0 {
         return;
@@ -573,7 +564,6 @@ mod tests {
             11.0,
             Rect::new(0.0, 0.0, 40.0, 40.0),
             SidebarMode::Tree,
-            false,
             &theme,
             SidebarStyle::default(),
             "フォルダを開いていません",
@@ -604,7 +594,6 @@ mod tests {
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
             SidebarMode::Tree,
-            false,
             &theme,
             SidebarStyle::default(),
             "フォルダを開いていません",
@@ -615,10 +604,12 @@ mod tests {
                 assert_eq!(canvas.pixel(x, y), Some([0, 255, 0]));
             }
         }
-        assert!(canvas
-            .pixels()
-            .iter()
-            .any(|&pixel| pixel != Color::rgb(0, 255, 0).to_xrgb()));
+        assert!(
+            canvas
+                .pixels()
+                .iter()
+                .any(|&pixel| pixel != Color::rgb(0, 255, 0).to_xrgb())
+        );
     }
 
     #[test]
@@ -663,7 +654,6 @@ mod tests {
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
             SidebarMode::Outline,
-            false,
             &theme,
             SidebarStyle::default(),
             "アウトラインなし",
@@ -682,7 +672,6 @@ mod tests {
             0.0,
             Rect::new(0.0, 0.0, 60.0, 60.0),
             SidebarMode::Outline,
-            false,
             &theme,
             SidebarStyle::default(),
             "アウトラインなし",

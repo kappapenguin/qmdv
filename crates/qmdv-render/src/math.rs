@@ -12,14 +12,14 @@ use std::sync::Arc;
 use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
 use image::ImageDecoder as _;
 use qmdv_math::{
-    layout_with_style, Item, LayoutStyle, MathBox, MathStyle, TextMeasurer, TextMetrics,
+    Item, LayoutStyle, MathBox, MathStyle, TextMeasurer, TextMetrics, layout_with_style,
 };
 use tiny_skia::Pixmap;
 
 use crate::draw::{self, Clip, Rect};
 use crate::fonts::Fonts;
 use crate::image_cache::{DecodedImage, MathKey};
-use crate::media::{content_hash, SharedImages};
+use crate::media::{SharedImages, content_hash};
 use crate::theme::Color;
 
 /// Largest raster we accept for one formula (defence against pathological
@@ -717,27 +717,31 @@ mod tests {
             return;
         };
         let theme = Theme::light();
-        assert!(render_math(
-            &mut fonts,
-            None,
-            r"\frac{1}{",
-            true,
-            theme.dark,
-            theme.base_font_size,
-            theme.text,
-        )
-        .is_err());
+        assert!(
+            render_math(
+                &mut fonts,
+                None,
+                r"\frac{1}{",
+                true,
+                theme.dark,
+                theme.base_font_size,
+                theme.text,
+            )
+            .is_err()
+        );
         // Unknown commands are shown safely.
-        assert!(render_math(
-            &mut fonts,
-            None,
-            r"\unknowncmd{x}",
-            false,
-            theme.dark,
-            theme.base_font_size,
-            theme.text,
-        )
-        .is_ok());
+        assert!(
+            render_math(
+                &mut fonts,
+                None,
+                r"\unknowncmd{x}",
+                false,
+                theme.dark,
+                theme.base_font_size,
+                theme.text,
+            )
+            .is_ok()
+        );
     }
 
     #[test]

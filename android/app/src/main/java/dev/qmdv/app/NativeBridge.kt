@@ -23,8 +23,34 @@ object NativeBridge {
      */
     external fun renderMarkdownJson(markdown: String, dark: Boolean): String?
 
+    /** Renders Markdown using an explicit [tabWidth] for code blocks. */
+    external fun renderMarkdownJsonWithTabWidth(
+        markdown: String,
+        dark: Boolean,
+        tabWidth: Int
+    ): String?
+
     /** Renders a source file as a line-numbered, syntax-highlighted HTML page. */
     external fun renderCodeHtml(source: String, filename: String, dark: Boolean): String?
+
+    /** Renders a source file using an explicit [tabWidth] for tab expansion. */
+    external fun renderCodeHtmlWithTabWidth(
+        source: String,
+        filename: String,
+        dark: Boolean,
+        tabWidth: Int
+    ): String?
+
+    /**
+     * Toggles a GFM task checkbox inside [rawBytes] at [byteOffset] (UTF-8
+     * offset relative to the decoded text without a leading BOM). Returns
+     * `null` when the offset no longer points at `[ ]`, `[x]`, or `[X]`.
+     */
+    external fun toggleTaskCheckbox(
+        rawBytes: ByteArray,
+        byteOffset: Int,
+        checked: Boolean
+    ): ByteArray?
 
     /** Version string reported in the about dialog. */
     external fun version(): String?
@@ -33,12 +59,25 @@ object NativeBridge {
      * Safe Markdown render: `null` when the library is unavailable, the call
      * throws, or the native side returns `null`/empty output.
      */
-    fun renderMarkdownJsonOrNull(markdown: String, dark: Boolean): String? {
+    fun renderMarkdownJsonOrNull(
+        markdown: String,
+        dark: Boolean,
+        tabWidth: Int = DEFAULT_TAB_WIDTH
+    ): String? {
         if (!available) {
             return null
         }
+        val width = sanitizeTabWidth(tabWidth)
         return try {
-            val json = renderMarkdownJson(markdown, dark)
+            val json = if (width == DEFAULT_TAB_WIDTH) {
+                renderMarkdownJson(markdown, dark)
+            } else {
+                try {
+                    renderMarkdownJsonWithTabWidth(markdown, dark, width)
+                } catch (_: UnsatisfiedLinkError) {
+                    renderMarkdownJson(markdown, dark)
+                }
+            }
             json?.takeIf { it.isNotEmpty() }
         } catch (_: Throwable) {
             null
@@ -46,16 +85,102 @@ object NativeBridge {
     }
 
     /** Safe code render: `null` when the page could not be produced. */
-    fun renderCodeHtmlOrNull(source: String, filename: String, dark: Boolean): String? {
+    fun renderCodeHtmlOrNull(
+        source: String,
+        filename: String,
+        dark: Boolean,
+        tabWidth: Int = DEFAULT_TAB_WIDTH
+    ): String? {
         if (!available) {
             return null
         }
+        val width = sanitizeTabWidth(tabWidth)
         return try {
-            val html = renderCodeHtml(source, filename, dark)
+            val html = if (width == DEFAULT_TAB_WIDTH) {
+                renderCodeHtml(source, filename, dark)
+            } else {
+                try {
+                    renderCodeHtmlWithTabWidth(source, filename, dark, width)
+                } catch (_: UnsatisfiedLinkError) {
+                    renderCodeHtml(source, filename, dark)
+                }
+            }
             html?.takeIf { it.isNotEmpty() }
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /**
+     * Toggle a task checkbox byte in [rawBytes], preferring the shared Rust
+     * JNI implementation and falling back to an identical pure-Kotlin check
+     * only when the native symbol is unavailable (e.g. JVM unit tests).
+     *
+     * A `null` return from JNI means validation failed (e.g. external edit
+     * shifted the marker) and is propagated without falling back.
+     */
+    fun toggleTaskCheckboxBytesOrNull(
+        rawBytes: ByteArray,
+        byteOffset: Int,
+        checked: Boolean
+    ): ByteArray? {
+        if (!available) {
+            return toggleTaskCheckboxBytesFallback(rawBytes, byteOffset, checked)
+        }
+        return try {
+            toggleTaskCheckbox(rawBytes, byteOffset, checked)
+        } catch (_: UnsatisfiedLinkError) {
+            toggleTaskCheckboxBytesFallback(rawBytes, byteOffset, checked)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Pure-Kotlin mirror of `qmdv_core::toggle_task_checkbox_bytes`.
+     * Preserves any leading UTF-8 BOM, CRLF/LF endings, and all other bytes.
+     */
+    internal fun toggleTaskCheckboxBytesFallback(
+        raw: ByteArray,
+        byteOffset: Int,
+        checked: Boolean
+    ): ByteArray? {
+        if (byteOffset < 0) {
+            return null
+        }
+        val bomLen = if (
+            raw.size >= 3 &&
+            raw[0] == 0xEF.toByte() &&
+            raw[1] == 0xBB.toByte() &&
+            raw[2] == 0xBF.toByte()
+        ) {
+            3
+        } else {
+            0
+        }
+        val centerLong = bomLen.toLong() + byteOffset.toLong()
+        if (centerLong < 1L || centerLong + 1L >= raw.size.toLong()) {
+            return null
+        }
+        val center = centerLong.toInt()
+        if (raw[center - 1] != '['.code.toByte() || raw[center + 1] != ']'.code.toByte()) {
+            return null
+        }
+        val middle = raw[center]
+        if (middle != ' '.code.toByte() && middle != 'x'.code.toByte() && middle != 'X'.code.toByte()) {
+            return null
+        }
+        val out = raw.copyOf()
+        out[center] = (if (checked) 'x' else ' ').code.toByte()
+        return out
+    }
+
+    const val DEFAULT_TAB_WIDTH = 4
+
+    internal fun sanitizeTabWidth(width: Int): Int = when {
+        width <= 0 -> DEFAULT_TAB_WIDTH
+        width > 16 -> 16
+        else -> width
     }
 
     /** Safe version lookup used by the about dialog. */

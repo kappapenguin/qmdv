@@ -130,6 +130,25 @@
                     android:textSize="12sp" />
 
                 <TextView
+                    android:id="@+id/bottomRecentButton"
+                    android:layout_width="0dp"
+                    android:layout_height="56dp"
+                    android:layout_weight="1"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:clickable="true"
+                    android:contentDescription="@string/bottom_recent"
+                    android:drawableTop="@drawable/ic_lucide_history"
+                    android:drawablePadding="2dp"
+                    android:drawableTint="?attr/colorOnSurfaceVariant"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:text="@string/bottom_recent"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textSize="12sp" />
+
+                <TextView
                     android:id="@+id/bottomSearchButton"
                     android:layout_width="0dp"
                     android:layout_height="56dp"
@@ -190,84 +209,166 @@
             <LinearLayout
                 android:id="@+id/searchBar"
                 android:layout_width="match_parent"
-                android:layout_height="56dp"
+                android:layout_height="wrap_content"
                 android:background="@color/qmdv_surface"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
+                android:orientation="vertical"
                 android:visibility="gone">
 
-                <EditText
-                    android:id="@+id/searchInput"
-                    android:layout_width="0dp"
-                    android:layout_height="48dp"
-                    android:layout_weight="1"
-                    android:background="@null"
-                    android:hint="@string/search_hint"
-                    android:imeOptions="actionSearch"
-                    android:inputType="text"
-                    android:maxLines="1"
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="56dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="4dp"
+                    android:paddingEnd="4dp">
+
+                    <EditText
+                        android:id="@+id/searchInput"
+                        android:layout_width="0dp"
+                        android:layout_height="48dp"
+                        android:layout_weight="1"
+                        android:background="@null"
+                        android:hint="@string/search_hint"
+                        android:imeOptions="actionSearch"
+                        android:inputType="text"
+                        android:maxLines="1"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="8dp"
+                        android:singleLine="true"
+                        android:textColor="@color/qmdv_text"
+                        android:textColorHint="@color/qmdv_muted"
+                        android:textSize="14sp" />
+
+                    <TextView
+                        android:id="@+id/searchCount"
+                        android:layout_width="wrap_content"
+                        android:layout_height="48dp"
+                        android:gravity="center"
+                        android:minWidth="40dp"
+                        android:text=""
+                        android:textColor="@color/qmdv_muted"
+                        android:textSize="12sp" />
+
+                    <ImageButton
+                        android:id="@+id/searchClear"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/search_clear"
+                        android:padding="12dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_lucide_circle_x"
+                        app:tint="?attr/colorControlNormal" />
+
+                    <ImageButton
+                        android:id="@+id/searchPrev"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/search_prev"
+                        android:padding="12dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_lucide_chevron_up"
+                        app:tint="?attr/colorControlNormal" />
+
+                    <ImageButton
+                        android:id="@+id/searchNext"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/search_next"
+                        android:padding="12dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_lucide_chevron_down"
+                        app:tint="?attr/colorControlNormal" />
+
+                    <ImageButton
+                        android:id="@+id/searchClose"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/search_close"
+                        android:padding="12dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_lucide_x"
+                        app:tint="?attr/colorControlNormal" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
                     android:paddingStart="12dp"
-                    android:paddingEnd="8dp"
-                    android:singleLine="true"
-                    android:textColor="@color/qmdv_text"
-                    android:textColorHint="@color/qmdv_muted"
-                    android:textSize="14sp" />
+                    android:paddingEnd="12dp"
+                    android:paddingBottom="6dp">
 
-                <TextView
-                    android:id="@+id/searchCount"
-                    android:layout_width="wrap_content"
-                    android:layout_height="48dp"
-                    android:gravity="center"
-                    android:minWidth="40dp"
-                    android:text=""
-                    android:textColor="@color/qmdv_muted"
-                    android:textSize="12sp" />
+                    <com.google.android.material.button.MaterialButtonToggleGroup
+                        android:id="@+id/searchOptionGroup"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        app:selectionRequired="false"
+                        app:singleSelection="false">
 
-                <ImageButton
-                    android:id="@+id/searchClear"
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@string/search_clear"
-                    android:padding="12dp"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_lucide_circle_x"
-                    app:tint="?attr/colorControlNormal" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/searchCaseSensitive"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="36dp"
+                            android:contentDescription="@string/search_case_sensitive"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:minWidth="44dp"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
+                            android:text="Aa"
+                            android:textAllCaps="false"
+                            android:textSize="12sp" />
 
-                <ImageButton
-                    android:id="@+id/searchPrev"
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@string/search_prev"
-                    android:padding="12dp"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_lucide_chevron_up"
-                    app:tint="?attr/colorControlNormal" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/searchWholeWord"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="36dp"
+                            android:contentDescription="@string/search_whole_word"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:minWidth="44dp"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
+                            android:text="ab"
+                            android:textAllCaps="false"
+                            android:textSize="12sp" />
 
-                <ImageButton
-                    android:id="@+id/searchNext"
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@string/search_next"
-                    android:padding="12dp"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_lucide_chevron_down"
-                    app:tint="?attr/colorControlNormal" />
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/searchRegex"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="36dp"
+                            android:contentDescription="@string/search_regex"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:minWidth="44dp"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
+                            android:text=".*"
+                            android:textAllCaps="false"
+                            android:textSize="12sp" />
+                    </com.google.android.material.button.MaterialButtonToggleGroup>
 
-                <ImageButton
-                    android:id="@+id/searchClose"
-                    android:layout_width="48dp"
-                    android:layout_height="48dp"
-                    android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@string/search_close"
-                    android:padding="12dp"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_lucide_x"
-                    app:tint="?attr/colorControlNormal" />
+                    <TextView
+                        android:id="@+id/searchError"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text=""
+                        android:textColor="#d1242f"
+                        android:textSize="12sp"
+                        android:visibility="gone" />
+                </LinearLayout>
             </LinearLayout>
         </FrameLayout>
     </FrameLayout>

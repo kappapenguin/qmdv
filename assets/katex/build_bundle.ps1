@@ -1,4 +1,4 @@
-# Regenerates the gzip bundles embedded into qmdv-app from the pinned KaTeX files.
+﻿# Regenerates the gzip bundles embedded into qmdv-app from the pinned KaTeX files.
 #
 #   * katex.min.js.gz          - gzip of katex.min.js
 #   * katex-inline.css.gz      - gzip of katex.min.css with every woff2 font

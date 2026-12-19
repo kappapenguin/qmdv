@@ -12,11 +12,99 @@ const BOM: &str = "\u{feff}";
 /// The same BOM as raw bytes (cheaper to strip before decoding).
 const BOM_BYTES: &[u8] = b"\xEF\xBB\xBF";
 
+/// Tab stop width used by the code viewer and Markdown code blocks.
+pub const TAB_WIDTH: usize = 4;
+
+/// Number of terminal cells occupied by `ch`: 0 (combining / zero-width),
+/// 1 (ASCII, box drawing, block elements, geometric shapes, arrows, Latin
+/// symbols such as `×`) or 2 (fullwidth / wide CJK).
+///
+/// This is the single source of truth for the cell grid shared by tab
+/// expansion, glyph placement, wrapping, horizontal scroll width and
+/// selection, so ambiguous-width box-drawing characters cannot drift away
+/// from the ASCII columns next to them.
+pub fn char_cell_width(ch: char) -> usize {
+    if ch == '\t' {
+        return TAB_WIDTH;
+    }
+    let code = ch as u32;
+    // Zero-width: combining marks, variation selectors, format controls.
+    if matches!(
+        code,
+        0x0000..=0x001F
+            | 0x007F..=0x009F
+            | 0x00AD
+            | 0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    if code <= 0x7F {
+        return 1;
+    }
+    // Ambiguous-width symbols that must stay on a single cell so figures and
+    // diagrams line up with ASCII: box drawing, block elements, geometric
+    // shapes (▶ ▼ …), arrows (→ …) and Latin-1 symbols (× …).
+    if matches!(
+        code,
+        0x00A1..=0x00FF
+            | 0x2190..=0x21FF
+            | 0x2500..=0x257F
+            | 0x2580..=0x259F
+            | 0x25A0..=0x25FF
+    ) {
+        return 1;
+    }
+    // Fullwidth / wide (East Asian Wide & Fullwidth) ranges.
+    let wide = matches!(
+        code,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3100..=0x312F
+            | 0x3130..=0x318F
+            | 0x31A0..=0x31BF
+            | 0x31F0..=0x31FF
+            | 0x3200..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1B000..=0x1B2FF
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    );
+    if wide { 2 } else { 1 }
+}
+
 /// Expand tab characters to spaces using `tab_width`-column tab stops.
 ///
 /// The common case (no tabs) borrows the input without allocating. Column
-/// counting follows the same approximation as the layout estimates: ASCII is
-/// one column wide and everything else (CJK, emoji) is two.
+/// counting uses [`char_cell_width`] so the expanded text matches the code
+/// viewer's cell grid (wide CJK counts as two cells; box drawing and other
+/// ambiguous-width symbols count as one).
 pub fn expand_tabs(text: &str, tab_width: usize) -> Cow<'_, str> {
     if !text.contains('\t') {
         return Cow::Borrowed(text);
@@ -33,7 +121,7 @@ pub fn expand_tabs(text: &str, tab_width: usize) -> Cow<'_, str> {
             column += spaces;
         } else {
             out.push(ch);
-            column += if ch.is_ascii() { 1 } else { 2 };
+            column += char_cell_width(ch);
         }
     }
     Cow::Owned(out)
@@ -311,9 +399,37 @@ mod tests {
         assert_eq!(expand_tabs("abcd\te", 4), "abcd    e");
         assert_eq!(expand_tabs("\t\t", 4), "        ");
         assert_eq!(expand_tabs("日本\tx", 4), "日本    x");
+        // Box drawing is one cell wide (East Asian ambiguous), not two: the
+        // tab after "──" advances from column 2 to the next 4-column stop.
+        assert_eq!(expand_tabs("──\tX", 4), "──  X");
         let ls = LineSource::from_text("a\tb\nc");
         assert_eq!(ls.display_line(0, 4).as_deref(), Some("a   b"));
         assert_eq!(ls.display_line(1, 4).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn expand_tabs_supports_custom_presets() {
+        use super::expand_tabs;
+        assert_eq!(expand_tabs("\tx", 2), "  x");
+        assert_eq!(expand_tabs("a\tb", 2), "a b");
+        assert_eq!(expand_tabs("\tx", 8), "        x");
+        assert_eq!(expand_tabs("ab\tc", 8), "ab      c");
+        assert_eq!(expand_tabs("a\tb", 0), "a b");
+        let ls = LineSource::from_text("\tindent");
+        assert_eq!(ls.display_line(0, 2).as_deref(), Some("  indent"));
+        assert_eq!(ls.display_line(0, 8).as_deref(), Some("        indent"));
+    }
+
+    #[test]
+    fn char_cell_width_is_shared_with_tab_expansion() {
+        use super::{char_cell_width, expand_tabs};
+        assert_eq!(char_cell_width('─'), 1);
+        assert_eq!(char_cell_width('日'), 2);
+        assert_eq!(char_cell_width('\u{0301}'), 0);
+        assert_eq!(char_cell_width('\t'), 4);
+        let expanded = expand_tabs("──\tX", 4);
+        let width: usize = expanded.chars().map(char_cell_width).sum();
+        assert_eq!(width, 5, "expanded row {expanded:?} must be 5 cells");
     }
 
     #[test]

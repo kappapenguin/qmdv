@@ -5,12 +5,12 @@
 //! top-left of the content area, drawn above the text but below the window
 //! chrome (the caller clips it to the body rectangle).
 
+use crate::Rect;
 use crate::canvas::CanvasMut;
-use crate::draw::{fill_round_rect, Clip};
+use crate::draw::{Clip, fill_round_rect};
 use crate::fonts::Fonts;
 use crate::theme::{Color, Theme};
-use crate::ui::{draw_text, estimate_text_width, UiText};
-use crate::Rect;
+use crate::ui::{UiText, draw_text, estimate_text_width};
 
 /// Metrics of the chapter pill. Colors come from [`Theme`] at draw time.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -221,23 +221,27 @@ mod tests {
         };
         let theme = Theme::light();
         let mut canvas = Canvas::new(10, 10);
-        assert!(draw_chapter_badge(
-            &mut fonts,
-            &mut canvas.as_mut(),
-            Rect::new(0.0, 0.0, 100.0, 100.0),
-            "   ",
-            &theme,
-            ChapterBadgeStyle::from_theme(&theme),
-        )
-        .is_none());
-        assert!(draw_chapter_badge(
-            &mut fonts,
-            &mut canvas.as_mut(),
-            Rect::new(0.0, 0.0, 0.0, 100.0),
-            "title",
-            &theme,
-            ChapterBadgeStyle::from_theme(&theme),
-        )
-        .is_none());
+        assert!(
+            draw_chapter_badge(
+                &mut fonts,
+                &mut canvas.as_mut(),
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                "   ",
+                &theme,
+                ChapterBadgeStyle::from_theme(&theme),
+            )
+            .is_none()
+        );
+        assert!(
+            draw_chapter_badge(
+                &mut fonts,
+                &mut canvas.as_mut(),
+                Rect::new(0.0, 0.0, 0.0, 100.0),
+                "title",
+                &theme,
+                ChapterBadgeStyle::from_theme(&theme),
+            )
+            .is_none()
+        );
     }
 }

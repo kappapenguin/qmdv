@@ -232,7 +232,7 @@ pub fn scan_headings(source: &str, sections: &[Section]) -> Vec<ChunkHeading> {
         }
 
         if let Some((level, text)) = atx_heading(raw) {
-            let slug = dedupe_slug(&crate::doc::slugify(&text), &mut used);
+            let slug = crate::doc::dedupe_slug(&crate::doc::slugify(&text), &mut used);
             headings.push(ChunkHeading {
                 level,
                 text,
@@ -272,24 +272,6 @@ fn atx_heading(line: &str) -> Option<(u8, String)> {
         return None;
     }
     Some((level as u8, text.to_owned()))
-}
-
-/// GitHub-style unique slug: duplicates become `slug-1`, `slug-2`, …
-fn dedupe_slug(base: &str, used: &mut HashMap<String, usize>) -> String {
-    if !used.contains_key(base) {
-        used.insert(base.to_owned(), 0);
-        return base.to_owned();
-    }
-    let mut counter = *used.get(base).expect("present");
-    loop {
-        counter += 1;
-        let candidate = format!("{base}-{counter}");
-        if !used.contains_key(&candidate) {
-            used.insert(base.to_owned(), counter);
-            used.insert(candidate.clone(), 0);
-            return candidate;
-        }
-    }
 }
 
 /// Split `source` into sections of roughly `target` bytes.
@@ -597,7 +579,9 @@ mod tests {
 
     #[test]
     fn chunked_markdown_scans_headings_outside_fences() {
-        let mut source = String::from("# One\n\ntext\n\n```md\n# not a heading\n```\n\n## Two\n\n<!--\n# hidden\n-->\n\n### Three\n");
+        let mut source = String::from(
+            "# One\n\ntext\n\n```md\n# not a heading\n```\n\n## Two\n\n<!--\n# hidden\n-->\n\n### Three\n",
+        );
         for index in 0..200 {
             source.push_str(&format!("\nparagraph {index}\n"));
         }

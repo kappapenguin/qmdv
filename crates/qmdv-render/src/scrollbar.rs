@@ -6,9 +6,9 @@
 
 use crate::canvas::CanvasMut;
 
-use crate::draw::{fill_rect, Clip};
-use crate::theme::Theme;
 use crate::Rect;
+use crate::draw::{Clip, fill_rect};
+use crate::theme::Theme;
 
 /// Width of the scrollbar in logical pixels.
 pub const SCROLLBAR_WIDTH: f32 = 10.0;
@@ -176,6 +176,156 @@ pub fn draw_scrollbar(
             &clip,
         );
     }
+    let thumb_color = if hovered || dragging {
+        theme.scrollbar_thumb_hover
+    } else {
+        theme.scrollbar_thumb
+    };
+    fill_rect(
+        canvas,
+        geometry.thumb.x,
+        geometry.thumb.y,
+        geometry.thumb.width,
+        geometry.thumb.height,
+        thumb_color,
+        &clip,
+    );
+}
+
+/// Height of a slim horizontal scrollbar in logical pixels.
+pub const HSCROLLBAR_HEIGHT: f32 = 8.0;
+/// Minimum horizontal thumb width so short viewports still have a grab target.
+pub const HSCROLLBAR_MIN_THUMB: f32 = 24.0;
+
+/// Geometry of a horizontal scrollbar drawn along a block's bottom edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HScrollbarGeometry {
+    /// Full-width track rectangle.
+    pub track: Rect,
+    /// Draggable thumb.
+    pub thumb: Rect,
+    /// Maximum horizontal scroll offset (`content_w - viewport_w`).
+    pub max_scroll: f32,
+    pub content_w: f32,
+    pub viewport_w: f32,
+}
+
+impl HScrollbarGeometry {
+    /// Compute the horizontal bar for `rect` (the track area) or `None` when
+    /// the content fits or the geometry is degenerate.
+    pub fn compute(content_w: f32, viewport_w: f32, scroll_x: f32, rect: Rect) -> Option<Self> {
+        Self::compute_with_height(content_w, viewport_w, scroll_x, rect, HSCROLLBAR_HEIGHT)
+    }
+
+    /// Like [`Self::compute`], with a device-scaled bar height.
+    pub fn compute_with_height(
+        content_w: f32,
+        viewport_w: f32,
+        scroll_x: f32,
+        rect: Rect,
+        height: f32,
+    ) -> Option<Self> {
+        if !content_w.is_finite()
+            || !viewport_w.is_finite()
+            || !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+        {
+            return None;
+        }
+        let height = if height.is_finite() && height > 0.0 {
+            height
+        } else {
+            HSCROLLBAR_HEIGHT
+        };
+        if rect.width < height || rect.height <= 0.0 || viewport_w <= 0.0 || content_w <= viewport_w
+        {
+            return None;
+        }
+        let max_scroll = content_w - viewport_w;
+        let track = Rect::new(rect.x, rect.y, rect.width, height);
+        let ratio = (viewport_w / content_w).clamp(0.0, 1.0);
+        let scale = (height / HSCROLLBAR_HEIGHT).max(0.1);
+        let min_thumb = HSCROLLBAR_MIN_THUMB * scale;
+        let thumb_w = (track.width * ratio).clamp(min_thumb.min(track.width), track.width);
+        let travel = (track.width - thumb_w).max(0.0);
+        let clamped = if scroll_x.is_finite() {
+            scroll_x.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+        let thumb_x = if travel > 0.0 && max_scroll > 0.0 {
+            track.x + travel * (clamped / max_scroll)
+        } else {
+            track.x
+        };
+        let thumb = Rect::new(thumb_x, track.y, thumb_w, height);
+        Some(Self {
+            track,
+            thumb,
+            max_scroll,
+            content_w,
+            viewport_w,
+        })
+    }
+
+    /// Classify a point in window space.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<ScrollbarHit> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if x < self.track.x
+            || x >= self.track.x + self.track.width
+            || y < self.track.y
+            || y >= self.track.y + self.track.height
+        {
+            return None;
+        }
+        if x >= self.thumb.x && x < self.thumb.x + self.thumb.width {
+            Some(ScrollbarHit::Thumb)
+        } else {
+            Some(ScrollbarHit::Track)
+        }
+    }
+
+    /// Scroll offset that puts the thumb's left edge at `thumb_x`.
+    pub fn scroll_for_thumb_x(&self, thumb_x: f32) -> f32 {
+        let travel = (self.track.width - self.thumb.width).max(0.0);
+        if travel <= 0.0 || self.max_scroll <= 0.0 || !thumb_x.is_finite() {
+            return 0.0;
+        }
+        (((thumb_x - self.track.x) / travel) * self.max_scroll).clamp(0.0, self.max_scroll)
+    }
+
+    /// Scroll offset while dragging: `grab_offset` is the distance from the
+    /// thumb's left edge to the grab point at drag start.
+    pub fn scroll_for_grab(&self, grab_offset: f32, pointer_x: f32) -> f32 {
+        if !grab_offset.is_finite() || !pointer_x.is_finite() {
+            return self.scroll_for_thumb_x(self.thumb.x);
+        }
+        self.scroll_for_thumb_x(pointer_x - grab_offset)
+    }
+}
+
+/// Draw a horizontal scrollbar along its track (track + thumb).
+pub fn draw_hscrollbar(
+    canvas: &mut CanvasMut<'_>,
+    geometry: &HScrollbarGeometry,
+    hovered: bool,
+    dragging: bool,
+    theme: &Theme,
+) {
+    let clip = Clip::from_rect(geometry.track, canvas);
+    fill_rect(
+        canvas,
+        geometry.track.x,
+        geometry.track.y,
+        geometry.track.width,
+        geometry.track.height,
+        theme.scrollbar_track,
+        &clip,
+    );
     let thumb_color = if hovered || dragging {
         theme.scrollbar_thumb_hover
     } else {
@@ -378,5 +528,83 @@ mod tests {
                 .expect("thumb pixel"),
             [0, 0, 0]
         );
+    }
+
+    #[test]
+    fn horizontal_bar_fits_scales_and_clamps() {
+        let track = || Rect::new(20.0, 90.0, 200.0, HSCROLLBAR_HEIGHT);
+        assert!(HScrollbarGeometry::compute(200.0, 200.0, 0.0, track()).is_none());
+        assert!(HScrollbarGeometry::compute(300.0, 200.0, f32::NAN, track()).is_some());
+        let geometry = HScrollbarGeometry::compute(600.0, 200.0, 0.0, track()).unwrap();
+        assert_eq!(geometry.max_scroll, 400.0);
+        assert_eq!(geometry.track, track());
+        // viewport/content = 1/3, clamped to the minimum thumb width.
+        assert!((geometry.thumb.width - 200.0 / 3.0).abs() < 0.01);
+        assert_eq!(geometry.thumb.x, 20.0);
+        let end = HScrollbarGeometry::compute(600.0, 200.0, 10_000.0, track()).unwrap();
+        let right = end.thumb.x + end.thumb.width;
+        assert!((right - 220.0).abs() < 0.01, "clamped thumb {right}");
+        let short = HScrollbarGeometry::compute(10_000_000.0, 200.0, 0.0, track()).unwrap();
+        assert!(short.thumb.width >= HSCROLLBAR_MIN_THUMB - 0.01);
+        assert!(short.thumb.width <= short.track.width);
+        // Narrow/degenerate tracks are rejected.
+        assert!(
+            HScrollbarGeometry::compute(
+                600.0,
+                200.0,
+                0.0,
+                Rect::new(0.0, 0.0, 2.0, HSCROLLBAR_HEIGHT)
+            )
+            .is_none()
+        );
+        assert!(HScrollbarGeometry::compute(600.0, 0.0, 0.0, track()).is_none());
+    }
+
+    #[test]
+    fn horizontal_bar_hit_tests_and_drag_math() {
+        let track = Rect::new(20.0, 90.0, 200.0, HSCROLLBAR_HEIGHT);
+        let geometry = HScrollbarGeometry::compute(600.0, 200.0, 0.0, track).unwrap();
+        let y = 90.0 + HSCROLLBAR_HEIGHT * 0.5;
+        let thumb_x = geometry.thumb.x + geometry.thumb.width * 0.5;
+        assert_eq!(geometry.hit_test(thumb_x, y), Some(ScrollbarHit::Thumb));
+        assert_eq!(
+            geometry.hit_test(geometry.track.x + geometry.track.width - 1.0, y),
+            Some(ScrollbarHit::Track)
+        );
+        assert_eq!(geometry.hit_test(19.0, y), None);
+        assert_eq!(geometry.hit_test(thumb_x, 80.0), None);
+        let half = geometry.scroll_for_thumb_x(geometry.track.x + 50.0);
+        assert!((half - 150.0).abs() < 0.1, "scroll at 50px: {half}");
+        assert_eq!(geometry.scroll_for_thumb_x(-1000.0), 0.0);
+        assert!((geometry.scroll_for_thumb_x(10_000.0) - 400.0).abs() < 0.01);
+        let grab = geometry.thumb.width * 0.5;
+        let start = geometry.thumb.x + grab;
+        let moved = geometry.scroll_for_grab(grab, start + 100.0);
+        let travel = geometry.track.width - geometry.thumb.width;
+        assert!((moved - 100.0 / travel * 400.0).abs() < 0.05);
+        assert_eq!(geometry.scroll_for_grab(grab, -10_000.0), 0.0);
+        assert!((geometry.scroll_for_grab(grab, 10_000.0) - 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn horizontal_bar_draws_track_and_thumb() {
+        let theme = Theme::light();
+        let geometry =
+            HScrollbarGeometry::compute(500.0, 80.0, 0.0, Rect::new(0.0, 92.0, 80.0, 8.0)).unwrap();
+        let mut canvas = Canvas::new(80, 100);
+        canvas.fill(Color::rgb(0, 0, 0));
+        draw_hscrollbar(&mut canvas.as_mut(), &geometry, false, false, &theme);
+        // Thumb pixel (left) and track pixel (right of the thumb) differ.
+        let thumb = canvas
+            .pixel(geometry.thumb.x as u32 + 1, geometry.thumb.y as u32 + 3)
+            .expect("thumb pixel");
+        let track = canvas
+            .pixel(
+                geometry.track.x as u32 + geometry.track.width as u32 - 2,
+                95,
+            )
+            .expect("track pixel");
+        assert_ne!(thumb, [0, 0, 0], "thumb must be painted");
+        assert_ne!(track, [0, 0, 0], "track must be painted");
     }
 }

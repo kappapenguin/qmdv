@@ -28,6 +28,7 @@ const CHEVRON_DOWN: &str = include_str!("../../../assets/icons/chevron-down.svg"
 const X: &str = include_str!("../../../assets/icons/x.svg");
 const COPY: &str = include_str!("../../../assets/icons/copy.svg");
 const CHECK: &str = include_str!("../../../assets/icons/check.svg");
+const HISTORY: &str = include_str!("../../../assets/icons/history.svg");
 
 /// An embedded UI icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,11 +44,12 @@ pub enum Icon {
     Close,
     Copy,
     Check,
+    History,
 }
 
 impl Icon {
     /// Every embedded icon (used by tests and icon pickers).
-    pub const ALL: [Icon; 11] = [
+    pub const ALL: [Icon; 12] = [
         Icon::FileText,
         Icon::FolderOpen,
         Icon::CopyPlus,
@@ -59,6 +61,7 @@ impl Icon {
         Icon::Close,
         Icon::Copy,
         Icon::Check,
+        Icon::History,
     ];
 
     fn svg(self) -> &'static str {
@@ -74,6 +77,7 @@ impl Icon {
             Icon::Close => X,
             Icon::Copy => COPY,
             Icon::Check => CHECK,
+            Icon::History => HISTORY,
         }
     }
 }

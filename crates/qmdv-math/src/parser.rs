@@ -811,9 +811,11 @@ mod tests {
         let Expr::Seq(items) = expr else {
             panic!("expected sequence");
         };
-        assert!(items
-            .iter()
-            .any(|item| matches!(item, Expr::Symbol(Symbol::Char('α')))));
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, Expr::Symbol(Symbol::Char('α'))))
+        );
     }
 
     #[test]
@@ -824,9 +826,11 @@ mod tests {
         };
         assert!(items.iter().any(|item| matches!(item, Expr::Frac { .. })));
         assert!(items.iter().any(|item| matches!(item, Expr::Script { .. })));
-        assert!(items
-            .iter()
-            .any(|item| matches!(item, Expr::Sqrt { index: Some(_), .. })));
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, Expr::Sqrt { index: Some(_), .. }))
+        );
         assert_eq!(expr.to_plain_text(), "1/2+x^2+sqrt(3,y)");
     }
 

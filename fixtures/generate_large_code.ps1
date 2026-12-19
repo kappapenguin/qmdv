@@ -1,4 +1,4 @@
-# Generate fixtures/large_code.rs for code-view / highlighting performance checks.
+﻿# Generate fixtures/large_code.rs for code-view / highlighting performance checks.
 #
 # This script is ASCII-only so Windows PowerShell 5.1 can parse it regardless
 # of the active code page. The generated file is kept below 100 KB so it can be

@@ -21,7 +21,7 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use crate::draw::{self, Clip, Rect};
 use crate::fonts::Fonts;
 use crate::image_cache::{DecodedImage, MermaidKey};
-use crate::media::{content_hash, SharedImages};
+use crate::media::{SharedImages, content_hash};
 use crate::theme::{Color, Theme};
 
 /// Largest raster dimension accepted for one diagram.
@@ -878,15 +878,17 @@ mod tests {
         };
         let theme = Theme::light();
         for source in ["", "unknownDiagram\nA --> B", "pie\n"] {
-            assert!(render_mermaid(
-                &mut fonts,
-                None,
-                source,
-                &theme,
-                theme.base_font_size,
-                800.0,
-            )
-            .is_err());
+            assert!(
+                render_mermaid(
+                    &mut fonts,
+                    None,
+                    source,
+                    &theme,
+                    theme.base_font_size,
+                    800.0,
+                )
+                .is_err()
+            );
         }
     }
 

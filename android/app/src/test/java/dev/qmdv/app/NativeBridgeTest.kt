@@ -40,4 +40,38 @@ class NativeBridgeTest {
             assertEquals(true, json != null && json.contains("html"))
         }
     }
+
+    @Test
+    fun toggleTaskCheckboxFallbackPreservesBomCrlfAndRejectsDrift() {
+        val plain = "- [ ] 日本語\r\n- [X] done\r\n".toByteArray(Charsets.UTF_8)
+        val checked = NativeBridge.toggleTaskCheckboxBytesFallback(plain, 3, true)
+        assertEquals("- [x] 日本語\r\n- [X] done\r\n", checked?.toString(Charsets.UTF_8))
+
+        val unchecked = NativeBridge.toggleTaskCheckboxBytesFallback(checked!!, 3, false)
+        assertEquals("- [ ] 日本語\r\n- [X] done\r\n", unchecked?.toString(Charsets.UTF_8))
+
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + plain
+        val bomUpdated = NativeBridge.toggleTaskCheckboxBytesFallback(bom, 3, true)!!
+        assertEquals(0xEF.toByte(), bomUpdated[0])
+        assertEquals(0xBB.toByte(), bomUpdated[1])
+        assertEquals(0xBF.toByte(), bomUpdated[2])
+        assertEquals(
+            "- [x] 日本語\r\n- [X] done\r\n",
+            String(bomUpdated, 3, bomUpdated.size - 3, Charsets.UTF_8)
+        )
+
+        // Shifted / non-marker offsets must return null without mutating anything.
+        assertNull(NativeBridge.toggleTaskCheckboxBytesFallback(plain, 0, true))
+        assertNull(NativeBridge.toggleTaskCheckboxBytesFallback(plain, -1, true))
+        assertNull(NativeBridge.toggleTaskCheckboxBytesFallback(plain, 999, true))
+    }
+
+    @Test
+    fun sanitizeTabWidthClampsAndDefaults() {
+        assertEquals(4, NativeBridge.sanitizeTabWidth(0))
+        assertEquals(4, NativeBridge.sanitizeTabWidth(-2))
+        assertEquals(2, NativeBridge.sanitizeTabWidth(2))
+        assertEquals(8, NativeBridge.sanitizeTabWidth(8))
+        assertEquals(16, NativeBridge.sanitizeTabWidth(64))
+    }
 }

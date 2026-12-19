@@ -3,11 +3,11 @@
 
 use cosmic_text::{Attrs, Buffer, Metrics, Shaping, Wrap};
 
+use crate::Rect;
 use crate::canvas::CanvasMut;
-use crate::draw::{draw_cached_glyph, Clip};
+use crate::draw::{Clip, draw_cached_glyph};
 use crate::fonts::Fonts;
 use crate::theme::Color;
-use crate::Rect;
 
 /// A single line of UI text with its device-space placement and clip rect.
 pub(crate) struct UiText<'a> {

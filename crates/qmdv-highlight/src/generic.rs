@@ -256,17 +256,23 @@ mod tests {
 
     #[test]
     fn hash_inside_an_identifier_is_not_a_comment() {
-        assert!(kinds("C# is a language")
-            .iter()
-            .all(|(_, k)| *k != GenericKind::Comment));
+        assert!(
+            kinds("C# is a language")
+                .iter()
+                .all(|(_, k)| *k != GenericKind::Comment)
+        );
         assert!(kinds("a#b").iter().all(|(_, k)| *k != GenericKind::Comment));
-        assert!(kinds("$#shell")
-            .iter()
-            .all(|(_, k)| *k != GenericKind::Comment));
+        assert!(
+            kinds("$#shell")
+                .iter()
+                .all(|(_, k)| *k != GenericKind::Comment)
+        );
         // Semicolons are only comments as the first non-space character.
-        assert!(kinds("x = 1; y = 2")
-            .iter()
-            .all(|(_, k)| *k != GenericKind::Comment));
+        assert!(
+            kinds("x = 1; y = 2")
+                .iter()
+                .all(|(_, k)| *k != GenericKind::Comment)
+        );
     }
 
     #[test]
@@ -292,9 +298,11 @@ mod tests {
             );
         }
         // `---` starts with `--` followed by `-`: not a comment either.
-        assert!(kinds("--- horizontal rule")
-            .iter()
-            .all(|(_, kind)| *kind != GenericKind::Comment));
+        assert!(
+            kinds("--- horizontal rule")
+                .iter()
+                .all(|(_, kind)| *kind != GenericKind::Comment)
+        );
     }
 
     #[test]

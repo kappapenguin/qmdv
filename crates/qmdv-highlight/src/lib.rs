@@ -834,9 +834,11 @@ mod tests {
         // A Markdown heading/emphasis uses bold/italic in most themes.
         let (line, spans) = spans_for("# Heading", "markdown", false);
         assert!(!spans.is_empty());
-        assert!(spans
-            .iter()
-            .all(|span| span.text(&line).len() == span.range.len()));
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.text(&line).len() == span.range.len())
+        );
     }
 
     // --- Phase 6e-1: generic colouring for unknown text -----------------
@@ -962,9 +964,10 @@ mod tests {
             .spans_for_line(&single, 0);
         assert_eq!(rows[0], expected);
         // Out-of-range requests still clamp without touching the whole file.
-        assert!(job
-            .spans_for_range(&source, 1_000_000, 1_000_100)
-            .is_empty());
+        assert!(
+            job.spans_for_range(&source, 1_000_000, 1_000_100)
+                .is_empty()
+        );
     }
 
     #[test]

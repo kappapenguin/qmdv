@@ -1,13 +1,14 @@
 //! Bottom search bar: query text, match status and prev/next/close buttons.
 
 use crate::canvas::CanvasMut;
+use qmdv_core::search::SearchOptions;
 
-use crate::draw::{fill_rect, Clip};
-use crate::fonts::Fonts;
-use crate::icons::{draw_icon, Icon};
-use crate::theme::Theme;
-use crate::ui::{draw_text, UiText};
 use crate::Rect;
+use crate::draw::{Clip, fill_rect};
+use crate::fonts::Fonts;
+use crate::icons::{Icon, draw_icon};
+use crate::theme::Theme;
+use crate::ui::{UiText, draw_text};
 
 /// Metrics of the search bar. Colors come from [`Theme`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,9 +45,32 @@ impl SearchBarStyle {
 /// A clickable search-bar button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchBarAction {
+    ToggleCaseSensitive,
+    ToggleWholeWord,
+    ToggleRegex,
     Prev,
     Next,
     Close,
+}
+
+impl SearchBarAction {
+    /// Whether this action is one of the match-option toggles.
+    pub fn is_option_toggle(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleCaseSensitive | Self::ToggleWholeWord | Self::ToggleRegex
+        )
+    }
+
+    /// Short glyph label rendered on option toggle buttons.
+    fn toggle_label(self) -> Option<&'static str> {
+        match self {
+            Self::ToggleCaseSensitive => Some("Aa"),
+            Self::ToggleWholeWord => Some("ab"),
+            Self::ToggleRegex => Some(".*"),
+            Self::Prev | Self::Next | Self::Close => None,
+        }
+    }
 }
 
 /// Geometry of one search-bar frame: query area, status and icon buttons.
@@ -55,19 +79,42 @@ pub struct SearchBarLayout {
     pub rect: Rect,
     pub style: SearchBarStyle,
     pub status: String,
-    /// Buttons right to left: `Prev`, `Next`, `Close` (left to right).
+    /// Right-aligned buttons left to right: `Aa`, `ab`, `.*`, `Prev`, `Next`, `Close`.
     pub buttons: Vec<(SearchBarAction, Rect)>,
     /// Width of the left query area.
     pub text_width: f32,
+    /// Active search matching options (used when drawing toggle state).
+    pub options: SearchOptions,
+    /// Optional syntax error message (e.g. invalid regex), shown instead of status.
+    pub error: Option<String>,
 }
 
 impl SearchBarLayout {
-    /// Lay out the bar for `rect`.
-    ///
-    /// Buttons are right-aligned (Prev, Next, Close from left to right), the
-    /// status text is reserved to their left, and the remaining left area is
-    /// the query text field.
+    /// Lay out the bar for `rect` with default [`SearchOptions`].
     pub fn compute(rect: Rect, style: SearchBarStyle, status: &str, has_matches: bool) -> Self {
+        Self::compute_with_options(
+            rect,
+            style,
+            status,
+            has_matches,
+            SearchOptions::default(),
+            None,
+        )
+    }
+
+    /// Lay out the bar for `rect` with explicit search options and optional error.
+    ///
+    /// Controls are right-aligned: `[Aa] [ab] [.*] [Prev] [Next] [Close]`.
+    /// The status or error text is reserved to their left, and the remaining
+    /// left area is the query text field.
+    pub fn compute_with_options(
+        rect: Rect,
+        style: SearchBarStyle,
+        status: &str,
+        has_matches: bool,
+        options: SearchOptions,
+        error: Option<&str>,
+    ) -> Self {
         let _ = has_matches; // geometry is independent of the match state
         let width = if rect.width.is_finite() {
             rect.width.max(0.0)
@@ -83,35 +130,40 @@ impl SearchBarLayout {
         let padding = style.padding.max(0.0);
         let scale = (height / SearchBarStyle::default().height).clamp(0.5, 4.0);
         let button_size = (height - 8.0 * scale).clamp(12.0 * scale, 40.0 * scale);
+        let toggle_w = (button_size * 1.12).max(button_size);
         let gap = 2.0 * scale;
-        let total_buttons = button_size * 3.0 + gap * 2.0;
+        let group_gap = 6.0 * scale;
+        let total_toggles = toggle_w * 3.0 + gap * 2.0;
+        let total_nav = button_size * 3.0 + gap * 2.0;
+        let total_buttons = total_toggles + group_gap + total_nav;
         let buttons_left = (rect.x + rect.width - padding - total_buttons).max(rect.x + padding);
         let top = rect.y + (height - button_size) * 0.5;
 
-        let mut buttons = Vec::with_capacity(3);
-        for (index, action) in [
+        let mut buttons = Vec::with_capacity(6);
+        let mut cursor_x = buttons_left;
+        for action in [
+            SearchBarAction::ToggleCaseSensitive,
+            SearchBarAction::ToggleWholeWord,
+            SearchBarAction::ToggleRegex,
+        ] {
+            buttons.push((action, Rect::new(cursor_x, top, toggle_w, button_size)));
+            cursor_x += toggle_w + gap;
+        }
+        cursor_x = buttons_left + total_toggles + group_gap;
+        for action in [
             SearchBarAction::Prev,
             SearchBarAction::Next,
             SearchBarAction::Close,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            buttons.push((
-                action,
-                Rect::new(
-                    buttons_left + index as f32 * (button_size + gap),
-                    top,
-                    button_size,
-                    button_size,
-                ),
-            ));
+        ] {
+            buttons.push((action, Rect::new(cursor_x, top, button_size, button_size)));
+            cursor_x += button_size + gap;
         }
 
-        let status_width = if status.is_empty() {
+        let display_status = error.unwrap_or(status);
+        let status_width = if display_status.is_empty() {
             0.0
         } else {
-            estimate_text_width(status, style.font_size)
+            estimate_text_width(display_status, style.font_size)
         };
         let status_reserve = if status_width > 0.0 {
             status_width + padding
@@ -126,12 +178,14 @@ impl SearchBarLayout {
             status: status.to_owned(),
             buttons,
             text_width,
+            options,
+            error: error.map(str::to_owned),
         }
     }
 
     /// Classify a click at device-space `(x, y)`.
     ///
-    /// Prev/Next only report while `has_matches`, Close always does.
+    /// Option toggles and Close always respond; Prev/Next only report while `has_matches`.
     pub fn hit(&self, x: f32, y: f32, has_matches: bool) -> Option<SearchBarAction> {
         let rect = self.rect;
         if !x.is_finite()
@@ -144,7 +198,8 @@ impl SearchBarLayout {
             return None;
         }
         for (action, button) in &self.buttons {
-            let enabled = *action == SearchBarAction::Close || has_matches;
+            let enabled =
+                *action == SearchBarAction::Close || action.is_option_toggle() || has_matches;
             if !enabled {
                 continue;
             }
@@ -260,9 +315,11 @@ pub fn draw_search_bar(
         }
     }
 
-    // Status text immediately left of the buttons.
-    if !layout.status.is_empty() {
-        let width = estimate_text_width(&layout.status, style.font_size);
+    // Status (or regex error) text immediately left of the buttons.
+    let display_status = layout.error.as_deref().unwrap_or(layout.status.as_str());
+    let status_is_error = layout.error.is_some() || layout.status == "見つかりません";
+    if !display_status.is_empty() {
+        let width = estimate_text_width(display_status, style.font_size);
         let first_button = layout.buttons.first().map(|(_, rect)| *rect);
         if let Some(first) = first_button {
             // Never draw the status over the sidebar when the bar is narrow.
@@ -274,11 +331,11 @@ pub fn draw_search_bar(
                     fonts,
                     canvas,
                     UiText {
-                        text: &layout.status,
+                        text: display_status,
                         x,
                         y: text_y,
                         font_size: style.font_size,
-                        color: if layout.status == "見つかりません" {
+                        color: if status_is_error {
                             theme.tab_error
                         } else {
                             theme.sidebar_dir
@@ -290,8 +347,82 @@ pub fn draw_search_bar(
         }
     }
 
-    // Prev / Next / Close icon buttons.
+    // Option toggles (`Aa`, `ab`, `.*`) and Prev / Next / Close icon buttons.
     for (action, button) in &layout.buttons {
+        if let Some(label) = action.toggle_label() {
+            let active = match action {
+                SearchBarAction::ToggleCaseSensitive => layout.options.case_sensitive,
+                SearchBarAction::ToggleWholeWord => layout.options.whole_word,
+                SearchBarAction::ToggleRegex => layout.options.regex,
+                _ => false,
+            };
+            let button_clip = Clip::from_rect(*button, canvas);
+            if active {
+                fill_rect(
+                    canvas,
+                    button.x,
+                    button.y,
+                    button.width,
+                    button.height,
+                    theme.link,
+                    &button_clip,
+                );
+            } else if hover == Some(*action) {
+                fill_rect(
+                    canvas,
+                    button.x,
+                    button.y,
+                    button.width,
+                    button.height,
+                    theme.toolbar_hover_bg,
+                    &button_clip,
+                );
+            } else {
+                fill_rect(
+                    canvas,
+                    button.x,
+                    button.y,
+                    button.width,
+                    button.height,
+                    theme.search_bar_border,
+                    &button_clip,
+                );
+                if button.width > 2.0 && button.height > 2.0 {
+                    fill_rect(
+                        canvas,
+                        button.x + 1.0,
+                        button.y + 1.0,
+                        button.width - 2.0,
+                        button.height - 2.0,
+                        theme.search_bar_bg,
+                        &button_clip,
+                    );
+                }
+            }
+            let toggle_font = (style.font_size * 0.85).max(9.0);
+            let label_w = estimate_text_width(label, toggle_font);
+            let label_h = (toggle_font * 1.3).max(1.0);
+            let fg = if active {
+                crate::theme::Color::rgb(0xff, 0xff, 0xff)
+            } else if hover == Some(*action) {
+                theme.toolbar_active_text
+            } else {
+                theme.search_bar_text
+            };
+            draw_text(
+                fonts,
+                canvas,
+                UiText {
+                    text: label,
+                    x: button.x + (button.width - label_w) * 0.5,
+                    y: button.y + (button.height - label_h) * 0.5,
+                    font_size: toggle_font,
+                    color: fg,
+                    clip: *button,
+                },
+            );
+            continue;
+        }
         let enabled = *action == SearchBarAction::Close || has_matches;
         if enabled && hover == Some(*action) {
             let button_clip = Clip::from_rect(*button, canvas);
@@ -309,6 +440,7 @@ pub fn draw_search_bar(
             SearchBarAction::Prev => Icon::ChevronUp,
             SearchBarAction::Next => Icon::ChevronDown,
             SearchBarAction::Close => Icon::Close,
+            _ => continue,
         };
         let color = if !enabled {
             theme.toolbar_disabled
@@ -371,10 +503,13 @@ mod tests {
     #[test]
     fn buttons_are_inside_the_rect_without_overlapping() {
         let layout = layout(600.0, "3/10");
-        assert_eq!(layout.buttons.len(), 3);
+        assert_eq!(layout.buttons.len(), 6);
         assert_eq!(
             layout.buttons.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
             vec![
+                SearchBarAction::ToggleCaseSensitive,
+                SearchBarAction::ToggleWholeWord,
+                SearchBarAction::ToggleRegex,
                 SearchBarAction::Prev,
                 SearchBarAction::Next,
                 SearchBarAction::Close
@@ -406,18 +541,36 @@ mod tests {
                 button.y + button.height * 0.5,
             )
         };
-        let (prev, next, close) = (
+        let (case_btn, word_btn, regex_btn, prev, next, close) = (
             layout.buttons[0].1,
             layout.buttons[1].1,
             layout.buttons[2].1,
+            layout.buttons[3].1,
+            layout.buttons[4].1,
+            layout.buttons[5].1,
         );
+        let (ax, ay) = center(case_btn);
+        let (wx, wy) = center(word_btn);
+        let (rx, ry) = center(regex_btn);
         let (px, py) = center(prev);
         let (nx, ny) = center(next);
         let (cx, cy) = center(close);
+        assert_eq!(
+            layout.hit(ax, ay, false),
+            Some(SearchBarAction::ToggleCaseSensitive)
+        );
+        assert_eq!(
+            layout.hit(wx, wy, false),
+            Some(SearchBarAction::ToggleWholeWord)
+        );
+        assert_eq!(
+            layout.hit(rx, ry, false),
+            Some(SearchBarAction::ToggleRegex)
+        );
         assert_eq!(layout.hit(px, py, true), Some(SearchBarAction::Prev));
         assert_eq!(layout.hit(nx, ny, true), Some(SearchBarAction::Next));
         assert_eq!(layout.hit(cx, cy, true), Some(SearchBarAction::Close));
-        // Without matches, prev/next are inert but close still works.
+        // Without matches, prev/next are inert but toggles and close still work.
         assert_eq!(layout.hit(px, py, false), None);
         assert_eq!(layout.hit(nx, ny, false), None);
         assert_eq!(layout.hit(cx, cy, false), Some(SearchBarAction::Close));

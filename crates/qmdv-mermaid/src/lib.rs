@@ -23,9 +23,9 @@ pub mod parser;
 
 pub use crate::ast::*;
 pub use crate::layout::{
-    layout_diagram, scale_layout, ApproxMeasurer, DiagramLayout, GanttBar, GroupFrame, LayoutEdge,
-    LayoutGroup, LayoutNode, LegendItem, Lifeline, PieGeometry, PieSliceGeom, PointF, RectF,
-    TextMeasurer, TextRole, TextRun,
+    ApproxMeasurer, DiagramLayout, GanttBar, GroupFrame, LayoutEdge, LayoutGroup, LayoutNode,
+    LegendItem, Lifeline, PieGeometry, PieSliceGeom, PointF, RectF, TextMeasurer, TextRole,
+    TextRun, layout_diagram, scale_layout,
 };
 pub use crate::parser::parse;
 

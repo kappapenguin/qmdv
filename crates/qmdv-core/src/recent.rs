@@ -5,19 +5,159 @@
 //! best-effort basis so the same file recorded through different spellings
 //! (`.\a.md`, `a.md`, …) produces a single entry.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of entries kept in a [`RecentHistory`].
 pub const MAX_RECENT_ENTRIES: usize = 30;
 
+/// Strip a Windows verbatim path prefix (`\\?\`) for display and storage.
+///
+/// * `\\?\UNC\server\share\...` becomes `\\server\share\...`
+/// * `\\?\C:\Users\...` becomes `C:\Users\...`
+///
+/// Paths without a verbatim prefix are returned unchanged. Both slash
+/// conventions are accepted so the helper behaves the same in tests on every
+/// platform.
+pub fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"//?/UNC/"))
+    {
+        return format!(r"\\{}", rest.replace('/', "\\"));
+    }
+    if let Some(rest) = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix(r"//?/"))
+    {
+        return rest.to_owned();
+    }
+    text.into_owned()
+}
+
+/// [`display_path`] as a `PathBuf`, used when recording or loading history.
+fn strip_verbatim_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    let stripped = display_path(path.as_path());
+    if stripped == text {
+        path
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
 /// One remembered document or folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentEntry {
     pub path: PathBuf,
     pub is_dir: bool,
+}
+
+/// A directory-grouped slice of the recent history.
+///
+/// The persisted `recent.json` format stays a flat `Vec<RecentEntry>`; groups
+/// are derived on demand by [`group_recent_entries`] for the start view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentGroup {
+    /// Directory used as the group header (clicking it opens this folder).
+    pub directory: PathBuf,
+    /// Index into the input slice of the most recent entry in this group.
+    pub first_index: usize,
+    /// Entries in this group, preserving their recency order.
+    pub entries: Vec<RecentEntry>,
+    /// Original input index for each entry in [`RecentGroup::entries`].
+    pub indices: Vec<usize>,
+}
+
+/// Group `entries` by parent directory while preserving recency order.
+///
+/// * Files are grouped under their parent directory.
+/// * A directory `D` that has other recent entries directly inside it joins
+///   group `D` (so the header and the folder row both open `D`).
+/// * A directory without recent children is listed as a folder row under its
+///   parent directory's group instead of getting a redundant header of its own.
+/// * Groups are ordered by the most recent entry they contain; entries inside
+///   each group keep their original order. [`RecentGroup::indices`] maps every
+///   row back to the original `entries` index.
+pub fn group_recent_entries(entries: &[RecentEntry]) -> Vec<RecentGroup> {
+    // Directory keys that own at least one other recent entry.
+    let mut directories_with_children: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for entry in entries {
+        if let Some(parent) = entry.path.parent() {
+            directories_with_children.insert(crate::tree::path_key(parent));
+        }
+    }
+
+    let mut groups: Vec<RecentGroup> = Vec::new();
+    let mut group_by_key: HashMap<String, usize> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let directory = if entry.is_dir {
+            let own_key = crate::tree::path_key(&entry.path);
+            if directories_with_children.contains(&own_key) {
+                entry.path.clone()
+            } else {
+                entry
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| entry.path.clone())
+            }
+        } else {
+            entry
+                .path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default()
+        };
+        let key = crate::tree::path_key(&directory);
+        let group_index = match group_by_key.get(&key) {
+            Some(group) => *group,
+            None => {
+                let created = groups.len();
+                groups.push(RecentGroup {
+                    directory,
+                    first_index: index,
+                    entries: Vec::new(),
+                    indices: Vec::new(),
+                });
+                group_by_key.insert(key, created);
+                created
+            }
+        };
+        // `first_index` is the earliest (most recent) input index.
+        groups[group_index].entries.push(entry.clone());
+        groups[group_index].indices.push(index);
+    }
+    // A group header already opens its directory, so showing a separate folder
+    // row for the group directory itself when the group also contains child
+    // files would be a redundant duplicate. Keep it when the group has only
+    // folder entries (so folders without recent files stay reachable).
+    for group in &mut groups {
+        if !group.entries.iter().any(|entry| !entry.is_dir) {
+            continue;
+        }
+        let mut kept_entries = Vec::with_capacity(group.entries.len());
+        let mut kept_indices = Vec::with_capacity(group.indices.len());
+        for (entry, index) in group
+            .entries
+            .iter()
+            .cloned()
+            .zip(group.indices.iter().copied())
+        {
+            if entry.is_dir && same_path(&entry.path, &group.directory) {
+                continue;
+            }
+            kept_entries.push(entry);
+            kept_indices.push(index);
+        }
+        group.entries = kept_entries;
+        group.indices = kept_indices;
+    }
+    groups
 }
 
 /// Ordered most-recent-first access history.
@@ -51,7 +191,7 @@ impl RecentHistory {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let entry = RecentEntry {
             is_dir: canonical.is_dir(),
-            path: canonical,
+            path: strip_verbatim_path(canonical),
         };
         let previous = self.entries.clone();
         if let Some(index) = self
@@ -84,9 +224,13 @@ impl RecentHistory {
         if text.trim().is_empty() {
             return RecentHistory::default();
         }
-        let Ok(entries) = serde_json::from_str::<Vec<RecentEntry>>(text) else {
+        let Ok(mut entries) = serde_json::from_str::<Vec<RecentEntry>>(text) else {
             return RecentHistory::default();
         };
+        for entry in &mut entries {
+            let path = std::mem::take(&mut entry.path);
+            entry.path = strip_verbatim_path(path);
+        }
         let mut history = RecentHistory { entries };
         history.entries.truncate(MAX_RECENT_ENTRIES);
         history.remove_missing();
@@ -107,7 +251,7 @@ impl RecentHistory {
         }
         let json = serde_json::to_string_pretty(&self.entries)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let temporary = temporary_save_path(path);
+        let temporary = crate::settings::temporary_save_path_with_default(path, "recent.json");
         if let Err(error) = std::fs::write(&temporary, json.as_bytes()) {
             let _ = std::fs::remove_file(&temporary);
             return Err(error);
@@ -132,23 +276,6 @@ pub fn load_default() -> RecentHistory {
     match recent_path() {
         Some(path) => RecentHistory::load(&path),
         None => RecentHistory::default(),
-    }
-}
-
-/// Per-process counter that keeps concurrent temporary saves apart.
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Path of a uniquely named temporary file beside `path`.
-fn temporary_save_path(path: &Path) -> PathBuf {
-    let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "recent.json".to_owned());
-    let temporary = format!("{file_name}.{}.{sequence}.tmp", std::process::id());
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temporary),
-        _ => PathBuf::from(temporary),
     }
 }
 
@@ -191,6 +318,10 @@ mod tests {
         path
     }
 
+    fn stored(path: &Path) -> PathBuf {
+        strip_verbatim_path(path.canonicalize().expect("canonicalize"))
+    }
+
     #[test]
     fn record_dedups_and_moves_to_front() {
         let dir = temp_dir("dedup");
@@ -201,11 +332,11 @@ mod tests {
         assert!(history.record(&a));
         assert_eq!(history.entries().len(), 1);
         assert!(history.record(&b));
-        assert_eq!(history.entries()[0].path, b.canonicalize().unwrap());
+        assert_eq!(history.entries()[0].path, stored(&b));
         assert!(history.record(&a));
         assert_eq!(history.entries().len(), 2, "no duplicate entries");
-        assert_eq!(history.entries()[0].path, a.canonicalize().unwrap());
-        assert_eq!(history.entries()[1].path, b.canonicalize().unwrap());
+        assert_eq!(history.entries()[0].path, stored(&a));
+        assert_eq!(history.entries()[1].path, stored(&b));
 
         // Recording the same path again does not change the list.
         assert!(!history.record(&a));
@@ -253,7 +384,7 @@ mod tests {
         }
         assert_eq!(history.entries().len(), MAX_RECENT_ENTRIES);
         let newest = dir.join(format!("f{}.md", MAX_RECENT_ENTRIES + 4));
-        assert_eq!(history.entries()[0].path, newest.canonicalize().unwrap());
+        assert_eq!(history.entries()[0].path, stored(&newest));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -328,7 +459,177 @@ mod tests {
 
         let loaded = RecentHistory::load(&path);
         assert_eq!(loaded.entries().len(), 1);
-        assert_eq!(loaded.entries()[0].path, kept.canonicalize().unwrap());
+        assert_eq!(loaded.entries()[0].path, stored(&kept));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Users\wakuk\docs\a.md")),
+            r"C:\Users\wakuk\docs\a.md"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\docs\a.md")),
+            r"\\server\share\docs\a.md"
+        );
+        // Forward-slash spellings are handled as well.
+        assert_eq!(
+            display_path(Path::new("//?/C:/Users/wakuk/a.md")),
+            "C:/Users/wakuk/a.md"
+        );
+        assert_eq!(
+            display_path(Path::new("//?/UNC/server/share/a.md")),
+            r"\\server\share\a.md"
+        );
+        // Ordinary paths are untouched.
+        assert_eq!(
+            display_path(Path::new(r"C:\Users\wakuk\a.md")),
+            r"C:\Users\wakuk\a.md"
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_path_cleans_recorded_and_loaded_paths() {
+        assert_eq!(
+            strip_verbatim_path(PathBuf::from(r"\\?\C:\Users\wakuk\docs\a.md")),
+            PathBuf::from(r"C:\Users\wakuk\docs\a.md")
+        );
+        assert_eq!(strip_verbatim_path(PathBuf::from(r"\\?\")), PathBuf::new());
+
+        // Older `recent.json` files containing `\\?\` paths load cleanly.
+        let dir = temp_dir("load-verbatim");
+        let file = make_file(&dir, "a.md");
+        let canonical = std::fs::canonicalize(&file).expect("canonicalize");
+        let expected = PathBuf::from(display_path(&canonical));
+        let path = dir.join("recent.json");
+        let raw = vec![RecentEntry {
+            path: canonical,
+            is_dir: false,
+        }];
+        let body = serde_json::to_string(&raw).expect("serialize");
+        std::fs::write(&path, body.as_bytes()).expect("write recent");
+        let loaded = RecentHistory::load(&path);
+        assert_eq!(loaded.entries().len(), 1);
+        let text = loaded.entries()[0].path.to_string_lossy();
+        assert!(
+            !text.contains(r"\\?\"),
+            "verbatim prefix leaked into loaded history: {text}"
+        );
+        assert_eq!(loaded.entries()[0].path, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn entry(path: &str, is_dir: bool) -> RecentEntry {
+        RecentEntry {
+            path: PathBuf::from(path),
+            is_dir,
+        }
+    }
+
+    #[test]
+    fn grouping_collects_files_under_their_parent_directory_in_recency_order() {
+        let entries = vec![
+            entry("C:/docs/b.md", false),
+            entry("C:/other/x.md", false),
+            entry("C:/docs/a.md", false),
+        ];
+        let groups = group_recent_entries(&entries);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].directory, PathBuf::from("C:/docs"));
+        assert_eq!(groups[0].first_index, 0);
+        assert_eq!(groups[0].indices, vec![0, 2]);
+        assert_eq!(groups[0].entries[0].path, PathBuf::from("C:/docs/b.md"));
+        assert_eq!(groups[0].entries[1].path, PathBuf::from("C:/docs/a.md"));
+        assert_eq!(groups[1].directory, PathBuf::from("C:/other"));
+        assert_eq!(groups[1].indices, vec![1]);
+        assert!(group_recent_entries(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_directory_and_its_files_share_one_group() {
+        let entries = vec![
+            entry("C:/docs", true),
+            entry("C:/docs/a.md", false),
+            entry("C:/docs/sub", true),
+            entry("C:/docs/sub/c.md", false),
+        ];
+        let groups = group_recent_entries(&entries);
+        assert_eq!(groups.len(), 2);
+        // The parent directory was the most recent entry, so its group leads
+        // and contains its directly-contained files. The redundant folder row
+        // for the group directory itself is dropped once the group has files.
+        assert_eq!(groups[0].directory, PathBuf::from("C:/docs"));
+        assert_eq!(groups[0].first_index, 0);
+        assert_eq!(groups[0].indices, vec![1]);
+        assert_eq!(groups[0].entries.len(), 1);
+        assert!(!groups[0].entries[0].is_dir);
+        assert_eq!(groups[1].directory, PathBuf::from("C:/docs/sub"));
+        assert_eq!(groups[1].first_index, 2);
+        assert_eq!(groups[1].indices, vec![3]);
+        assert_eq!(groups[1].entries.len(), 1);
+        assert!(!groups[1].entries[0].is_dir);
+    }
+
+    #[test]
+    fn a_group_with_only_folder_entries_keeps_its_folder_rows() {
+        let entries = vec![entry("C:/docs", true), entry("C:/docs/sub", true)];
+        let groups = group_recent_entries(&entries);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].directory, PathBuf::from("C:/docs"));
+        // No child files: both folder rows stay reachable.
+        assert_eq!(groups[0].indices, vec![0, 1]);
+        assert!(groups[0].entries.iter().all(|entry| entry.is_dir));
+    }
+
+    #[test]
+    fn a_directory_without_child_files_lands_under_its_parent_group() {
+        let entries = vec![
+            entry("C:/docs/sub", true),
+            entry("C:/docs/readme.md", false),
+        ];
+        let groups = group_recent_entries(&entries);
+        assert_eq!(groups.len(), 1, "no duplicate group for the folder");
+        assert_eq!(groups[0].directory, PathBuf::from("C:/docs"));
+        assert_eq!(groups[0].indices, vec![0, 1]);
+        assert!(groups[0].entries[0].is_dir);
+        assert!(!groups[0].entries[1].is_dir);
+    }
+
+    #[test]
+    fn a_child_entry_before_its_directory_still_orders_by_recency() {
+        let entries = vec![
+            entry("C:/docs/a.md", false),
+            entry("C:/docs", true),
+            entry("C:/docs/b.md", false),
+        ];
+        let groups = group_recent_entries(&entries);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].directory, PathBuf::from("C:/docs"));
+        assert_eq!(groups[0].first_index, 0);
+        // The directory entry at index 1 is redundant with the C:/docs header.
+        assert_eq!(groups[0].indices, vec![0, 2]);
+    }
+
+    #[test]
+    fn the_persisted_json_format_stays_a_flat_entry_array() {
+        let dir = temp_dir("json-shape");
+        let path = dir.join("recent.json");
+        let file = make_file(&dir, "a.md");
+        let mut history = RecentHistory::default();
+        history.record(&file);
+        history.save(&path).expect("save");
+        let json = std::fs::read_to_string(&path).expect("read json");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("json");
+        let array = parsed.as_array().expect("top-level array");
+        assert_eq!(array.len(), 1);
+        assert!(array[0].get("path").is_some());
+        assert_eq!(
+            array[0].get("is_dir"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        let reloaded = RecentHistory::load(&path);
+        assert_eq!(reloaded.entries(), history.entries());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

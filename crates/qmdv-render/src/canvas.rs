@@ -276,7 +276,7 @@ impl CanvasSize for tiny_skia::Pixmap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::draw::{fill_rect, Clip};
+    use crate::draw::{Clip, fill_rect};
 
     #[test]
     fn fill_sets_every_pixel() {

@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use qmdv_core::search::SearchQuery;
+use qmdv_core::search::{SearchOptions, SearchQuery};
 
 use crate::layout::{Fragment, Line};
 
@@ -70,10 +70,11 @@ pub struct CurrentMatch<'a> {
 pub struct Highlights<'a> {
     /// User text selection (semi-transparent highlight).
     pub selection: Option<Selection>,
-    /// Search query; all case-insensitive matches are highlighted. The folded
-    /// form lives in [`SearchQuery`], so per-fragment highlighting does not
-    /// lowercase the query again.
+    /// Search query; all matches obeying [`Highlights::search_options`] are
+    /// highlighted.
     pub query: Option<&'a SearchQuery>,
+    /// Matching options (`case_sensitive`, `whole_word`, `regex`).
+    pub search_options: SearchOptions,
     /// The match the search cursor is on, drawn with a stronger color.
     pub current: Option<CurrentMatch<'a>>,
     /// Scroll-stable selection in document coordinates (anchor, focus).
@@ -108,7 +109,7 @@ fn line_at(lines: &[Line], x: f32, y: f32) -> Option<usize> {
             return Some(index);
         }
         let distance = if x < left { left - x } else { x - right };
-        if nearest.map_or(true, |(_, best)| distance < best) {
+        if nearest.is_none_or(|(_, best)| distance < best) {
             nearest = Some((index, distance));
         }
     }
@@ -240,11 +241,7 @@ pub fn selection_span(
     };
     from = from.max(fragment.byte_range.start);
     to = to.min(fragment.byte_range.end);
-    if to <= from {
-        None
-    } else {
-        Some((from, to))
-    }
+    if to <= from { None } else { Some((from, to)) }
 }
 
 /// Extract the selected text from a layout snapshot.
@@ -594,12 +591,76 @@ pub fn select_all(lines: &[Line]) -> Option<Selection> {
     })
 }
 
+/// Extract `(start_block, start_plain, end_block, end_plain)` from a selection
+/// across laid-out Markdown lines whose fragments carry [`Fragment::source_span`].
+///
+/// Returns `None` if no fragment inside the selection carries a source mapping.
+pub fn markdown_source_span(
+    lines: &[Line],
+    selection: &Selection,
+) -> Option<(usize, usize, usize, usize)> {
+    let (start, end) = selection.ordered();
+    if start == end {
+        return None;
+    }
+    let mut first: Option<(usize, usize)> = None;
+    let mut last: Option<(usize, usize)> = None;
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line_idx < start.line || line_idx > end.line {
+            continue;
+        }
+        for (frag_idx, frag) in line.fragments.iter().enumerate() {
+            if line_idx == start.line && frag_idx < start.frag {
+                continue;
+            }
+            if line_idx == end.line && frag_idx > end.frag {
+                continue;
+            }
+            let Some((block_id, ref plain_range)) = frag.source_span else {
+                continue;
+            };
+            let frag_start = frag.byte_range.start;
+            let frag_end = frag.byte_range.end;
+            let sel_start = if line_idx == start.line && frag_idx == start.frag {
+                start.byte.clamp(frag_start, frag_end)
+            } else {
+                frag_start
+            };
+            let sel_end = if line_idx == end.line && frag_idx == end.frag {
+                end.byte.clamp(frag_start, frag_end)
+            } else {
+                frag_end
+            };
+            if sel_start >= sel_end {
+                continue;
+            }
+            let rel_start = sel_start - frag_start;
+            let rel_end = sel_end - frag_start;
+            let plain_len = plain_range.end.saturating_sub(plain_range.start);
+            let p_start = plain_range.start + rel_start.min(plain_len);
+            let p_end = plain_range.start + rel_end.min(plain_len);
+            if first.is_none() {
+                first = Some((block_id, p_start));
+            }
+            last = Some((block_id, p_end));
+        }
+    }
+
+    let (start_block, start_plain) = first?;
+    let (end_block, end_plain) = last?;
+    if start_block > end_block || (start_block == end_block && start_plain >= end_plain) {
+        return None;
+    }
+    Some((start_block, start_plain, end_block, end_plain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Fonts;
     use crate::layout::layout_lines;
     use crate::theme::Theme;
-    use crate::Fonts;
     use qmdv_core::doc::Document;
 
     fn fonts() -> Option<Fonts> {
@@ -745,12 +806,14 @@ mod tests {
             logical,
             soft_break: false,
             x_range: None,
+            h_region: None,
             fragments: vec![Fragment {
                 text: text.to_owned(),
                 byte_range: 0..text.len(),
                 style: Default::default(),
                 link: None,
                 glyphs: Vec::new(),
+                source_span: None,
             }],
             background: None,
             left_bars: Vec::new(),

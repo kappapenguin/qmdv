@@ -2,11 +2,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-        qmdv is a fully offline, read-only viewer. No INTERNET permission is
-        declared: even if the WebView tried to reach the network, the OS denies
-        it. `WebViewAssetLoader` serves the bundled Mermaid/KaTeX files from the
-        app's own asset directory through the local appassets origin.
+        qmdv is a read-only viewer. INTERNET is used ONLY by the in-app
+        RemoteImageFetcher behind the /remote-media/ proxy when the user keeps
+        "load_remote_images" enabled; the WebView itself still has no direct
+        external network access (QmdvWebViewClient returns 403 for every
+        non-appassets origin, and page CSP is img-src 'self' data:).
+        `WebViewAssetLoader` serves bundled Mermaid/KaTeX/assets through the
+        local appassets origin.
     -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
@@ -16,7 +21,7 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Qmdv"
-        android:usesCleartextTraffic="false">
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
@@ -61,6 +66,117 @@
                 <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.markdown" />
                 <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.mdx" />
                 <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.txt" />
+            </intent-filter>
+
+            <!-- Standalone images: every image/* MIME, including formats that
+                 are transparently transcoded to PNG by the host. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="image/*" />
+            </intent-filter>
+
+            <!-- File managers often report `application/octet-stream` for
+                 images too: match the supported image extensions explicitly,
+                 including upper-case and multi-dot names (`photo.PNG`,
+                 `scan.v2.JPG`). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:scheme="content"
+                    android:host="*"
+                    android:mimeType="application/octet-stream" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.png" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Png" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.PNG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.jpg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Jpg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.JPG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.jpeg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Jpeg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.JPEG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.webp" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Webp" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.WEBP" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.gif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Gif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.GIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.svg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Svg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.SVG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.png" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Png" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.PNG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.jpg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Jpg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.JPG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.jpeg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Jpeg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.JPEG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.webp" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Webp" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.WEBP" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.gif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Gif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.GIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.svg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Svg" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.SVG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.bmp" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Bmp" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.BMP" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.ico" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Ico" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.ICO" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.tif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Tif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.TIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.tiff" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Tiff" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.TIFF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.avif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Avif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.AVIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.heic" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Heic" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.HEIC" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.heif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Heif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.HEIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.jfif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Jfif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.JFIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.apng" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.Apng" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.APNG" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.bmp" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Bmp" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.BMP" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.ico" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Ico" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.ICO" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.tif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Tif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.TIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.tiff" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Tiff" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.TIFF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.avif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Avif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.AVIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.heic" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Heic" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.HEIC" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.heif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Heif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.HEIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.jfif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Jfif" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.JFIF" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.apng" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.Apng" />
+                <data android:scheme="content" android:host="*" android:pathPattern=".*\\..*\\.APNG" />
             </intent-filter>
         </activity>
     </application>

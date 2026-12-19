@@ -648,9 +648,11 @@ mod tests {
         ));
         assert!(tokens[0].has_attr("open"));
         assert_eq!(tokens[0].attr("class"), Some("x"));
-        assert!(tokens
-            .iter()
-            .any(|token| matches!(token.kind, TokenKind::Text) && token.raw.contains("hi")));
+        assert!(
+            tokens
+                .iter()
+                .any(|token| matches!(token.kind, TokenKind::Text) && token.raw.contains("hi"))
+        );
         assert_eq!(
             decode_entities("a &amp; b &#65; &bogus;"),
             "a & b A &bogus;"

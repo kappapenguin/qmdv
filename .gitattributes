@@ -1,6 +1,11 @@
 # Normalize text files to LF and mark binary artifacts so Git never mangles them.
 * text=auto eol=lf
 
+# Windows scripts stay CRLF (UTF-8 BOM for .ps1, no BOM for .bat/.cmd).
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
 *.exe binary
 *.apk binary
 *.aab binary

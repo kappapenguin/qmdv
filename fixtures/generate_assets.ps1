@@ -1,4 +1,4 @@
-# Regenerates the small binary fixtures used by fixtures/sample4.md.
+﻿# Regenerates the small binary fixtures used by fixtures/sample4.md.
 # Run from the repository root: powershell -ExecutionPolicy Bypass -File fixtures/generate_assets.ps1
 $ErrorActionPreference = "Stop"
 $assets = Join-Path $PSScriptRoot "assets"

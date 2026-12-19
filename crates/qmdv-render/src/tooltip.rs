@@ -6,11 +6,11 @@
 
 use crate::canvas::CanvasMut;
 
-use crate::draw::{fill_rect, Clip};
+use crate::Rect;
+use crate::draw::{Clip, fill_rect};
 use crate::fonts::Fonts;
 use crate::theme::Theme;
 use crate::ui::{draw_text, estimate_text_width};
-use crate::Rect;
 
 /// Metrics of a tooltip. Colors come from [`Theme`] at draw time.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,11 +59,7 @@ pub struct Tooltip {
 }
 
 fn finite_or(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() {
-        value
-    } else {
-        fallback
-    }
+    if value.is_finite() { value } else { fallback }
 }
 
 /// Compute a tooltip box anchored to `anchor`.

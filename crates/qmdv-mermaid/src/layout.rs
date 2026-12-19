@@ -1689,9 +1689,11 @@ mod tests {
             assert!(node.rect.x >= 0.0 && node.rect.y >= 0.0);
         }
         // Start of each edge lies on the source node, end on the target node.
-        assert!(layout.nodes[0]
-            .rect
-            .contains(layout.edges[0].points[0].x, layout.edges[0].points[0].y));
+        assert!(
+            layout.nodes[0]
+                .rect
+                .contains(layout.edges[0].points[0].x, layout.edges[0].points[0].y)
+        );
         assert!(layout.nodes[1].rect.contains(
             layout.edges[0].points.last().unwrap().x,
             layout.edges[0].points.last().unwrap().y
@@ -1706,10 +1708,12 @@ mod tests {
         );
         assert!(layout.height > 0.0);
         assert!(layout.texts.iter().any(|text| text.text == "開始"));
-        assert!(layout
-            .texts
-            .iter()
-            .any(|text| text.text == "はい" && text.role == TextRole::EdgeLabel));
+        assert!(
+            layout
+                .texts
+                .iter()
+                .any(|text| text.text == "はい" && text.role == TextRole::EdgeLabel)
+        );
     }
 
     #[test]
@@ -1748,10 +1752,12 @@ mod tests {
         for node in &layout.nodes[..2] {
             assert!(frame.x <= node.rect.x && frame.right() >= node.rect.right());
         }
-        assert!(layout
-            .texts
-            .iter()
-            .any(|text| text.text == "グループ" && text.role == TextRole::GroupTitle));
+        assert!(
+            layout
+                .texts
+                .iter()
+                .any(|text| text.text == "グループ" && text.role == TextRole::GroupTitle)
+        );
     }
 
     #[test]
@@ -1780,10 +1786,12 @@ mod tests {
             .find(|group| group.kind == GroupFrame::Sequence)
             .expect("frame");
         assert!(frame.rect.h > 20.0);
-        assert!(layout
-            .texts
-            .iter()
-            .any(|text| text.text.contains("繰り返し")));
+        assert!(
+            layout
+                .texts
+                .iter()
+                .any(|text| text.text.contains("繰り返し"))
+        );
     }
 
     #[test]

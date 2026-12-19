@@ -6,8 +6,8 @@
 
 use std::collections::HashMap;
 
-use crate::ast::*;
 use crate::MermaidError;
+use crate::ast::*;
 
 /// A parsed diagram plus its source (the source is kept by the caller; this is
 /// only used by tests and the public convenience wrapper).
@@ -1073,10 +1073,12 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].text, "要求");
         assert_eq!(messages[1].style, MessageStyle::DottedArrow);
-        assert!(chart
-            .events
-            .iter()
-            .any(|event| matches!(event, SeqEvent::Note(note) if note.text == "メモ")));
+        assert!(
+            chart
+                .events
+                .iter()
+                .any(|event| matches!(event, SeqEvent::Note(note) if note.text == "メモ"))
+        );
         assert!(chart.events.iter().any(|event| matches!(
             event,
             SeqEvent::GroupStart {
@@ -1097,10 +1099,12 @@ mod tests {
         assert_eq!(chart.states.len(), 4);
         assert_eq!(chart.transitions.len(), 3);
         assert_eq!(chart.transitions[1].label.as_deref(), Some("start"));
-        assert!(chart
-            .states
-            .iter()
-            .any(|state| state.shape == NodeShape::Circle && state.label.is_empty()));
+        assert!(
+            chart
+                .states
+                .iter()
+                .any(|state| state.shape == NodeShape::Circle && state.label.is_empty())
+        );
     }
 
     #[test]

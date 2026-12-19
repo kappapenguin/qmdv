@@ -7,9 +7,9 @@
 
 use crate::canvas::CanvasMut;
 
-use crate::draw::{blend_pixel, Clip};
-use crate::theme::{Color, Theme};
 use crate::Rect;
+use crate::draw::{Clip, blend_pixel};
+use crate::theme::{Color, Theme};
 
 /// Radius of the indicator disc in physical pixels.
 pub const AUTOSCROLL_INDICATOR_RADIUS: f32 = 18.0;

@@ -4,6 +4,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
 import java.util.Locale
 
@@ -19,7 +20,11 @@ data class SavedRecent(
     val uri: String,
     val name: String,
     val isFolder: Boolean,
-    val openedAtMs: Long
+    val openedAtMs: Long,
+    /** Display label of the parent folder; never used as the grouping key. */
+    val parentDir: String = "",
+    /** Stable parent-directory grouping key. */
+    val parentKey: String = ""
 )
 
 /** Everything that survives a process death / relaunch. */
@@ -41,12 +46,19 @@ data class SessionState(
  */
 object SessionStore {
 
-    const val FILE_NAME = "session_v1.json"
+    const val FILE_NAME = "session.json"
+    const val VERSION = 2
     const val MAX_TABS = 20
     const val MAX_EXPANDED = 50
     const val MAX_RECENT = 20
 
-    private const val VERSION = 1
+    /** Pre-`session.json` files (and leftover temp files) removed on startup. */
+    private val LEGACY_FILE_NAMES = listOf(
+        "session_v1.json",
+        "session_v1.json.tmp",
+        "session_v2.json",
+        "session_v2.json.tmp"
+    )
     private const val CONTENT_PREFIX = "content://"
 
     // ------------------------------------------------------------------
@@ -80,13 +92,15 @@ object SessionStore {
             .put("expandedTreeKeys", JSONArray(normalizeExpanded(state.expandedTreeKeys)))
             .put("recent", JSONArray().apply {
                 for (entry in normalizeRecent(state.recent)) {
-                    put(
-                        JSONObject()
-                            .put("uri", entry.uri)
-                            .put("name", entry.name)
-                            .put("isFolder", entry.isFolder)
-                            .put("openedAtMs", entry.openedAtMs)
-                    )
+                    val item = JSONObject()
+                        .put("uri", entry.uri)
+                        .put("name", entry.name)
+                        .put("isFolder", entry.isFolder)
+                        .put("openedAtMs", entry.openedAtMs)
+                    item
+                        .put("parentDir", entry.parentDir)
+                        .put("parentKey", entry.parentKey)
+                    put(item)
                 }
             })
         if (root != null) {
@@ -95,13 +109,26 @@ object SessionStore {
         return obj.toString()
     }
 
-    fun decode(raw: String?): SessionState {
+    /**
+     * Strictly decode a persisted session payload. Returns `null` for a
+     * missing / blank / malformed payload, a non-object JSON root, or any
+     * schema version other than [VERSION]; [decode] keeps its lenient
+     * `SessionState()` fallback, while file loading uses this to detect a
+     * corrupt `session.json` that must be replaced.
+     */
+    fun decodeStrict(raw: String?): SessionState? {
         if (raw.isNullOrBlank()) {
-            return SessionState()
+            return null
         }
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return SessionState()
-        if (obj.optInt("version", VERSION) != VERSION) {
-            return SessionState()
+        val text = raw.removePrefix("\uFEFF").trim()
+        if (text.isEmpty()) {
+            return null
+        }
+        val value = runCatching { JSONTokener(text).nextValue() }.getOrNull()
+        val obj = value as? JSONObject ?: return null
+        val version = obj.opt("version")
+        if (version !is Number || version.toInt() != VERSION) {
+            return null
         }
 
         val tabs = ArrayList<SavedTab>()
@@ -153,7 +180,9 @@ object SessionStore {
                         uri = uri,
                         name = item.optString("name").ifEmpty { uri },
                         isFolder = item.optBoolean("isFolder", false),
-                        openedAtMs = item.optLong("openedAtMs", 0L).coerceAtLeast(0L)
+                        openedAtMs = item.optLong("openedAtMs", 0L).coerceAtLeast(0L),
+                        parentDir = item.optString("parentDir", ""),
+                        parentKey = item.optString("parentKey", "")
                     )
                 )
             }
@@ -167,6 +196,8 @@ object SessionStore {
             recent = normalizeRecent(recent)
         )
     }
+
+    fun decode(raw: String?): SessionState = decodeStrict(raw) ?: SessionState()
 
     // ------------------------------------------------------------------
     // Normalisation / filtering
@@ -277,7 +308,9 @@ object SessionStore {
                     uri = entry.uri,
                     name = entry.name.ifBlank { entry.uri },
                     isFolder = entry.isFolder,
-                    openedAtMs = entry.openedAtMs.coerceAtLeast(0L)
+                    openedAtMs = entry.openedAtMs.coerceAtLeast(0L),
+                    parentDir = entry.parentDir.trim(),
+                    parentKey = entry.parentKey.trim()
                 )
             )
             if (out.size >= MAX_RECENT) {
@@ -287,15 +320,188 @@ object SessionStore {
         return out
     }
 
+    /**
+     * Directory label used for grouping in the "最近" list. Uses the recorded
+     * [SavedRecent.parentDir] and falls back to a label derived from the SAF
+     * document id / URI path segments when it is absent.
+     */
+    fun parentDirLabel(entry: SavedRecent): String =
+        entry.parentDir.ifBlank { deriveParentDirLabel(entry.uri) }
+
+    /** Stable grouping key for [entry], derived from its URI when unrecorded. */
+    fun parentDirKey(entry: SavedRecent): String =
+        entry.parentKey.ifBlank { deriveParentKey(entry.uri) }
+
+    /**
+     * Stable identity of the folder that contains [uriText].
+     *
+     * Combines the provider authority, volume (or tree for opaque ids) and the
+     * parent directory path, so distinct folders with the same display name
+     * (`work/a/notes` and `work/b/notes`) or different SAF providers that reuse
+     * a tree id never share a group.
+     *
+     * Structured SAF ids (`volume:path`, i.e. containing `:`) are
+     * volume-absolute: the key uses `authority|volume|parentPath` and never the
+     * tree id, so the same file opened through different tree roots or through
+     * OpenDocument converges onto one directory group. Opaque ids (no `:`) keep
+     * the tree id as scope; non-SAF URIs fall back to authority plus parent
+     * path segments.
+     */
+    internal fun deriveParentKey(uriText: String): String {
+        if (uriText.isBlank()) {
+            return ""
+        }
+        val uri = runCatching { Uri.parse(uriText) }.getOrNull() ?: return uriText
+        val authority = (uri.authority ?: "").lowercase(Locale.ROOT)
+        val treeId = runCatching {
+            if (DocumentsContract.isTreeUri(uri)) {
+                DocumentsContract.getTreeDocumentId(uri)
+            } else {
+                null
+            }
+        }.getOrNull()
+        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+        val rawId = docId ?: treeId
+        if (!rawId.isNullOrBlank()) {
+            val structured = rawId.contains(':')
+            val volume = rawId.substringBefore(':', "")
+            val parts = safIdSegments(rawId)
+            val parentParts = when {
+                docId != null && parts.size >= 2 -> parts.dropLast(1)
+                docId != null && parts.size == 1 -> safIdSegments(treeId ?: "")
+                treeId != null && parts.size >= 2 -> parts.dropLast(1)
+                else -> parts
+            }
+            val scope = if (structured) {
+                volume
+            } else {
+                treeId?.takeIf { it.isNotBlank() } ?: volume
+            }
+            return "$authority|$scope|${parentParts.joinToString("/")}"
+        }
+        val segments = uriPathSegments(uri.pathSegments)
+        val parentParts = if (segments.size >= 2) segments.dropLast(1) else segments
+        return "$authority|${parentParts.joinToString("/")}"
+    }
+
+    /**
+     * Best-effort parent directory name for a SAF document or tree URI.
+     *
+     * SAF document ids such as `primary:Documents/notes/readme.md` carry the
+     * folder path after the volume prefix, so the second-to-last segment is
+     * the parent folder. For opaque providers it falls back to the URI path
+     * segments. Returns an empty string when no parent is known.
+     */
+    internal fun deriveParentDirLabel(uriText: String): String {
+        if (uriText.isBlank()) {
+            return ""
+        }
+        val uri = runCatching { Uri.parse(uriText) }.getOrNull() ?: return ""
+        val treeId = runCatching {
+            if (DocumentsContract.isTreeUri(uri)) {
+                DocumentsContract.getTreeDocumentId(uri)
+            } else {
+                null
+            }
+        }.getOrNull()
+        val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+        if (!docId.isNullOrBlank() || !treeId.isNullOrBlank()) {
+            if (!docId.isNullOrBlank()) {
+                val parts = safIdSegments(docId)
+                if (parts.size >= 2) {
+                    return parts[parts.size - 2]
+                }
+                val treeParts = safIdSegments(treeId ?: "")
+                if (treeParts.isNotEmpty()) {
+                    return treeParts.last()
+                }
+            }
+            if (!treeId.isNullOrBlank()) {
+                val parts = safIdSegments(treeId)
+                if (parts.size >= 2) {
+                    return parts[parts.size - 2]
+                }
+                if (parts.isNotEmpty()) {
+                    return parts.last()
+                }
+            }
+            // SAF id was parsed cleanly (e.g. a file directly under volume root
+            // `primary:` with no parent folder); do NOT fall back to raw URI
+            // path segments which would return `"primary:"`.
+            return ""
+        }
+        val segments = uriPathSegments(uri.pathSegments)
+        if (segments.size >= 2) {
+            return segments[segments.size - 2]
+        }
+        return ""
+    }
+
+    /**
+     * Split the path portion of a SAF document / tree id after `:`. When the
+     * id carries a volume prefix (`primary:Download/document/a.md`), folder
+     * names such as `document` or `tree` are real user directories and must
+     * never be filtered out; only bare structural tokens from non-SAF tree
+     * URIs (`…/tree/document`) are dropped.
+     */
+    private fun safIdSegments(id: String): List<String> {
+        val structured = id.contains(':')
+        return id.substringAfter(':', id)
+            .split('/')
+            .filter { it.isNotEmpty() && (structured || (it != "tree" && it != "document")) }
+    }
+
+    /**
+     * Drop SAF structural URI path segments (`tree` / `document`) that are not
+     * folder names; if only those remain the caller falls back to `"その他"`.
+     */
+    private fun uriPathSegments(raw: List<String>): List<String> =
+        raw.filter { it.isNotEmpty() && it != "tree" && it != "document" }
+
     // ------------------------------------------------------------------
     // File I/O (small JSON file; callers must stay off the main thread)
     // ------------------------------------------------------------------
 
+    /**
+     * Remove the pre-`session.json` files (`session_v1.json`,
+     * `session_v2.json`) and any leftover temp files so an old session is
+     * dropped cleanly instead of being read as current state.
+     */
+    fun deleteLegacySessionFile(filesDir: File) {
+        for (name in LEGACY_FILE_NAMES) {
+            val legacy = File(filesDir, name)
+            if (legacy.isFile) {
+                legacy.delete()
+            }
+        }
+    }
+
+    /** Replace a broken/unreadable session file with a valid empty v2 file. */
+    private fun recreateEmptySession(file: File): SessionState {
+        runCatching {
+            if (file.exists()) {
+                file.delete()
+            }
+        }
+        val empty = SessionState()
+        runCatching { save(file, empty) }
+        return empty
+    }
+
     fun load(file: File): SessionState? {
-        if (!file.isFile) {
+        if (!file.exists()) {
             return null
         }
-        return runCatching { decode(file.readText(Charsets.UTF_8)) }.getOrNull()
+        val decoded = runCatching {
+            decodeStrict(file.readText(Charsets.UTF_8))
+        }.getOrNull()
+        if (decoded != null) {
+            return decoded
+        }
+        // Malformed JSON, wrong schema version, non-object root or an I/O
+        // error: delete the broken file and immediately recreate it empty so
+        // the next launch starts from a valid v2 session.
+        return recreateEmptySession(file)
     }
 
     /** Convenience used on launch: load then silently drop revoked URIs. */
@@ -358,10 +564,8 @@ object SessionStore {
 
     /**
      * Canonical `…/tree/<id>` URI for a SAF tree or a document inside one.
-     *
-     * Older sessions stored `DocumentFile.uri` (a document URI), which
-     * `DocumentFile.fromTreeUri` does not rebuild correctly. Normalising it
-     * here keeps the tree restorable after an upgrade.
+     * `DocumentFile.fromTreeUri` expects the pure tree form, so document URIs
+     * inside a tree are normalised here.
      */
     internal fun treeUriOf(uri: Uri): Uri? {
         if (!DocumentsContract.isTreeUri(uri)) {

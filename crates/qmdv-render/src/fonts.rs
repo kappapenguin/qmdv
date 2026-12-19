@@ -19,14 +19,17 @@
 //!    (JP/KR fonts are kept, as are fonts that also list a JP name), and
 //! 2. point the generic `sans-serif` / `serif` / `monospace` families at the
 //!    platform's Japanese UI fonts, and
-//! 3. construct the system with the `ja-JP` locale.
+//! 3. construct the system with the `ja` locale so `cosmic-text` matches its
+//!    Windows `han_unification` fallback to Japanese fonts.
 //!
 //! Family lists are matched against a fixed known list (not substrings) so
 //! e.g. "Noto Sans" or "Yu Gothic" are never dropped by accident.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use cosmic_text::{CacheKey, FontSystem, SwashCache};
+use cosmic_text::{
+    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
+};
 
 /// Upper bound on the estimated bytes held by the glyph raster cache. New
 /// rasterisations are accounted for as they happen; when the budget is
@@ -40,7 +43,11 @@ const SWASH_CACHE_MAX_FRAMES: u32 = 3600;
 
 /// Locale used for CJK shaping. Han-unification glyph selection follows this
 /// (fixed to Japanese; no user setting is planned).
-pub const LOCALE: &str = "ja-JP";
+///
+/// Must be the bare language tag `ja`: `cosmic-text` 0.17 matches its Windows
+/// `han_unification` tables against a bare tag, and a region-qualified
+/// `ja-JP` falls through to missing Chinese fonts.
+pub const LOCALE: &str = "ja";
 
 /// Known Chinese-only font families (case-insensitive exact match).
 ///
@@ -296,6 +303,84 @@ pub fn system_font_database() -> fontdb::Database {
     db
 }
 
+/// Fast-path startup font loader: loads only a small set of core platform font
+/// files (Japanese UI, Latin UI, monospace, emoji/symbols, serif) instead of
+/// scanning every installed font.
+///
+/// Uses only `std::env` / `std::path` + `fontdb::Database::load_font_file` (no
+/// direct OS API calls). Returns `None` if no Japanese core font could be
+/// loaded (or on platforms without a fast list), signaling the caller to fall
+/// back to [`system_font_database`].
+pub fn fast_startup_font_database() -> Option<fontdb::Database> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut db = fontdb::Database::new();
+        let windir = std::env::var_os("WINDIR")?;
+        let sys_fonts = std::path::PathBuf::from(windir).join("Fonts");
+        let user_fonts = std::env::var_os("LOCALAPPDATA").map(|dir| {
+            std::path::PathBuf::from(dir)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts")
+        });
+
+        let load_from = |db: &mut fontdb::Database, dir: &std::path::Path, file: &str| -> bool {
+            let path = dir.join(file);
+            if path.is_file() {
+                db.load_font_file(path).is_ok()
+            } else {
+                false
+            }
+        };
+
+        // Stage-1 startup fonts: core Japanese + Latin UI + monospace + emoji/
+        // symbols so the first frame avoids missing-glyph fallback scans. Heavy
+        // secondary weights/serifs (`YuGothM.ttc`, `yumin.ttf`, etc.) arrive
+        // right after the first frame via the background full scan.
+        let mut loaded_jp = false;
+        for file in ["YuGothR.ttc", "YuGothB.ttc"] {
+            loaded_jp |= load_from(&mut db, &sys_fonts, file);
+        }
+        if !loaded_jp {
+            for file in ["meiryo.ttc", "meiryob.ttc", "msgothic.ttc"] {
+                let _ = load_from(&mut db, &sys_fonts, file);
+            }
+        }
+
+        for file in [
+            "segoeui.ttf",
+            "segoeuib.ttf",
+            "segoeuii.ttf",
+            "segoeuiz.ttf",
+            "consola.ttf",
+            "consolab.ttf",
+            "seguiemj.ttf",
+            "seguisym.ttf",
+        ] {
+            let _ = load_from(&mut db, &sys_fonts, file);
+        }
+
+        // Cascadia Mono may live in system Fonts or per-user Fonts.
+        if !load_from(&mut db, &sys_fonts, "CascadiaMono.ttf") {
+            if let Some(ref user_dir) = user_fonts {
+                let _ = load_from(&mut db, user_dir, "CascadiaMono.ttf");
+            }
+        }
+
+        if !db.is_empty() && database_has_japanese_font(&db) {
+            drop_chinese_fonts(&mut db);
+            set_generic_families(&mut db);
+            Some(db)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Owns the shaping font system and the rasterization cache.
 #[derive(Debug)]
 pub struct Fonts {
@@ -303,6 +388,8 @@ pub struct Fonts {
     pub(crate) swash_cache: SwashCache,
     /// Cache keys seen since the last clear, for byte accounting.
     pub(crate) seen_glyphs: HashSet<CacheKey>,
+    /// Measured advance width of one monospace cell keyed by font-size bits.
+    mono_cell_widths: HashMap<u32, f32>,
     /// Estimated bytes of rasterised glyph data (pixels + per-entry overhead).
     glyph_bytes: usize,
     /// Set when the byte budget was exceeded; applied on the next frame.
@@ -327,6 +414,7 @@ impl Fonts {
             font_system,
             swash_cache: SwashCache::new(),
             seen_glyphs: HashSet::new(),
+            mono_cell_widths: HashMap::new(),
             glyph_bytes: 0,
             glyph_budget_exceeded: false,
             system_loaded: false,
@@ -359,6 +447,7 @@ impl Fonts {
         // buckets alive, so the budget reset would not actually release the
         // memory it is meant to reclaim.
         self.seen_glyphs = HashSet::new();
+        self.mono_cell_widths.clear();
         self.glyph_bytes = 0;
         self.glyph_budget_exceeded = false;
         self.frames_since_cache_clear = 0;
@@ -367,7 +456,7 @@ impl Fonts {
     /// Scan and load system fonts with Japanese-priority fallback.
     ///
     /// Chinese-only faces are removed, the generic families are pointed at
-    /// Japanese UI fonts and the locale is fixed to `ja-JP`, so Han
+    /// Japanese UI fonts and the locale is fixed to `ja`, so Han
     /// unification prefers Japanese glyph shapes.
     pub fn load_system_fonts(&mut self) {
         if self.system_loaded {
@@ -407,6 +496,54 @@ impl Fonts {
         &mut self.swash_cache
     }
 
+    /// Advance width of one monospace cell at `font_size`.
+    ///
+    /// Measured once from a shaped `'0'` in the active monospace family and
+    /// cached per font size; falls back to `font_size * 0.6` when the font
+    /// database has no usable monospace glyph.
+    pub fn mono_cell_width(&mut self, font_size: f32) -> f32 {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return 0.0;
+        }
+        let key = font_size.to_bits();
+        if let Some(&width) = self.mono_cell_widths.get(&key) {
+            return width;
+        }
+        let fallback = font_size * 0.6;
+        if self.font_system.db().is_empty() {
+            self.mono_cell_widths.insert(key, fallback);
+            return fallback;
+        }
+        let metrics = Metrics::new(font_size, font_size);
+        let mut buffer = Buffer::new_empty(metrics);
+        let measured = {
+            let fs = &mut self.font_system;
+            buffer.set_wrap(fs, Wrap::None);
+            buffer.set_size(fs, None, None);
+            let attrs = Attrs::new().family(Family::Monospace);
+            buffer.set_rich_text(
+                fs,
+                std::iter::once(("0", attrs)),
+                &Attrs::new(),
+                Shaping::Advanced,
+                None,
+            );
+            buffer
+                .layout_runs()
+                .flat_map(|run| run.glyphs.iter())
+                .map(|glyph| glyph.w)
+                .find(|width| width.is_finite() && *width > 0.0)
+                .unwrap_or(fallback)
+        };
+        let width = if measured.is_finite() && measured > 0.0 {
+            measured
+        } else {
+            fallback
+        };
+        self.mono_cell_widths.insert(key, width);
+        width
+    }
+
     /// The underlying `fontdb` database (for font inspection / fallback).
     pub fn db(&self) -> &fontdb::Database {
         self.font_system.db()
@@ -416,6 +553,43 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_is_bare_ja_for_windows_han_unification() {
+        assert_eq!(LOCALE, "ja");
+        assert!(!LOCALE.contains('-'));
+    }
+
+    #[test]
+    fn mono_cell_width_falls_back_and_caches_without_fonts() {
+        let mut fonts = Fonts::new();
+        let width = fonts.mono_cell_width(20.0);
+        assert!((width - 12.0).abs() < 0.01, "fallback width {width}");
+        // Cached per size: a second call returns the same entry.
+        assert_eq!(width.to_bits(), fonts.mono_cell_width(20.0).to_bits());
+        assert!(fonts.mono_cell_widths.contains_key(&20.0f32.to_bits()));
+        // Degenerate sizes are rejected instead of panicking.
+        assert_eq!(fonts.mono_cell_width(0.0), 0.0);
+        assert_eq!(fonts.mono_cell_width(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn mono_cell_width_is_measured_from_the_active_monospace_font() {
+        let mut fonts = Fonts::new();
+        fonts.load_system_fonts();
+        if fonts.db().is_empty() {
+            return;
+        }
+        let width = fonts.mono_cell_width(16.0);
+        assert!(width.is_finite() && width > 0.0, "measured width {width}");
+        let larger = fonts.mono_cell_width(32.0);
+        assert!(
+            larger > width,
+            "32px cell {larger} should exceed 16px {width}"
+        );
+        // A measured monospace advance is close to the classic 0.6em ratio.
+        assert!((width - 9.6).abs() < 2.0, "unexpected cell width {width}");
+    }
 
     #[test]
     fn glyph_cache_is_cleared_when_the_byte_budget_is_exceeded() {
@@ -660,5 +834,19 @@ mod tests {
             db.query(&query).is_some(),
             "configured monospace family should resolve to an installed face"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_startup_font_database_loads_japanese_and_core_fonts() {
+        let Some(db) = fast_startup_font_database() else {
+            return;
+        };
+        assert!(!db.is_empty());
+        assert!(database_has_japanese_font(&db));
+        let sans = db.family_name(&fontdb::Family::SansSerif);
+        assert!(!sans.is_empty());
+        let mono = db.family_name(&fontdb::Family::Monospace);
+        assert!(!mono.is_empty());
     }
 }

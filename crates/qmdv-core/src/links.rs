@@ -13,18 +13,47 @@ pub enum LinkTarget {
     Anchor(String),
     /// A file path, resolved against the document directory when relative.
     File(PathBuf),
-    /// `http://`, `https://` or `mailto:` handed to the OS. Every other scheme
-    /// (`file:`, `javascript:`, `ms-msdt:`, …) is rejected as [`LinkTarget::None`].
+    /// External URI with an RFC 3986 scheme (e.g. `http://`, `https://`,
+    /// `mailto:`, `file://`, `vscode://`, `obsidian://`, `tel:`) handed to
+    /// the OS. Dangerous script / inline-execution schemes (`javascript`,
+    /// `vbscript`, `data`, `blob`, `about`, `srcdoc`) are rejected as
+    /// [`LinkTarget::None`].
     External(String),
     /// Empty / unusable destination, or an unsafe scheme.
     None,
 }
 
+/// Schemes explicitly rejected because they execute scripts or synthesize
+/// inline content rather than addressing an external resource or app.
+const BLOCKED_SCHEMES: &[&str] = &["javascript", "vbscript", "data", "blob", "about", "srcdoc"];
+
+/// Whether `scheme` matches RFC 3986 syntax (`[A-Za-z][A-Za-z0-9+.-]*`).
+fn is_valid_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Whether `path` starts with two slash-like characters (`//`, `\\`, `\/`,
+/// `/\`), which covers protocol-relative URLs, UNC paths, mixed-slash variants,
+/// and Windows device paths (`\\?\`, `\\.\`).
+fn is_network_or_device_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\')
+}
+
 /// Classify a Markdown link destination.
 pub fn classify_link(url: &str, base_dir: &Path) -> LinkTarget {
-    // Leading whitespace and control characters are stripped before the scheme
-    // check so `"\u{0}javascript:…"` cannot slip through as a path.
-    let url = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    // Reject any URL containing control characters (`\0`..=`\x1f`, `\x7f`..=`\x9f`)
+    // so smuggled characters like `"\u{0}javascript:…"` or `"java\tscript:…"`
+    // cannot slip through scheme or path checks.
+    if url.chars().any(char::is_control) {
+        return LinkTarget::None;
+    }
+    let url = url.trim_start_matches(char::is_whitespace);
     if url.is_empty() {
         return LinkTarget::None;
     }
@@ -37,28 +66,28 @@ pub fn classify_link(url: &str, base_dir: &Path) -> LinkTarget {
         };
     }
 
-    // Protocol-relative (`//host/share`) and UNC (`\\server\share`) paths would
-    // hit the network (SMB) when metadata is probed; they are never opened.
-    if url.starts_with("//") || url.starts_with("\\\\") {
+    // Protocol-relative (`//host/share`), UNC (`\\server\share`), mixed-slash
+    // variants (`\/`, `/\`), and Windows device paths (`\\?\`, `\\.\`) would
+    // hit the network (SMB) or device namespace when metadata is probed.
+    if is_network_or_device_path(url) {
         return LinkTarget::None;
-    }
-
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-    {
-        return LinkTarget::External(url.to_owned());
     }
 
     // A Windows drive prefix (`C:\…`, `C:/…`) is a path, not a scheme.
     let bytes = url.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if !drive {
-        // Any other `scheme:` prefix (before a path separator) is refused: it
-        // would otherwise be handed to the OS by the link handler.
         if let Some(colon) = url.find(':') {
             let scheme = &url[..colon];
             if !scheme.contains(['/', '\\', '?', '#']) {
-                return LinkTarget::None;
+                if !is_valid_scheme(scheme) {
+                    return LinkTarget::None;
+                }
+                let lower_scheme = scheme.to_ascii_lowercase();
+                if BLOCKED_SCHEMES.contains(&lower_scheme.as_str()) {
+                    return LinkTarget::None;
+                }
+                return LinkTarget::External(url.to_owned());
             }
         }
     }
@@ -67,6 +96,12 @@ pub fn classify_link(url: &str, base_dir: &Path) -> LinkTarget {
     let path_part = url.split(['#', '?']).next().unwrap_or("");
     let decoded = percent_decode(path_part);
     if decoded.is_empty() {
+        return LinkTarget::None;
+    }
+    // Re-check after percent decoding so encoded UNC/device/protocol-relative
+    // paths (e.g. `%5C%5Cevil%5Cshare%5Ca.png`, `%2F%2Fevil`, `%5C%5C%3F%5C`)
+    // cannot slip through to filesystem metadata probes.
+    if is_network_or_device_path(&decoded) || is_network_or_device_path(decoded.trim_start()) {
         return LinkTarget::None;
     }
     let path = Path::new(&decoded);
@@ -147,40 +182,50 @@ mod tests {
     }
 
     #[test]
-    fn external_urls_and_mailto_are_opened_by_the_os() {
+    fn external_urls_and_custom_schemes_are_opened_by_the_os() {
+        for url in [
+            "https://example.com/a?b=1#c",
+            "HTTP://EXAMPLE.COM",
+            "mailto:dev@qmdv.local",
+            "file:///C:/docs/a.md",
+            "vscode://file/C:/docs/a.md:10:5",
+            "obsidian://open?vault=notes&file=a",
+            "slack://channel?team=T1&id=C1",
+            "tel:+81-3-1234-5678",
+            "steam://rungameid/123",
+            "notion://www.notion.so/abc",
+            "ftp://example.com/x",
+            "custom+app.v1-beta://open",
+        ] {
+            assert_eq!(classify(url), LinkTarget::External(url.into()), "{url:?}");
+        }
         assert_eq!(
-            classify("https://example.com/a?b=1#c"),
-            LinkTarget::External("https://example.com/a?b=1#c".into())
-        );
-        assert_eq!(
-            classify("HTTP://EXAMPLE.COM"),
-            LinkTarget::External("HTTP://EXAMPLE.COM".into())
-        );
-        assert_eq!(
-            classify("mailto:dev@qmdv.local"),
-            LinkTarget::External("mailto:dev@qmdv.local".into())
-        );
-        assert_eq!(
-            classify("  \u{0001}https://example.com/x"),
+            classify("   https://example.com/x"),
             LinkTarget::External("https://example.com/x".into())
         );
-        // Other schemes are not handed to the OS.
-        assert_eq!(classify("ftp://example.com/x"), LinkTarget::None);
     }
 
     #[test]
-    fn dangerous_schemes_and_network_paths_are_rejected() {
+    fn dangerous_schemes_control_chars_and_network_paths_are_rejected() {
         for url in [
             "javascript:alert(1)",
             "JavaScript:alert(1)",
             "vbscript:msgbox(1)",
-            "file:///C:/Windows/System32/calc.exe",
-            "ms-msdt:/id PCWDiagnostic",
-            "search-ms:query=x",
-            "powershell:Get-Process",
-            "ftp://example.com/x",
+            "VBSCRIPT:msgbox(1)",
             "data:text/html,<script>x</script>",
+            "DATA:text/plain,hi",
+            "blob:https://example.com/uuid",
+            "about:blank",
+            "srcdoc:<script>x</script>",
+            "SRCDOC:hi",
             "\u{0000}javascript:alert(1)",
+            "  \u{0001}https://example.com/x",
+            "java\tscript:alert(1)",
+            "https://example.com/\nfoo",
+            "https://example.com/\x7ffoo",
+            "bad scheme:open",
+            "123scheme:open",
+            ":empty-scheme",
         ] {
             assert_eq!(classify(url), LinkTarget::None, "{url:?}");
         }
@@ -188,6 +233,18 @@ mod tests {
             "//evil/share/x.png",
             "//example.com/a.md",
             r"\\server\share\x.png",
+            r"\/evil/share/x.png",
+            r"/\evil\share\x.png",
+            r"\\?\C:\Windows\win.ini",
+            r"\\.\pipe\secret",
+            "%5C%5Cevil%5Cshare%5Ca.png",
+            "%5c%5cevil%5cshare%5ca.png",
+            "%2F%2Fevil/share/a.png",
+            "%5C/evil/share/a.png",
+            "/%5Cevil/share/a.png",
+            "%5C%5C%3F%5CC%3A%5CWindows%5Cwin.ini",
+            "%5C%5C.%5Cpipe%5Csecret",
+            "%20%5C%5Cevil%5Cshare%5Ca.png",
         ] {
             assert_eq!(classify(url), LinkTarget::None, "{url:?}");
         }

@@ -11,10 +11,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
-edition = "2021"
+version = "0.1.1"
+edition = "2024"
 license = "MIT"
-rust-version = "1.80"
+rust-version = "1.85"
 
 [workspace.dependencies]
 qmdv-core = { path = "crates/qmdv-core" }
@@ -22,6 +22,7 @@ qmdv-highlight = { path = "crates/qmdv-highlight" }
 qmdv-math = { path = "crates/qmdv-math" }
 qmdv-mermaid = { path = "crates/qmdv-mermaid" }
 qmdv-render = { path = "crates/qmdv-render" }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [profile.release]
 lto = "thin"

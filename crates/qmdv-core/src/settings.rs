@@ -6,12 +6,12 @@
 //! [`KeySpec`]) and applies the custom colors to `qmdv_render::Theme`, which is
 //! a higher layer than `qmdv-core`.
 //!
-//! Defaults follow `idea.md` §6.2. A malformed file falls back to the defaults
+//! Defaults follow `docs/spec.md` §6.2. A malformed file falls back to the defaults
 //! with a human-readable warning; an external edit that cannot be parsed is
 //! handled by the caller through [`Settings::try_load`] so the running process
 //! can keep its current values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +36,20 @@ pub const FONT_SIZE_DEFAULT: f32 = 16.0;
 pub const FONT_WEIGHT_MIN: u16 = 100;
 pub const FONT_WEIGHT_MAX: u16 = 900;
 pub const FONT_WEIGHT_DEFAULT: u16 = 400;
+
+/// Minimum / maximum / default tab width in columns (presets: 2 / 4 / 8).
+pub const TAB_WIDTH_MIN: usize = 1;
+pub const TAB_WIDTH_MAX: usize = 16;
+pub const TAB_WIDTH_DEFAULT: usize = crate::lines::TAB_WIDTH;
+
+/// Clamp a tab width setting to `1..=16`, falling back to `4` for `0`.
+pub fn sanitize_tab_width(width: usize) -> usize {
+    if width == 0 {
+        TAB_WIDTH_DEFAULT
+    } else {
+        width.clamp(TAB_WIDTH_MIN, TAB_WIDTH_MAX)
+    }
+}
 /// Weight added for `<strong>` text (kept distinct from headings).
 pub const BOLD_WEIGHT_DELTA: u16 = 300;
 /// Weight added for headings, so the hierarchy stays visible when the user
@@ -60,6 +74,30 @@ impl ThemeMode {
             ThemeMode::Light => "light",
             ThemeMode::Dark => "dark",
             ThemeMode::Custom => "custom",
+        }
+    }
+}
+
+/// How the Markdown document body is sized horizontally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageWidthMode {
+    /// Fill the viewport width (the original behavior).
+    #[default]
+    Auto,
+    /// Cap the page at a readable width and center it horizontally.
+    Readable,
+    /// Keep at least a fixed page width and scroll the document horizontally
+    /// when the viewport is narrower.
+    FixedScroll,
+}
+
+impl PageWidthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PageWidthMode::Auto => "auto",
+            PageWidthMode::Readable => "readable",
+            PageWidthMode::FixedScroll => "fixed_scroll",
         }
     }
 }
@@ -137,6 +175,28 @@ pub struct Settings {
     /// Animate wheel / keyboard scrolling with a short ease-out motion instead
     /// of jumping straight to the new offset.
     pub smooth_scroll: bool,
+    /// Show dotfiles and dot-directories in the directory tree (heavy build
+    /// directories such as `.git` and `node_modules` stay hidden).
+    #[serde(default = "default_show_hidden_files")]
+    pub show_hidden_files: bool,
+    /// Soft-wrap code lines. `false` (the default) scrolls horizontally
+    /// instead; new code tabs inherit this value.
+    #[serde(default)]
+    pub wrap_lines: bool,
+    /// Tab stop width in columns for code views and fenced code blocks
+    /// (`1..=16`, default `4`; common presets are `2`, `4`, `8`).
+    #[serde(default = "default_tab_width")]
+    pub tab_width: usize,
+    /// Horizontal sizing of the Markdown document body.
+    #[serde(default)]
+    pub page_width: PageWidthMode,
+    /// Render single newlines (CommonMark soft breaks) as real line breaks.
+    #[serde(default)]
+    pub hard_breaks: bool,
+    /// Fetch and display `http(s)` remote images embedded in Markdown.
+    /// Network access only runs on background workers and never blocks layout.
+    #[serde(default = "default_true")]
+    pub load_remote_images: bool,
     /// Command id -> key spec (`"Ctrl+Shift+K"`, `"F3"`, ...).
     ///
     /// An empty string means "unbound": the panel uses this when a key is
@@ -156,9 +216,27 @@ impl Default for Settings {
             font_weight: FONT_WEIGHT_DEFAULT,
             chapter_badge: true,
             smooth_scroll: true,
+            show_hidden_files: default_show_hidden_files(),
+            wrap_lines: false,
+            tab_width: default_tab_width(),
+            page_width: PageWidthMode::Auto,
+            hard_breaks: false,
+            load_remote_images: true,
             shortcuts: default_shortcuts(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_show_hidden_files() -> bool {
+    true
+}
+
+fn default_tab_width() -> usize {
+    TAB_WIDTH_DEFAULT
 }
 
 /// A command that can be bound to a key.
@@ -171,8 +249,8 @@ pub struct CommandInfo {
     pub default: &'static str,
 }
 
-/// Every bindable command, in settings-panel order (`idea.md` §6.2).
-pub const COMMANDS: [CommandInfo; 20] = [
+/// Every bindable command, in settings-panel order (`docs/spec.md` §6.2).
+pub const COMMANDS: [CommandInfo; 21] = [
     CommandInfo {
         id: "open_file",
         label: "ファイルを開く",
@@ -182,6 +260,11 @@ pub const COMMANDS: [CommandInfo; 20] = [
         id: "open_folder",
         label: "フォルダを開く",
         default: "Ctrl+Shift+O",
+    },
+    CommandInfo {
+        id: "open_recent",
+        label: "最近のアクセス",
+        default: "Ctrl+H",
     },
     CommandInfo {
         id: "new_tab",
@@ -649,16 +732,37 @@ impl Settings {
         }
         self.font_size = self.font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
         self.font_weight = round_weight(self.font_weight);
+        self.tab_width = sanitize_tab_width(self.tab_width);
 
+        // Bindings the user already assigned. A default backfilled for a newly
+        // added (or hand-removed) command must never steal one of these keys.
+        let user_bindings: HashSet<String> = self
+            .shortcuts
+            .values()
+            .filter_map(|value| KeySpec::parse(value).ok())
+            .map(|spec| spec.canonical())
+            .collect();
+        let default_conflicts = |default: &str| {
+            KeySpec::parse(default)
+                .ok()
+                .is_some_and(|spec| user_bindings.contains(&spec.canonical()))
+        };
         let mut shortcuts = BTreeMap::new();
         for info in COMMANDS.iter() {
+            let fallback = || {
+                if default_conflicts(info.default) {
+                    String::new()
+                } else {
+                    info.default.to_owned()
+                }
+            };
             let value = match self.shortcuts.get(info.id) {
                 Some(value) if value.trim().is_empty() => String::new(),
                 Some(value) => match KeySpec::parse(value) {
                     Ok(spec) => spec.to_string(),
-                    Err(_) => info.default.to_owned(),
+                    Err(_) => fallback(),
                 },
-                None => info.default.to_owned(),
+                None => fallback(),
             };
             shortcuts.insert(info.id.to_owned(), value);
         }
@@ -780,22 +884,26 @@ impl Settings {
 /// Per-process counter that keeps concurrent temporary saves apart.
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn temporary_save_path_with_default(path: &Path, default_name: &str) -> PathBuf {
+    let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| default_name.to_owned());
+    let temporary = format!("{file_name}.{}.{sequence}.tmp", std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temporary),
+        _ => PathBuf::from(temporary),
+    }
+}
+
 /// Path of a uniquely named temporary file beside `path`.
 ///
 /// The name embeds the process id and a monotonically increasing counter
 /// (`settings.json.<pid>.<n>.tmp`), so two saves — in this process or in
 /// another one — never race on the same temporary file.
 pub fn temporary_save_path(path: &Path) -> PathBuf {
-    let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "settings.json".to_owned());
-    let temporary = format!("{file_name}.{}.{sequence}.tmp", std::process::id());
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temporary),
-        _ => PathBuf::from(temporary),
-    }
+    temporary_save_path_with_default(path, "settings.json")
 }
 
 fn round_weight(weight: u16) -> u16 {
@@ -863,10 +971,84 @@ mod tests {
         assert_eq!(settings.font_weight, 400);
         assert_eq!(settings.custom_theme.base, BaseTheme::Dark);
         assert!(settings.smooth_scroll);
+        assert!(settings.show_hidden_files);
+        assert!(!settings.wrap_lines);
+        assert_eq!(settings.tab_width, 4);
+        assert_eq!(settings.page_width, PageWidthMode::Auto);
+        assert!(!settings.hard_breaks);
+        assert!(settings.load_remote_images);
         assert_eq!(settings.shortcuts.len(), COMMANDS.len());
         assert_eq!(settings.shortcuts["open_file"], "Ctrl+O");
+        assert_eq!(settings.shortcuts["open_recent"], "Ctrl+H");
         assert_eq!(settings.shortcuts["settings"], "Ctrl+,");
         assert!(settings.shortcut_conflicts().is_empty());
+    }
+
+    #[test]
+    fn show_hidden_files_and_wrap_lines_are_backwards_compatible() {
+        // Legacy files without the new fields keep the documented defaults:
+        // hidden files shown, code wrapping off (horizontal scroll).
+        let legacy = temp_path("wave2-legacy");
+        std::fs::write(&legacy, br#"{"font_size": 18.0}"#).unwrap();
+        let loaded = Settings::try_load(&legacy).expect("load");
+        assert!(loaded.show_hidden_files);
+        assert!(!loaded.wrap_lines);
+        assert_eq!(loaded.shortcuts["open_recent"], "Ctrl+H");
+        let _ = std::fs::remove_file(&legacy);
+
+        // Both toggles round-trip through settings.json.
+        let path = temp_path("wave2-round-trip");
+        let settings = Settings {
+            show_hidden_files: false,
+            wrap_lines: true,
+            ..Settings::default()
+        };
+        settings.save(&path).expect("save");
+        let (reloaded, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        assert!(!reloaded.show_hidden_files);
+        assert!(reloaded.wrap_lines);
+        assert_eq!(reloaded.shortcuts["open_recent"], "Ctrl+H");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn page_width_and_hard_breaks_are_backwards_compatible() {
+        let legacy = temp_path("page-layout-legacy");
+        std::fs::write(&legacy, br#"{"font_size": 18.0}"#).unwrap();
+        let loaded = Settings::try_load(&legacy).expect("load");
+        assert_eq!(loaded.page_width, PageWidthMode::Auto);
+        assert!(!loaded.hard_breaks);
+        let _ = std::fs::remove_file(&legacy);
+
+        assert_eq!(PageWidthMode::default(), PageWidthMode::Auto);
+        assert_eq!(PageWidthMode::Auto.as_str(), "auto");
+        assert_eq!(PageWidthMode::Readable.as_str(), "readable");
+        assert_eq!(PageWidthMode::FixedScroll.as_str(), "fixed_scroll");
+
+        for (mode, name) in [
+            (PageWidthMode::Auto, "auto"),
+            (PageWidthMode::Readable, "readable"),
+            (PageWidthMode::FixedScroll, "fixed_scroll"),
+        ] {
+            let path = temp_path(&format!("page-width-{name}"));
+            let settings = Settings {
+                page_width: mode,
+                hard_breaks: true,
+                ..Settings::default()
+            };
+            settings.save(&path).expect("save");
+            let text = std::fs::read_to_string(&path).expect("read back");
+            assert!(
+                text.contains(&format!("\"page_width\": \"{name}\"")),
+                "serde must use snake_case: {text}"
+            );
+            let (reloaded, warning) = Settings::load(&path);
+            assert!(warning.is_none());
+            assert_eq!(reloaded.page_width, mode);
+            assert!(reloaded.hard_breaks);
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]
@@ -939,17 +1121,43 @@ mod tests {
     }
 
     #[test]
+    fn load_remote_images_defaults_on_and_legacy_json_keeps_it() {
+        assert!(Settings::default().load_remote_images);
+        let path = temp_path("load-remote-images");
+        let settings = Settings {
+            load_remote_images: false,
+            ..Settings::default()
+        };
+        settings.save(&path).expect("save");
+        let (loaded, warning) = Settings::load(&path);
+        assert!(warning.is_none());
+        assert!(!loaded.load_remote_images);
+        let _ = std::fs::remove_file(&path);
+
+        let legacy = temp_path("load-remote-images-legacy");
+        std::fs::write(&legacy, br#"{"font_size": 18.0}"#).unwrap();
+        let loaded = Settings::try_load(&legacy).expect("load");
+        assert!(
+            loaded.load_remote_images,
+            "legacy JSON must keep the ON default"
+        );
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    #[test]
     fn default_shortcuts_match_the_new_table() {
         let defaults = default_shortcuts();
-        assert_eq!(COMMANDS.len(), 20);
+        assert_eq!(COMMANDS.len(), 21);
         assert_eq!(defaults["open_file"], "Ctrl+O");
         assert_eq!(defaults["open_folder"], "Ctrl+Shift+O");
+        assert_eq!(defaults["open_recent"], "Ctrl+H");
         assert_eq!(defaults["new_window"], "Ctrl+N");
         assert_eq!(defaults["toggle_outline"], "Ctrl+Shift+B");
         assert_eq!(defaults["toggle_theme"], "Alt+T");
         assert_eq!(defaults["toggle_sidebar"], "Ctrl+B");
         assert_eq!(defaults["settings"], "Ctrl+,");
         assert_eq!(command_label("new_window"), "ウィンドウ複製");
+        assert_eq!(command_label("open_recent"), "最近のアクセス");
         assert!(Settings::default().shortcut_conflicts().is_empty());
     }
 
@@ -1105,6 +1313,24 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_does_not_backfill_a_default_over_an_existing_binding() {
+        let path = temp_path("shortcut-backfill");
+        // An older settings file that predates the open_recent default and
+        // already uses Ctrl+H for another command.
+        std::fs::write(&path, br#"{"shortcuts":{"search":"Ctrl+H"}}"#).unwrap();
+        let settings = Settings::try_load(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(settings.shortcuts["search"], "Ctrl+H");
+        assert_eq!(
+            settings.shortcuts["open_recent"], "",
+            "backfilling open_recent must not steal the user's Ctrl+H binding"
+        );
+        assert!(settings.shortcut_conflicts().is_empty());
+        // Commands whose default does not conflict are still backfilled.
+        assert_eq!(settings.shortcuts["new_tab"], "Ctrl+T");
+    }
+
+    #[test]
     fn unbound_commands_stay_unbound_after_sanitize() {
         let mut settings = Settings::default();
         settings.shortcuts.insert("copy".to_owned(), String::new());
@@ -1167,11 +1393,12 @@ mod tests {
         // A bare relative target has no parent directory component.
         let bare = temporary_save_path(Path::new("settings.json"));
         assert_eq!(bare.parent().map(|p| p.as_os_str().is_empty()), Some(true));
-        assert!(bare
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .ends_with(".tmp"));
+        assert!(
+            bare.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        );
     }
 
     #[test]
@@ -1223,6 +1450,51 @@ mod tests {
         assert_eq!(settings.theme, ThemeMode::System);
         assert_eq!(settings.shortcuts.len(), COMMANDS.len());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tab_width_defaults_sanitizes_and_round_trips() {
+        assert_eq!(Settings::default().tab_width, 4);
+        assert_eq!(sanitize_tab_width(0), 4);
+        assert_eq!(sanitize_tab_width(1), 1);
+        assert_eq!(sanitize_tab_width(2), 2);
+        assert_eq!(sanitize_tab_width(4), 4);
+        assert_eq!(sanitize_tab_width(8), 8);
+        assert_eq!(sanitize_tab_width(16), 16);
+        assert_eq!(sanitize_tab_width(32), 16);
+
+        let legacy = temp_path("tab-width-legacy");
+        std::fs::write(&legacy, br#"{"font_size": 18.0}"#).unwrap();
+        let loaded = Settings::try_load(&legacy).expect("load");
+        assert_eq!(loaded.tab_width, 4);
+        let _ = std::fs::remove_file(&legacy);
+
+        for width in [2usize, 4, 8] {
+            let path = temp_path(&format!("tab-width-{width}"));
+            let settings = Settings {
+                tab_width: width,
+                ..Settings::default()
+            };
+            settings.save(&path).expect("save");
+            let (reloaded, warning) = Settings::load(&path);
+            assert!(warning.is_none());
+            assert_eq!(reloaded.tab_width, width);
+            let _ = std::fs::remove_file(&path);
+        }
+
+        let clamped_zero = Settings {
+            tab_width: 0,
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(clamped_zero.tab_width, 4);
+
+        let clamped_high = Settings {
+            tab_width: 99,
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(clamped_high.tab_width, TAB_WIDTH_MAX);
     }
 
     #[test]
