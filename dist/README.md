@@ -5,7 +5,7 @@
 | ファイル | 対象 | 備考 |
 | --- | --- | --- |
 | `qmdv.exe` | Windows 10/11 (x64) | 単体で実行可能。Mermaid / KaTeX は WebView2 を使用（無い場合は Pure Rust フォールバック） |
-| `qmdv-android-0.1.1.apk` | Android 8.0+ (arm64-v8a) | R8 最適化 release ビルド。debug 鍵で署名（完全オフライン・`INTERNET` 権限なし） |
+| `qmdv-android-0.1.1.apk` | Android 8.0+ (arm64-v8a) | R8 最適化 release ビルド。debug 鍵で署名（リモート画像は SSRF 防御付きプロキシ経由・設定で無効化可） |
 
 ## 使い方
 
